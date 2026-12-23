@@ -6,7 +6,7 @@ fn main() {}
 
 #[cfg(windows)]
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    use reka::ui::bar::{collect, draw};
+    use reka::ui::bar::{collect, draw, Mouse};
     use reka::ui::canvas::{Canvas, Surface};
     use reka::ui::{menu, player, sheet, tray, Spot};
     use reka_core::bar::{
@@ -72,7 +72,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let size = (width as f32 / scale as f32, surface.size().h as f32 / scale as f32);
         canvas.draw(&surface, scale, options.colors.background, |canvas| {
             // As if the mouse was on the first workspace.
-            draw(canvas, size, scale as f32, &content, Some(&cover), Some((0, 0)), &options)
+            let mouse = Mouse { hovered: Some((0, 0)), pinned: None };
+            draw(canvas, size, scale as f32, &content, Some(&cover), mouse, &options)
         })?;
         save(&name, &surface)?;
     }

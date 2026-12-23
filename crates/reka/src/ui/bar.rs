@@ -68,10 +68,20 @@ pub fn collect(options: &BarOptions, show: impl Fn(Module) -> Option<Group>) -> 
 /// A cell with its text measured.
 struct Measured {
     icon: Option<Text>,
-    /// Instead of an icon.
-    cover: bool,
+    /// The icon has the room of a picture, whether there is one or not. Cells would move
+    /// under the mouse when it comes otherwise.
+    square: bool,
     text: Option<Text>,
     width: f32,
+}
+
+/// What the mouse does to the drawing.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Mouse {
+    /// Group and cell under it, if clicking there does something.
+    pub hovered: Option<(usize, usize)>,
+    /// The module under it keeps this width, for its buttons to stay in place.
+    pub pinned: Option<(Module, f32)>,
 }
 
 /// Draws the content of a bar of the given size, in logical pixels, and returns where
@@ -82,12 +92,17 @@ pub fn draw(
     scale: f32,
     content: &Content,
     cover: Option<&Image>,
-    hovered: Option<(usize, usize)>,
+    mouse: Mouse,
     options: &BarOptions,
 ) -> Result<Vec<Hit>> {
     let measure = |g: &Group| g.cells.iter().map(|c| measure(canvas, c, height, options)).collect();
     let measured = content.groups.iter().map(measure).collect::<Result<Vec<Vec<Measured>>>>()?;
-    let wishes: Vec<Wish> = content.groups.iter().zip(&measured).map(wish).collect();
+    let mut wishes: Vec<Wish> = content.groups.iter().zip(&measured).map(wish).collect();
+    if let Some((module, width)) = mouse.pinned {
+        if let Some(index) = content.groups.iter().position(|g| g.module == module) {
+            wishes[index].ideal = width.max(wishes[index].least);
+        }
+    }
     let (left, rest) = wishes.split_at(content.left_end);
     let (center, right) = rest.split_at(content.center_end - content.left_end);
     let spans = arrange((width - 2.0 * MARGIN).max(0.0), GAP, [left, center, right]);
@@ -106,7 +121,7 @@ pub fn draw(
     for (index, span) in spans.into_iter().flatten().enumerate() {
         let Some(span) = span else { continue };
         let area = Area::new(snap(MARGIN + span.x), snap(top), snap(span.w), snap(box_height));
-        let hovered = hovered.filter(|(group, _)| *group == index).map(|(_, cell)| cell);
+        let hovered = mouse.hovered.filter(|(group, _)| *group == index).map(|(_, cell)| cell);
         let group = &content.groups[index];
         let cells = draw_group(canvas, group, &measured[index], area, cover, hovered, options);
         hits.extend(cells.into_iter().enumerate().map(|(cell, area)| Hit {
@@ -125,7 +140,7 @@ fn cover_side(height: f32) -> f32 {
 
 fn measure(canvas: &Canvas, cell: &Cell, height: f32, options: &BarOptions) -> Result<Measured> {
     let size = options.font_size;
-    let cover = matches!(cell.icon, Some((Icon::Cover(_), _)));
+    let square = matches!(cell.icon, Some((Icon::Cover(_) | Icon::Song, _)));
     let icon = cell.icon.and_then(|(icon, _)| canvas.icon(glyph(icon), size * 1.1));
     let whole: String = cell.text.iter().map(|(text, _)| text.as_str()).collect();
     let text = canvas.text(&whole, Font { family: &options.font, size, weight: Weight::Bold });
@@ -138,10 +153,10 @@ fn measure(canvas: &Canvas, cell: &Cell, height: f32, options: &BarOptions) -> R
         }
     }
     let width = |part: &Option<Text>| part.as_ref().map_or(0.0, |t| t.width);
-    let picture = if cover { cover_side(height) } else { width(&icon) };
+    let picture = if square { cover_side(height) } else { width(&icon) };
     let gap = if picture > 0.0 && text.is_some() { ICON_GAP } else { 0.0 };
     let width = 2.0 * CELL_PADDING + picture + gap + width(&text);
-    Ok(Measured { icon, cover, text, width })
+    Ok(Measured { icon, square, text, width })
 }
 
 fn wish((group, cells): (&Group, &Vec<Measured>)) -> Wish {
@@ -195,13 +210,18 @@ fn draw_group(
 
         let content = measured.width - 2.0 * CELL_PADDING;
         let mut at = x + CELL_PADDING.max((w - content) / 2.0);
-        if measured.cover {
+        if measured.square {
             let side = cover_side(options.height.into());
             let middle = area.y + area.h / 2.0;
             let picture = Area::new(at, middle - side / 2.0, side, side);
-            match cover {
-                Some(cover) => canvas.image(cover, picture, 4.0),
-                None => canvas.fill(picture, 4.0, colors.muted.alpha(80)),
+            match (cover, &measured.icon) {
+                (Some(cover), None) => canvas.image(cover, picture, 4.0),
+                (_, icon) => {
+                    canvas.fill(picture, 4.0, colors.muted.alpha(60));
+                    if let Some(icon) = icon {
+                        canvas.write(icon, picture, Align::Center, colors.muted);
+                    }
+                }
             }
             at += side + ICON_GAP;
         } else if let (Some(icon), Some((_, tone))) = (&measured.icon, cell.icon) {
@@ -247,6 +267,7 @@ fn glyph(icon: Icon) -> &'static str {
     match icon {
         // Drawn from the picture itself.
         Icon::Cover(_) => "",
+        Icon::Song => "\u{e8d6}",
         Icon::Previous => "\u{e892}",
         Icon::Play => "\u{e768}",
         Icon::Pause => "\u{e769}",
@@ -275,7 +296,7 @@ pub struct Bar {
     scale: f64,
     content: Content,
     hits: Vec<Hit>,
-    hovered: Option<(usize, usize)>,
+    mouse: Mouse,
     /// Turns of the wheel, not yet acted upon.
     wheel: i32,
     drawn: Option<Look>,
@@ -285,13 +306,13 @@ pub struct Bar {
 struct Look {
     rect: Rect,
     scale: f64,
-    hovered: Option<(usize, usize)>,
+    mouse: Mouse,
     config: Arc<Config>,
 }
 
 impl PartialEq for Look {
     fn eq(&self, other: &Self) -> bool {
-        (self.rect, self.scale, self.hovered) == (other.rect, other.scale, other.hovered)
+        (self.rect, self.scale, self.mouse) == (other.rect, other.scale, other.mouse)
             && Arc::ptr_eq(&self.config, &other.config)
     }
 }
@@ -307,7 +328,7 @@ impl Bar {
             scale: 1.0,
             content: Content::default(),
             hits: Vec::new(),
-            hovered: None,
+            mouse: Mouse::default(),
             wheel: 0,
             drawn: None,
         })
@@ -388,22 +409,18 @@ impl Bar {
             self.content = content;
             self.drawn = None;
         }
-        let look = Look {
-            rect: self.rect,
-            scale: self.scale,
-            hovered: self.hovered,
-            config: config.clone(),
-        };
+        let look =
+            Look { rect: self.rect, scale: self.scale, mouse: self.mouse, config: config.clone() };
         if self.drawn.as_ref() == Some(&look) || self.rect.w <= 0 || self.rect.h <= 0 {
             return Ok(());
         }
         let scale = self.scale as f32;
         let size = (self.rect.w as f32 / scale, self.rect.h as f32 / scale);
-        let (content, hovered) = (&self.content, self.hovered);
+        let (content, mouse) = (&self.content, self.mouse);
         let options = &config.bar;
         let background = options.colors.background;
         self.hits = self.panel.paint(canvas, self.rect, self.scale, background, |canvas| {
-            draw(canvas, size, scale, content, cover, hovered, options)
+            draw(canvas, size, scale, content, cover, mouse, options)
         })?;
         self.drawn = Some(look);
         Ok(())
@@ -421,13 +438,18 @@ impl Bar {
         Rect { x: self.rect.x + hit.x, y: self.rect.y, h: self.rect.h, ..hit }
     }
 
-    /// Where a module is on the screen, if it is displayed.
-    pub fn module(&self, module: Module) -> Option<Rect> {
-        let group = self.content.groups.iter().position(|group| group.module == module)?;
-        let mut cells = self.hits.iter().filter(|hit| hit.group == group).map(|hit| hit.rect);
-        let first = cells.next().filter(|_| self.panel.is_visible())?;
+    /// From the first cell of a group to the last one, and the whole height of the bar.
+    fn group(&self, index: usize) -> Option<Rect> {
+        let mut cells = self.hits.iter().filter(|hit| hit.group == index).map(|hit| hit.rect);
+        let first = cells.next()?;
         let end = cells.next_back().unwrap_or(first).right();
         Some(Rect::new(self.rect.x + first.x, self.rect.y, end - first.x, self.rect.h))
+    }
+
+    /// Where a module is on the screen, if it is displayed.
+    pub fn module(&self, module: Module) -> Option<Rect> {
+        let index = self.content.groups.iter().position(|group| group.module == module)?;
+        self.group(index).filter(|_| self.panel.is_visible())
     }
 
     /// Whether something moves by itself.
@@ -441,7 +463,18 @@ impl Bar {
             let cell = self.content.groups.get(group).and_then(|g| g.cells.get(cell));
             cell.is_some_and(|c| c.click.is_some())
         });
-        self.hovered = hit.filter(|_| clickable);
+        self.mouse.hovered = hit.filter(|_| clickable);
+        // Texts may change, but not where to click for the next song.
+        let under = hit.and_then(|(index, _)| Some((index, self.content.groups.get(index)?)));
+        self.mouse.pinned = under
+            .filter(|(_, group)| group.elastic && group.cells.len() > 1)
+            .and_then(|(index, group)| match self.mouse.pinned {
+                Some((module, width)) if module == group.module => Some((module, width)),
+                _ => {
+                    let width = self.group(index)?.w as f32 / self.scale as f32;
+                    Some((group.module, width + 2.0 * BOX_PADDING))
+                }
+            });
         if at.is_some() {
             set_cursor(self.panel.hwnd, clickable);
         }

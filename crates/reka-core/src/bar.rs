@@ -288,6 +288,8 @@ pub enum Tone {
 pub enum Icon {
     /// The picture of the song, with its identifier.
     Cover(u64),
+    /// Music without a picture, or whose picture is not there yet.
+    Song,
     Previous,
     Play,
     Pause,
@@ -458,7 +460,7 @@ pub fn content(
                 button(toggle, Command::PlayPause, true),
                 button(Icon::Next, Command::NextSong, song.can_next),
                 Cell {
-                    icon: song.cover.map(|id| (Icon::Cover(id), Tone::Normal)),
+                    icon: Some((song.cover.map_or(Icon::Song, Icon::Cover), Tone::Normal)),
                     text,
                     click: Some(Command::Run(Action::ShowPlayer)),
                     ..Cell::default()
@@ -694,10 +696,11 @@ mod tests {
         assert_eq!(group.cells[3].icon, Some((Icon::Cover(7), Tone::Normal)));
         assert_eq!(group.progress, None);
 
-        let paused = Song { playing: false, artist: String::new(), ..song };
+        let paused = Song { playing: false, artist: String::new(), cover: None, ..song };
         let group = show(Module::Music, &Status::default(), Some(&paused)).unwrap();
         assert_eq!(text(&group), "Around the World");
         assert_eq!(group.cells[1].icon, Some((Icon::Play, Tone::Normal)));
+        assert_eq!(group.cells[3].icon, Some((Icon::Song, Tone::Normal)));
     }
 
     #[test]

@@ -737,6 +737,9 @@ impl Ui {
 
     /// `anchor` is what was clicked.
     fn run(&mut self, command: Option<Command>, anchor: Rect) {
+        if let Some(command) = &command {
+            log::debug!("command: {command:?}");
+        }
         match command {
             None => {}
             Some(Command::Run(action)) => send(Event::Action(action)),
