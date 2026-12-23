@@ -67,8 +67,15 @@ const SHELL_CLASSES: &[&str] = &[
     "ApplicationManager_DesktopShellWindow",
     "Xaml_WindowedPopupClass",
     "tooltips_class32",
+    // Menus, then the desktop itself.
     "#32768",
+    "#32769",
 ];
+
+/// Whether the window belongs to the desktop, the taskbar, the Start menu...
+pub fn is_shell(id: WindowId) -> bool {
+    SHELL_CLASSES.contains(&class_name(id).as_str())
+}
 
 pub fn classify(id: WindowId) -> Class {
     let h = hwnd(id);
@@ -87,7 +94,7 @@ pub fn classify(id: WindowId) -> Class {
         || rect.h <= 0
         || pid(id) == own_pid()
         || title(id).is_empty()
-        || SHELL_CLASSES.contains(&class_name(id).as_str())
+        || is_shell(id)
     {
         return Class::Never;
     }

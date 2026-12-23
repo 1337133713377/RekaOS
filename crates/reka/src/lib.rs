@@ -5,6 +5,7 @@
 
 pub mod app;
 pub mod autostart;
+pub mod bar;
 pub mod files;
 pub mod ipc;
 pub mod keyboard;

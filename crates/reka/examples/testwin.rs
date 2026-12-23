@@ -1,7 +1,8 @@
 //! A bare window for the end-to-end tests.
 //!
 //! `testwin <title> <x> <y> <width> <height> [option...]`, where options are
-//! `fixed` (not resizable), `tool`, `popup`, `maximized` or `min=<width>`.
+//! `fixed` (not resizable), `tool`, `popup`, `maximized`, `min=<width>`, or `music` to
+//! pretend to be a media player.
 
 #[cfg(not(windows))]
 fn main() {}
@@ -15,9 +16,16 @@ fn main() -> windows::core::Result<()> {
 mod imp {
     use std::sync::atomic::{AtomicI32, Ordering};
 
-    use windows::core::{w, Result, HSTRING};
+    use windows::core::{factory, h, w, Result, HSTRING};
+    use windows::Foundation::TypedEventHandler;
+    use windows::Media::{
+        MediaPlaybackStatus, MediaPlaybackType, SystemMediaTransportControls,
+        SystemMediaTransportControlsButton as Button,
+        SystemMediaTransportControlsButtonPressedEventArgs as ButtonPressed,
+    };
     use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows::Win32::System::WinRT::ISystemMediaTransportControlsInterop;
     use windows::Win32::UI::HiDpi::{
         SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
     };
@@ -71,12 +79,50 @@ mod imp {
                 None,
             )?;
             let _ = ShowWindow(h, if has("maximized") { SW_SHOWMAXIMIZED } else { SW_SHOWNORMAL });
+            // Kept until the end: dropping it would stop the music.
+            let _player = if has("music") { Some(play(h)?) } else { None };
             let mut message = MSG::default();
             while GetMessageW(&mut message, None, 0, 0).0 > 0 {
                 DispatchMessageW(&message);
             }
         }
         Ok(())
+    }
+
+    /// Announces a song, and obeys the buttons.
+    fn play(h: HWND) -> Result<SystemMediaTransportControls> {
+        let interop =
+            factory::<SystemMediaTransportControls, ISystemMediaTransportControlsInterop>()?;
+        // SAFETY: the window exists, and belongs to this process.
+        let controls: SystemMediaTransportControls = unsafe { interop.GetForWindow(h) }?;
+        controls.SetIsPlayEnabled(true)?;
+        controls.SetIsPauseEnabled(true)?;
+        controls.SetIsNextEnabled(true)?;
+        controls.ButtonPressed(&TypedEventHandler::new(
+            |controls: windows::core::Ref<SystemMediaTransportControls>,
+             pressed: windows::core::Ref<ButtonPressed>| {
+                let controls = controls.ok()?;
+                match pressed.ok()?.Button()? {
+                    Button::Pause => controls.SetPlaybackStatus(MediaPlaybackStatus::Paused),
+                    Button::Play => controls.SetPlaybackStatus(MediaPlaybackStatus::Playing),
+                    Button::Next => announce(controls, h!("Aerodynamic")),
+                    _ => Ok(()),
+                }
+            },
+        ))?;
+        controls.SetIsEnabled(true)?;
+        announce(&controls, h!("One More Time"))?;
+        controls.SetPlaybackStatus(MediaPlaybackStatus::Playing)?;
+        Ok(controls)
+    }
+
+    fn announce(controls: &SystemMediaTransportControls, title: &HSTRING) -> Result<()> {
+        let display = controls.DisplayUpdater()?;
+        display.SetType(MediaPlaybackType::Music)?;
+        let song = display.MusicProperties()?;
+        song.SetTitle(title)?;
+        song.SetArtist(h!("Daft Punk"))?;
+        display.Update()
     }
 
     unsafe extern "system" fn procedure(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {

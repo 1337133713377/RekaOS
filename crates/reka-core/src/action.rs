@@ -45,6 +45,7 @@ pub enum Action {
     // Session
     Spawn(String),
     ReloadConfig,
+    ToggleBar,
     ToggleBinds,
     Quit,
 }
@@ -135,6 +136,7 @@ const SIMPLE: &[(&str, Action, &str)] = &[
         "send the workspace to the monitor below",
     ),
     ("reload-config", Action::ReloadConfig, "reload the configuration file"),
+    ("toggle-bar", Action::ToggleBar, "show or hide the status bar"),
     ("toggle-binds", Action::ToggleBinds, "suspend or resume every other key binding"),
     ("quit", Action::Quit, "restore every window and exit"),
 ];

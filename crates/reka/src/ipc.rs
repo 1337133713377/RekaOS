@@ -33,6 +33,7 @@ pub enum Topic {
     Windows,
     Workspaces,
     Monitors,
+    Bar,
     Version,
 }
 

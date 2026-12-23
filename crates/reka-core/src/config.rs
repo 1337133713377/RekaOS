@@ -8,6 +8,7 @@ use serde::Deserialize;
 
 use crate::action::MAX_WORKSPACE;
 use crate::anim::Curve;
+use crate::bar::BarOptions;
 use crate::keys::{Binds, KeyCombo, ModKey};
 use crate::layout::{CenterFocused, LayoutKind};
 
@@ -19,6 +20,7 @@ pub struct Config {
     pub layout: LayoutOptions,
     pub animations: Animations,
     pub border: Border,
+    pub bar: BarOptions,
     pub behavior: Behavior,
     pub rules: Vec<Rule>,
     pub binds: Binds,
@@ -95,6 +97,38 @@ impl TryFrom<String> for Color {
 }
 
 impl<'de> Deserialize<'de> for Color {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        Self::try_from(String::deserialize(d)?).map_err(serde::de::Error::custom)
+    }
+}
+
+/// A color that may be translucent: `#89b4fa` or `#89b4fa80`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Rgba {
+    pub color: Color,
+    pub alpha: u8,
+}
+
+impl TryFrom<String> for Rgba {
+    type Error = String;
+
+    fn try_from(s: String) -> Result<Self, String> {
+        let (color, alpha) = match s.char_indices().nth(7) {
+            Some((end, _)) if s.len() == end + 2 => (&s[..end], &s[end..]),
+            _ => (s.as_str(), "ff"),
+        };
+        let color = Color::try_from(color.to_owned());
+        let alpha = Some(alpha).filter(|a| a.bytes().all(|b| b.is_ascii_hexdigit()));
+        match (color, alpha.and_then(|a| u8::from_str_radix(a, 16).ok())) {
+            (Ok(color), Some(alpha)) => Ok(Self { color, alpha }),
+            _ => Err(format!(
+                "invalid color `{s}`, expected something like `#1e1e2e` or `#1e1e2ef2`"
+            )),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for Rgba {
     fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
         Self::try_from(String::deserialize(d)?).map_err(serde::de::Error::custom)
     }
@@ -199,6 +233,8 @@ struct RawConfig {
     #[serde(default)]
     border: Border,
     #[serde(default)]
+    bar: BarOptions,
+    #[serde(default)]
     behavior: Behavior,
     #[serde(default)]
     rules: Vec<RawRule>,
@@ -237,6 +273,7 @@ impl RawConfig {
         if self.animations.duration_ms > 2000 {
             return Err("animations.duration-ms: must be at most 2000".into());
         }
+        self.bar.validate()?;
 
         let rules = self
             .rules
@@ -265,6 +302,7 @@ impl RawConfig {
             layout,
             animations: self.animations,
             border: self.border,
+            bar: self.bar,
             behavior: self.behavior,
             rules,
             binds,
@@ -334,8 +372,18 @@ mod tests {
         assert_eq!(file.animations.curve, empty.animations.curve);
         assert_eq!(file.border.active, empty.border.active);
         assert_eq!(file.border.inactive, empty.border.inactive);
+        assert_eq!(file.bar, empty.bar);
         assert_eq!(file.behavior.focus_follows_mouse, empty.behavior.focus_follows_mouse);
         assert_eq!(file.behavior.hide_method, empty.behavior.hide_method);
+    }
+
+    #[test]
+    fn translucent_colors() {
+        let c = Config::parse("[bar]\nbackground = '#0102037f'\nmodule-background = '#010203'");
+        let bar = c.unwrap().bar;
+        let color = Color { r: 1, g: 2, b: 3 };
+        assert_eq!(bar.background, Rgba { color, alpha: 0x7f });
+        assert_eq!(bar.module_background, Rgba { color, alpha: 0xff });
     }
 
     #[test]
@@ -383,6 +431,15 @@ mod tests {
             ("[animations]\nduration-ms = 60000", "duration-ms"),
             ("[border]\nactive = 'red'", "red"),
             ("[border]\nactive = '#+12345'", "#+12345"),
+            ("[bar]\nheight = 5", "bar.height"),
+            ("[bar]\nfont-size = 40", "bar.font-size"),
+            ("[bar]\nfont-size = nan", "bar.font-size"),
+            ("[bar]\nleft = ['clock']", "Clock is listed twice"),
+            ("[bar]\nleft = ['weather']", "weather"),
+            ("[bar]\nbackground = '#11223'", "#11223"),
+            ("[bar]\nbackground = '#1122334'", "#1122334"),
+            ("[bar]\nbackground = '#112233+f'", "#112233+f"),
+            ("[bar]\nbackground = '#112233é'", "#112233é"),
             ("[[rules]]\nmode = 'float'", "rules[0]"),
             ("[[rules]]\nexe = '('", "rules[0]"),
             ("[[rules]]\nexe = 'a'\nworkspace = 0", "workspace 0"),

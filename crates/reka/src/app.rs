@@ -10,14 +10,17 @@ use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Receiver;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use reka_core::action::split_command;
 use reka_core::anim::{path_is_clear, Animator};
+use reka_core::bar::{BarOptions, Screen};
 use reka_core::config::{Color, HideMethod, RuleMode};
 use reka_core::wm::Target;
 use reka_core::{
-    Action, Config, Fullscreen, NewWindow, Placement, Point, Rect, Visibility, WindowId, Wm,
+    Action, Config, Fullscreen, MonitorInfo, NewWindow, Placement, Point, Rect, Visibility,
+    WindowId, Wm,
 };
 use serde_json::{json, Value};
 use windows::core::{HSTRING, PCWSTR};
@@ -37,7 +40,7 @@ use crate::ipc::{Request, Response, Topic};
 use crate::session::{self, Original};
 use crate::shell::Shell;
 use crate::window::{self, Class, Margins};
-use crate::{keyboard, monitors, mouse, Event, WindowEvent};
+use crate::{bar, keyboard, monitors, mouse, Event, WindowEvent};
 
 /// Time given to applications to act on a position change.
 const SETTLE: Duration = Duration::from_millis(100);
@@ -117,6 +120,11 @@ pub struct App {
     displays_due: Option<Instant>,
     spawned: Option<Instant>,
     borders_supported: bool,
+    bar: Arc<BarOptions>,
+    /// Toggled by the user, until the next start.
+    bar_shown: bool,
+    /// Something that the bar shows may have changed.
+    bar_due: bool,
     dirty: bool,
     quit: bool,
 }
@@ -137,7 +145,9 @@ impl App {
         });
         // On first run, loading is what created the file.
         let loaded_stamp = loaded_stamp.or_else(|| files::stamp(&config_path));
-        let wm = Wm::new(config.layout.clone(), monitors::list()).ok_or("no usable monitor")?;
+        let bar = Arc::new(config.bar.clone());
+        let wm = Wm::new(config.layout.clone(), usable_monitors(&bar, true))
+            .ok_or("no usable monitor")?;
         let now = Instant::now();
         let mut app = Self {
             events,
@@ -159,6 +169,9 @@ impl App {
             displays_due: None,
             spawned: None,
             borders_supported: true,
+            bar,
+            bar_shown: true,
+            bar_due: true,
             dirty: true,
             quit: false,
         };
@@ -184,10 +197,14 @@ impl App {
                 first.into_iter().chain(self.events.try_iter().take(1000)).collect();
             for event in batch {
                 self.handle(event);
+                self.bar_due = true;
             }
             self.run_timers();
             if self.dirty {
                 self.sync();
+            }
+            if std::mem::take(&mut self.bar_due) {
+                self.publish_bar();
             }
             if !self.animator.is_idle() {
                 self.animate();
@@ -197,6 +214,8 @@ impl App {
     }
 
     fn shut_down(mut self) {
+        // First, so that maximized windows get the whole screen back.
+        bar::stop();
         log::info!("restoring {} windows", self.managed.len());
         for (id, m) in &mut self.managed {
             if std::mem::take(&mut m.marked_fullscreen) {
@@ -215,6 +234,10 @@ impl App {
         self.animator.duration = self.config.animations.duration();
         self.animator.curve = self.config.animations.curve;
         self.wm.set_options(self.config.layout.clone());
+        if *self.bar != self.config.bar {
+            self.bar = Arc::new(self.config.bar.clone());
+            self.on_displays_changed();
+        }
         self.dirty = true;
     }
 
@@ -407,7 +430,8 @@ impl App {
     }
 
     fn on_displays_changed(&mut self) {
-        if !self.wm.set_monitors(monitors::list()) {
+        self.bar_due = true;
+        if !self.wm.set_monitors(usable_monitors(&self.bar, self.bar_shown)) {
             return;
         }
         // The system moved windows around on its own.
@@ -437,6 +461,7 @@ impl App {
         let now = Instant::now();
         if now >= self.next_sweep {
             self.next_sweep = now + SWEEP;
+            self.bar_due = true;
             self.poll_config();
             self.sweep(now);
         }
@@ -727,6 +752,10 @@ impl App {
                 Action::Spawn(command) => self.spawn(command),
                 Action::ReloadConfig => self.reload(),
                 Action::ToggleBinds => keyboard::toggle_suspended(),
+                Action::ToggleBar => {
+                    self.bar_shown = !self.bar_shown;
+                    self.on_displays_changed();
+                }
                 Action::Quit => self.quit = true,
                 other => log::error!("unhandled action: {other}"),
             }
@@ -767,6 +796,7 @@ impl App {
         let value = match topic {
             Topic::Version => Ok(json!(env!("CARGO_PKG_VERSION"))),
             Topic::Monitors => serde_json::to_value(snapshot.monitors),
+            Topic::Bar => Ok(bar::view()),
             Topic::Workspaces => serde_json::to_value(snapshot.workspaces),
             Topic::Windows => snapshot
                 .windows
@@ -781,6 +811,42 @@ impl App {
                 .collect(),
         };
         value.map_or_else(|e| Response::Error(e.to_string()), Response::Ok)
+    }
+
+    // ----- Status bar -----
+
+    fn publish_bar(&mut self) {
+        if !self.bar.enabled || !self.bar_shown {
+            return bar::publish(&self.bar, Vec::new());
+        }
+        // Games, videos and other windows that are not ours can be fullscreen too.
+        let foreign = window::foreground()
+            .filter(|id| !self.managed.contains_key(id) && !window::is_shell(*id))
+            .and_then(window::outer_rect);
+        let snapshot = self.wm.snapshot();
+        let places = snapshot.monitors.iter().map(|m| {
+            let mut screen = Screen { focused: m.focused, ..Screen::default() };
+            for workspace in snapshot.workspaces.iter().filter(|w| w.monitor == m.id) {
+                screen.workspaces.push(workspace.id);
+                if workspace.active {
+                    screen.active = workspace.id;
+                    screen.title = workspace.focused_window.map(window::title).unwrap_or_default();
+                }
+            }
+            let covered = snapshot.windows.iter().any(|w| {
+                w.visible
+                    && w.workspace == m.active_workspace
+                    && matches!(w.fullscreen, Some(Fullscreen::Managed | Fullscreen::App))
+            });
+            bar::Place {
+                monitor: m.id.clone(),
+                bounds: m.bounds,
+                scale: m.scale,
+                covered: covered || foreign.is_some_and(|f| f.contains_rect(&m.bounds)),
+                screen,
+            }
+        });
+        bar::publish(&self.bar, places.collect());
     }
 
     // ----- Applying the state -----
@@ -1009,6 +1075,15 @@ impl App {
             std::thread::sleep(Duration::from_millis(8));
         }
     }
+}
+
+/// Connected monitors, without the room taken by the bar.
+fn usable_monitors(bar: &BarOptions, shown: bool) -> Vec<MonitorInfo> {
+    let mut monitors = monitors::list();
+    if bar.enabled && shown {
+        monitors.iter_mut().for_each(|m| bar.reserve(m));
+    }
+    monitors
 }
 
 fn colorref(c: Color) -> u32 {

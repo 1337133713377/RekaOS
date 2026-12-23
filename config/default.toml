@@ -42,6 +42,42 @@ enabled = true
 active = "#89b4fa"
 inactive = "#45475a"
 
+# Barre d'état, en haut de chaque écran.
+[bar]
+enabled = true
+# "top" ou "bottom"
+position = "top"
+# En pixels logiques, comme les espaces.
+height = 38
+font = "Segoe UI"
+font-size = 13
+
+# Modules, de gauche à droite dans chaque zone. Retirez ceux dont vous ne voulez pas.
+#   workspaces  clic : y aller ; molette : précédent, suivant
+#   window      titre de la fenêtre active
+#   music       Spotify, navigateur, VLC... : tout ce que Windows voit jouer
+#   cpu, memory clic : gestionnaire des tâches
+#   network     clic : paramètres réseau
+#   volume      clic : couper le son ; molette : régler ; clic droit : paramètres
+#   battery     masqué sur un PC sans batterie
+#   clock       date et heure
+left = ["workspaces", "window"]
+center = ["music"]
+right = ["cpu", "memory", "network", "volume", "battery", "clock"]
+
+# Formats de Windows : "HH:mm:ss" pour les secondes, "dddd d MMMM" pour la date
+# complète, "" pour masquer.
+time-format = "HH:mm"
+date-format = "ddd d MMM"
+
+# Deux chiffres de plus règlent l'opacité, de 00 (invisible) à ff.
+background = "#11111b00"
+module-background = "#1e1e2ef2"
+foreground = "#cdd6f4"
+muted = "#9399b2"
+accent = "#89b4fa"
+warning = "#f38ba8"
+
 [behavior]
 # Donne le focus à la fenêtre sous la souris.
 focus-follows-mouse = false
@@ -135,6 +171,7 @@ mode = "ignore"
 "Mod+Shift+0" = "move-to-workspace 10"
 
 # Session
+"Mod+B" = "toggle-bar"
 "Mod+Shift+R" = "reload-config"
 # Suspend tous les raccourcis de Reka, par exemple pour un jeu. Refaire pour revenir.
 "Mod+Escape" = "toggle-binds"

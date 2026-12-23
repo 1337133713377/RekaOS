@@ -16,7 +16,7 @@ use reka::window::{self, Class};
 use reka_core::{Point, Rect, WindowId};
 use serde_json::{json, Value};
 use windows::core::{s, w, HSTRING, PCWSTR};
-use windows::Win32::Foundation::{HANDLE, WAIT_OBJECT_0};
+use windows::Win32::Foundation::{HANDLE, RECT, WAIT_OBJECT_0};
 use windows::Win32::Security::*;
 use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 use windows::Win32::System::Threading::*;
@@ -37,6 +37,8 @@ gaps-inner = 10
 gaps-outer = 10
 [animations]
 duration-ms = 100
+[bar]
+enabled = false
 [[rules]]
 title = ''
 mode = "ignore"
@@ -668,6 +670,152 @@ impl Drop for Suspended {
             let _ = windows::Win32::Foundation::CloseHandle(self.0);
         }
     }
+}
+
+const WITH_BAR: &str = "[bar]\nenabled = true";
+
+/// Work area of the main monitor, according to the system.
+fn system_work_area() -> Rect {
+    let mut r = RECT::default();
+    // SAFETY: this query writes a RECT.
+    unsafe {
+        SystemParametersInfoW(
+            SPI_GETWORKAREA,
+            0,
+            Some((&raw mut r).cast()),
+            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+        )
+    }
+    .unwrap();
+    Rect::new(r.left, r.top, r.right - r.left, r.bottom - r.top)
+}
+
+/// Clicks for real, wherever that lands.
+fn click(rect: Rect) {
+    let p = rect.center();
+    let button = |flags| INPUT {
+        r#type: INPUT_MOUSE,
+        Anonymous: INPUT_0 { mi: MOUSEINPUT { dwFlags: flags, ..Default::default() } },
+    };
+    // SAFETY: the inputs are fully initialized and their size is given.
+    unsafe {
+        SetCursorPos(p.x, p.y).unwrap();
+        std::thread::sleep(Duration::from_millis(50));
+        for flags in [MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP] {
+            SendInput(&[button(flags)], size_of::<INPUT>() as i32);
+            std::thread::sleep(Duration::from_millis(30));
+        }
+    }
+}
+
+impl Reka {
+    fn start_with_bar(name: &str, options: &str) -> Self {
+        let config = CONFIG.replace("[bar]\nenabled = false", options);
+        assert_ne!(config, CONFIG);
+        let reka = Self::start_with(name, |dir| {
+            std::fs::write(dir.join("config.toml"), &config).unwrap();
+            Self::command(env!("CARGO_BIN_EXE_reka"), dir).spawn().unwrap().into()
+        });
+        wait_until("the bar", || reka.bar().is_some_and(|bar| bar["visible"] == true));
+        reka
+    }
+
+    /// The bar of the first monitor.
+    fn bar(&self) -> Option<Value> {
+        self.get("bar").get(0).cloned()
+    }
+
+    fn cells(&self, module: &str) -> Vec<Value> {
+        let bar = self.bar().unwrap_or_default();
+        let cells = bar["cells"].as_array().cloned().unwrap_or_default();
+        cells.into_iter().filter(|cell| cell["module"] == module).collect()
+    }
+
+    fn texts(&self, module: &str) -> Vec<String> {
+        self.cells(module).iter().map(|c| c["text"].as_str().unwrap().to_owned()).collect()
+    }
+
+    fn click_cell(&self, module: &str, index: usize) {
+        click(serde_json::from_value(self.cells(module)[index]["rect"].clone()).unwrap());
+    }
+}
+
+#[test]
+fn status_bar() {
+    let whole = system_work_area();
+    let reka = Reka::start_with_bar("bar", WITH_BAR);
+    let (bounds, work) = reka.monitor();
+    let rect: Rect = serde_json::from_value(reka.bar().unwrap()["rect"].clone()).unwrap();
+    assert_eq!((rect.y, rect.w), (whole.y, bounds.w));
+    assert_eq!(work, Rect { y: rect.bottom(), h: whole.bottom() - rect.bottom(), ..whole });
+    if !is_wine() {
+        wait_until("the system to know", || system_work_area() == work);
+    }
+
+    // Windows go below, and the bar says what is going on.
+    let a = Window::tile(1);
+    assert_eq!(reka.wait_in_place(&a).y, work.y + GAP);
+    wait_until("the title", || reka.texts("window") == ["T1"]);
+    assert_eq!(reka.texts("workspaces"), ["1"]);
+    assert!(!reka.texts("clock")[0].is_empty());
+
+    // Clicking on a workspace goes there, and gives the focus to its window.
+    reka.run("focus-workspace 3");
+    wait_until("workspace 3", || reka.texts("workspaces") == ["1", "3"]);
+    assert!(reka.texts("window").is_empty());
+    reka.click_cell("workspaces", 0);
+    wait_until("workspace 1", || reka.workspace() == 1);
+    reka.wait_in_place(&a);
+    reka.wait_focus(&a);
+
+    // It makes room for fullscreen windows, and goes away on demand.
+    reka.run("toggle-fullscreen");
+    wait_until("the bar to hide", || reka.bar().unwrap()["visible"] == false);
+    assert_eq!(reka.wait_in_place(&a), bounds);
+    reka.run("toggle-fullscreen");
+    wait_until("the bar to return", || reka.bar().unwrap()["visible"] == true);
+    reka.run("toggle-bar");
+    wait_until("no bar", || reka.bar().is_none());
+    wait_until("the whole screen", || reka.monitor().1 == whole);
+    reka.wait_in_place(&a);
+    reka.run("toggle-bar");
+    wait_until("the bar again", || reka.bar().is_some());
+    assert_eq!(reka.monitor().1, work);
+    reka.quit();
+    wait_until("the room to be given back", || system_work_area() == whole);
+
+    // Even without a clean exit.
+    let reka = Reka::start_with_bar("bar-kill", WITH_BAR);
+    if !is_wine() {
+        wait_until("the system to know", || system_work_area() == work);
+    }
+    reka.kill();
+    wait_until("the room to be given back after a crash", || system_work_area() == whole);
+}
+
+#[test]
+fn music() {
+    let options = "[bar]\nenabled = true\nright = ['clock']";
+    let reka = Reka::start_with_bar("music", options);
+    assert!(reka.cells("music").is_empty());
+    if is_wine() {
+        eprintln!("skipped: needs Windows");
+        return;
+    }
+    let _player = Window::open("F1", Rect::new(60, 70, 320, 240), &["music"]);
+    let song = || reka.texts("music").concat();
+    let icon = || reka.cells("music").get(1).map(|c| c["icon"].clone()).unwrap_or_default();
+    wait_until("the song", || song() == "One More Time  Daft Punk");
+    wait_until("the pause button", || icon() == "Pause");
+    reka.click_cell("music", 1);
+    wait_until("the play button", || icon() == "Play");
+    reka.click_cell("music", 1);
+    wait_until("the pause button again", || icon() == "Pause");
+    reka.click_cell("music", 2);
+    wait_until("the next song", || song() == "Aerodynamic  Daft Punk");
+    drop(_player);
+    wait_until("silence", || reka.cells("music").is_empty());
+    reka.quit();
 }
 
 /// Runs Reka with the rights of a program that is not run as administrator.

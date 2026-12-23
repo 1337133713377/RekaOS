@@ -1,0 +1,687 @@
+//! The status bar: its options, what each module shows, and where modules go. Reading
+//! the state of the system and drawing are up to the `reka` crate.
+
+use serde::{Deserialize, Serialize};
+
+use crate::action::Action;
+use crate::config::{Color, Rgba};
+use crate::wm::MonitorInfo;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Module {
+    Workspaces,
+    Window,
+    Music,
+    Cpu,
+    Memory,
+    Network,
+    Volume,
+    Battery,
+    Clock,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Edge {
+    #[default]
+    Top,
+    Bottom,
+}
+
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
+pub struct BarOptions {
+    pub enabled: bool,
+    pub position: Edge,
+    /// In logical pixels, like every other length here.
+    pub height: u16,
+    pub font: String,
+    pub font_size: f32,
+    pub time_format: String,
+    pub date_format: String,
+    pub left: Vec<Module>,
+    pub center: Vec<Module>,
+    pub right: Vec<Module>,
+    pub background: Rgba,
+    pub module_background: Rgba,
+    pub foreground: Color,
+    pub muted: Color,
+    pub accent: Color,
+    pub warning: Color,
+}
+
+impl Default for BarOptions {
+    fn default() -> Self {
+        let rgb = |r, g, b| Color { r, g, b };
+        Self {
+            enabled: true,
+            position: Edge::Top,
+            height: 38,
+            font: "Segoe UI".into(),
+            font_size: 13.0,
+            time_format: "HH:mm".into(),
+            date_format: "ddd d MMM".into(),
+            left: vec![Module::Workspaces, Module::Window],
+            center: vec![Module::Music],
+            right: vec![
+                Module::Cpu,
+                Module::Memory,
+                Module::Network,
+                Module::Volume,
+                Module::Battery,
+                Module::Clock,
+            ],
+            background: Rgba { color: rgb(0x11, 0x11, 0x1b), alpha: 0 },
+            module_background: Rgba { color: rgb(0x1e, 0x1e, 0x2e), alpha: 0xf2 },
+            foreground: rgb(0xcd, 0xd6, 0xf4),
+            muted: rgb(0x93, 0x99, 0xb2),
+            accent: rgb(0x89, 0xb4, 0xfa),
+            warning: rgb(0xf3, 0x8b, 0xa8),
+        }
+    }
+}
+
+impl BarOptions {
+    pub(crate) fn validate(&self) -> Result<(), String> {
+        if !(20..=200).contains(&self.height) {
+            return Err(format!("bar.height: {} is not between 20 and 200", self.height));
+        }
+        // Written so that NaN fails.
+        let largest = f32::from(self.height) * 0.75;
+        if !(6.0..=largest).contains(&self.font_size) {
+            return Err(format!(
+                "bar.font-size: {} is not between 6 and {largest} (three quarters of bar.height)",
+                self.font_size
+            ));
+        }
+        let modules: Vec<Module> = self.modules().collect();
+        for (i, module) in modules.iter().enumerate() {
+            if modules[..i].contains(module) {
+                return Err(format!("bar: module {module:?} is listed twice"));
+            }
+        }
+        Ok(())
+    }
+
+    pub fn modules(&self) -> impl Iterator<Item = Module> + '_ {
+        [&self.left, &self.center, &self.right].into_iter().flatten().copied()
+    }
+
+    /// Height in physical pixels.
+    pub fn thickness(&self, scale: f64) -> i32 {
+        (f64::from(self.height) * scale).round() as i32
+    }
+
+    /// Takes the space of the bar out of the work area. Does nothing if the system
+    /// already did.
+    pub fn reserve(&self, monitor: &mut MonitorInfo) {
+        let thickness = self.thickness(monitor.scale);
+        let (bounds, work) = (monitor.bounds, &mut monitor.work);
+        let (mut top, mut bottom) = (work.y, work.bottom());
+        match self.position {
+            Edge::Top => top = top.max(bounds.y + thickness),
+            Edge::Bottom => bottom = bottom.min(bounds.bottom() - thickness),
+        }
+        // On an absurdly small screen, overlapping the bar beats having no room.
+        if bottom - top >= thickness {
+            (work.y, work.h) = (top, bottom - top);
+        }
+    }
+}
+
+// ----- State -----
+
+/// What the window manager says about one monitor.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Screen {
+    /// The keyboard is on this monitor.
+    pub focused: bool,
+    /// In increasing order, with the one displayed.
+    pub workspaces: Vec<u8>,
+    pub active: u8,
+    /// Title of the focused window of the workspace.
+    pub title: String,
+}
+
+/// What the system says. Unavailable things are `None`, and not shown.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Status {
+    pub cpu: Option<u8>,
+    pub memory: Option<u8>,
+    pub network: Option<Network>,
+    pub volume: Option<Volume>,
+    pub battery: Option<Battery>,
+    pub clock: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Network {
+    Offline,
+    Ethernet,
+    Cellular,
+    /// Signal strength, from 0 to 5.
+    Wifi(u8),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Volume {
+    pub percent: u8,
+    pub muted: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Battery {
+    pub percent: u8,
+    pub plugged: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Song {
+    pub title: String,
+    pub artist: String,
+    pub playing: bool,
+    pub can_previous: bool,
+    pub can_next: bool,
+}
+
+// ----- Content -----
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Tone {
+    Normal,
+    Muted,
+    Warning,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Icon {
+    Previous,
+    Play,
+    Pause,
+    Next,
+    /// From 0 (silent) to 3.
+    Volume(u8),
+    Mute,
+    /// From 0 to 3.
+    Wifi(u8),
+    Ethernet,
+    Cellular,
+    Offline,
+    /// From 0 to 10.
+    Battery(u8),
+    Charging(u8),
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Highlight {
+    #[default]
+    None,
+    /// The displayed workspace of a monitor without the focus.
+    Soft,
+    Strong,
+}
+
+/// What a click or a turn of the wheel does.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Command {
+    Run(Action),
+    PlayPause,
+    PreviousSong,
+    NextSong,
+    ToggleMute,
+    /// In percentage points.
+    ChangeVolume(i8),
+}
+
+/// The smallest part of the bar that can be clicked.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Cell {
+    pub icon: Option<(Icon, Tone)>,
+    pub text: Vec<(String, Tone)>,
+    pub highlight: Highlight,
+    pub click: Option<Command>,
+}
+
+/// What a module shows, in its own box.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Group {
+    pub module: Module,
+    pub cells: Vec<Cell>,
+    /// The text of the last cell may be cut when room is scarce.
+    pub elastic: bool,
+    pub right_click: Option<Command>,
+    pub wheel_up: Option<Command>,
+    pub wheel_down: Option<Command>,
+}
+
+impl Cell {
+    fn text(text: impl Into<String>, tone: Tone) -> Self {
+        Self { text: vec![(text.into(), tone)], ..Self::default() }
+    }
+
+    fn icon(icon: Icon, tone: Tone) -> Self {
+        Self { icon: Some((icon, tone)), ..Self::default() }
+    }
+
+    fn on_click(self, command: Command) -> Self {
+        Self { click: Some(command), ..self }
+    }
+}
+
+const VOLUME_STEP: i8 = 5;
+const LOW_BATTERY: u8 = 15;
+
+/// What a module shows, or `None` when it has nothing to say.
+pub fn content(
+    module: Module,
+    screen: &Screen,
+    status: &Status,
+    song: Option<&Song>,
+) -> Option<Group> {
+    let open = |target: &str| Command::Run(Action::Spawn(target.into()));
+    let mut group = Group {
+        module,
+        cells: Vec::new(),
+        elastic: false,
+        right_click: None,
+        wheel_up: None,
+        wheel_down: None,
+    };
+    let usage = |label: &str, percent: u8| Cell {
+        text: vec![
+            (format!("{label} "), Tone::Muted),
+            (format!("{percent}%"), if percent >= 90 { Tone::Warning } else { Tone::Normal }),
+        ],
+        click: Some(open("taskmgr.exe")),
+        ..Cell::default()
+    };
+
+    match module {
+        Module::Workspaces => {
+            let go = |n: u8| Command::Run(Action::FocusWorkspace(n));
+            for n in &screen.workspaces {
+                let active = *n == screen.active;
+                let tone = if active { Tone::Normal } else { Tone::Muted };
+                let highlight = match (active, screen.focused) {
+                    (false, _) => Highlight::None,
+                    (true, false) => Highlight::Soft,
+                    (true, true) => Highlight::Strong,
+                };
+                let cell = Cell::text(n.to_string(), tone).on_click(go(*n));
+                group.cells.push(Cell { highlight, ..cell });
+            }
+            let lower = screen.workspaces.iter().filter(|n| **n < screen.active).max();
+            let higher = screen.workspaces.iter().filter(|n| **n > screen.active).min();
+            group.wheel_up = lower.copied().map(go);
+            group.wheel_down = higher.copied().map(go);
+        }
+        Module::Window => {
+            let title = one_line(&screen.title);
+            if !title.is_empty() {
+                group.cells.push(Cell::text(title, Tone::Normal));
+            }
+            group.elastic = true;
+        }
+        Module::Music => {
+            let song = song?;
+            let (title, artist) = (one_line(&song.title), one_line(&song.artist));
+            let mut text = Vec::new();
+            if !title.is_empty() {
+                text.push((title, if song.playing { Tone::Normal } else { Tone::Muted }));
+            }
+            if !artist.is_empty() {
+                let separator = if text.is_empty() { "" } else { "  " };
+                text.push((format!("{separator}{artist}"), Tone::Muted));
+            }
+            if text.is_empty() {
+                return None;
+            }
+            let button = |icon, command, enabled| {
+                let cell = Cell::icon(icon, if enabled { Tone::Normal } else { Tone::Muted });
+                Cell { click: enabled.then_some(command), ..cell }
+            };
+            let toggle = if song.playing { Icon::Pause } else { Icon::Play };
+            group.cells = vec![
+                button(Icon::Previous, Command::PreviousSong, song.can_previous),
+                button(toggle, Command::PlayPause, true),
+                button(Icon::Next, Command::NextSong, song.can_next),
+                Cell { text, click: Some(Command::PlayPause), ..Cell::default() },
+            ];
+            group.elastic = true;
+        }
+        Module::Cpu => group.cells.push(usage("CPU", status.cpu?)),
+        Module::Memory => group.cells.push(usage("RAM", status.memory?)),
+        Module::Network => {
+            let cell = match status.network? {
+                Network::Offline => Cell {
+                    text: vec![("Hors ligne".into(), Tone::Muted)],
+                    ..Cell::icon(Icon::Offline, Tone::Muted)
+                },
+                Network::Ethernet => Cell::icon(Icon::Ethernet, Tone::Normal),
+                Network::Cellular => Cell::icon(Icon::Cellular, Tone::Normal),
+                Network::Wifi(bars) => {
+                    Cell::icon(Icon::Wifi(bars.saturating_sub(1).min(3)), Tone::Normal)
+                }
+            };
+            group.cells.push(cell.on_click(open("ms-settings:network")));
+        }
+        Module::Volume => {
+            let volume = status.volume?;
+            let (icon, tone) = match (volume.muted, volume.percent) {
+                (true, _) => (Icon::Mute, Tone::Muted),
+                (false, percent) => (Icon::Volume(percent.min(100).div_ceil(34)), Tone::Normal),
+            };
+            group.cells.push(Cell {
+                icon: Some((icon, tone)),
+                text: vec![(format!("{}%", volume.percent), tone)],
+                highlight: Highlight::None,
+                click: Some(Command::ToggleMute),
+            });
+            group.right_click = Some(open("ms-settings:sound"));
+            group.wheel_up = Some(Command::ChangeVolume(VOLUME_STEP));
+            group.wheel_down = Some(Command::ChangeVolume(-VOLUME_STEP));
+        }
+        Module::Battery => {
+            let battery = status.battery?;
+            let level = ((u16::from(battery.percent.min(100)) + 5) / 10) as u8;
+            let low = battery.percent <= LOW_BATTERY && !battery.plugged;
+            let tone = if low { Tone::Warning } else { Tone::Normal };
+            let icon = if battery.plugged { Icon::Charging(level) } else { Icon::Battery(level) };
+            group.cells.push(Cell {
+                icon: Some((icon, tone)),
+                text: vec![(format!("{}%", battery.percent), tone)],
+                highlight: Highlight::None,
+                click: Some(open("ms-settings:powersleep")),
+            });
+        }
+        Module::Clock => {
+            if !status.clock.is_empty() {
+                group.cells.push(Cell::text(status.clock.as_str(), Tone::Normal));
+            }
+        }
+    }
+    (!group.cells.is_empty()).then_some(group)
+}
+
+/// Titles come from applications and web pages: anything can be in there.
+fn one_line(text: &str) -> String {
+    const LONGEST: usize = 200;
+    // These reorder the text around them, including the rest of the bar's.
+    let harmful = |c: char| matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}');
+    let clean: String = text
+        .chars()
+        .filter(|c| !harmful(*c))
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    let words: Vec<&str> = clean.split_whitespace().collect();
+    words.join(" ").chars().take(LONGEST).collect()
+}
+
+// ----- Layout -----
+
+/// Width that a group would like, and the one it can live with.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Wish {
+    pub ideal: f32,
+    pub least: f32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Span {
+    pub x: f32,
+    pub w: f32,
+}
+
+/// Places the groups of the three sections on a bar of the given width. When room is
+/// scarce, elastic groups shrink first, then whole groups disappear (`None`).
+pub fn arrange(width: f32, gap: f32, sections: [&[Wish]; 3]) -> [Vec<Option<Span>>; 3] {
+    let mut kept = sections.map(|wishes| wishes.iter().copied().map(Some).collect::<Vec<_>>());
+    let total = |kept: &[Vec<Option<Wish>>; 3], size: fn(Wish) -> f32| {
+        let all: Vec<f32> = kept.iter().flatten().flatten().map(|w| size(*w)).collect();
+        all.iter().sum::<f32>() + gap * all.len().saturating_sub(1) as f32
+    };
+    // What matters most is at the ends: workspaces on the left, the clock on the right.
+    while total(&kept, |w| w.least) > width {
+        let [left, center, right] = &mut kept;
+        let from_end = |list: &mut Vec<Option<Wish>>| {
+            list.iter_mut().rev().find(|w| w.is_some()).map(Option::take).is_some()
+        };
+        let only_one = |list: &[Option<Wish>]| list.iter().flatten().count() <= 1;
+        let dropped = from_end(center)
+            || (!only_one(left) && from_end(left))
+            || (right.iter_mut().find(|w| w.is_some()).map(Option::take).is_some())
+            || from_end(left);
+        if !dropped {
+            break;
+        }
+    }
+
+    let least = total(&kept, |w| w.least);
+    let extra = total(&kept, |w| w.ideal) - least;
+    let share = if extra > 0.0 { ((width - least) / extra).clamp(0.0, 1.0) } else { 1.0 };
+    let size = |w: Wish| w.least + (w.ideal - w.least) * share;
+    let place = |wishes: &[Option<Wish>], start: f32| {
+        let mut x = start;
+        let spans = wishes.iter().map(|wish| {
+            wish.map(|wish| {
+                let span = Span { x, w: size(wish) };
+                x += span.w + gap;
+                span
+            })
+        });
+        spans.collect::<Vec<_>>()
+    };
+    let length = |wishes: &[Option<Wish>]| {
+        let sizes: Vec<f32> = wishes.iter().flatten().map(|w| size(*w)).collect();
+        sizes.iter().sum::<f32>() + gap * sizes.len().saturating_sub(1) as f32
+    };
+
+    let [left, center, right] = kept;
+    let (left_length, center_length, right_length) =
+        (length(&left), length(&center), length(&right));
+    let after_left = if left_length > 0.0 { left_length + gap } else { 0.0 };
+    let before_right = if right_length > 0.0 { width - right_length - gap } else { width };
+    // In the middle of the screen, unless a side needs the room.
+    let middle = ((width - center_length) / 2.0).min(before_right - center_length).max(after_left);
+    [place(&left, 0.0), place(&center, middle), place(&right, width - right_length)]
+}
+
+#[cfg(test)]
+mod tests {
+    use proptest::prelude::*;
+
+    use super::*;
+    use crate::geometry::Rect;
+
+    fn screen() -> Screen {
+        Screen { focused: true, workspaces: vec![1, 2, 5], active: 2, title: "Bloc-notes".into() }
+    }
+
+    fn show(module: Module, status: &Status, song: Option<&Song>) -> Option<Group> {
+        content(module, &screen(), status, song)
+    }
+
+    fn text(group: &Group) -> String {
+        group.cells.iter().flat_map(|c| &c.text).map(|(t, _)| t.as_str()).collect()
+    }
+
+    #[test]
+    fn unavailable_things_are_not_shown() {
+        let status = Status::default();
+        for module in [
+            Module::Music,
+            Module::Cpu,
+            Module::Memory,
+            Module::Network,
+            Module::Volume,
+            Module::Battery,
+            Module::Clock,
+        ] {
+            assert_eq!(show(module, &status, None), None, "{module:?}");
+        }
+        assert_eq!(content(Module::Window, &Screen::default(), &status, None), None);
+        assert_eq!(show(Module::Music, &status, Some(&Song::default())), None);
+    }
+
+    #[test]
+    fn workspaces() {
+        let go = |n| Some(Command::Run(Action::FocusWorkspace(n)));
+        let group = show(Module::Workspaces, &Status::default(), None).unwrap();
+        assert_eq!(
+            group.cells.iter().map(|c| c.click.clone()).collect::<Vec<_>>(),
+            [go(1), go(2), go(5)]
+        );
+        let highlights: Vec<_> = group.cells.iter().map(|c| c.highlight).collect();
+        assert_eq!(highlights, [Highlight::None, Highlight::Strong, Highlight::None]);
+        assert_eq!((group.wheel_up, group.wheel_down), (go(1), go(5)));
+
+        // The wheel stops at the ends.
+        let last = Screen { active: 5, focused: false, ..screen() };
+        let group = content(Module::Workspaces, &last, &Status::default(), None).unwrap();
+        assert_eq!((group.wheel_up, group.wheel_down), (go(2), None));
+        assert_eq!(group.cells[2].highlight, Highlight::Soft);
+    }
+
+    #[test]
+    fn music() {
+        let song = Song {
+            title: "  Around\nthe World ".into(),
+            artist: "Daft Punk".into(),
+            playing: true,
+            can_previous: false,
+            can_next: true,
+        };
+        let group = show(Module::Music, &Status::default(), Some(&song)).unwrap();
+        assert_eq!(text(&group), "Around the World  Daft Punk");
+        let clicks: Vec<_> = group.cells.iter().map(|c| c.click.clone()).collect();
+        let toggle = Some(Command::PlayPause);
+        assert_eq!(clicks, [None, toggle.clone(), Some(Command::NextSong), toggle]);
+        assert_eq!(group.cells[1].icon, Some((Icon::Pause, Tone::Normal)));
+
+        let paused = Song { playing: false, artist: String::new(), ..song };
+        let group = show(Module::Music, &Status::default(), Some(&paused)).unwrap();
+        assert_eq!(text(&group), "Around the World");
+        assert_eq!(group.cells[1].icon, Some((Icon::Play, Tone::Normal)));
+    }
+
+    #[test]
+    fn icons_follow_levels() {
+        let icon = |status: Status, module| show(module, &status, None).unwrap().cells[0].icon;
+        let volume = |percent, muted| {
+            let status = Status { volume: Some(Volume { percent, muted }), ..Status::default() };
+            icon(status, Module::Volume).unwrap().0
+        };
+        assert_eq!(volume(0, false), Icon::Volume(0));
+        assert_eq!(volume(1, false), Icon::Volume(1));
+        assert_eq!(volume(50, false), Icon::Volume(2));
+        assert_eq!(volume(100, false), Icon::Volume(3));
+        assert_eq!(volume(100, true), Icon::Mute);
+
+        let battery = |percent, plugged| {
+            let battery = Some(Battery { percent, plugged });
+            icon(Status { battery, ..Status::default() }, Module::Battery).unwrap()
+        };
+        assert_eq!(battery(100, false), (Icon::Battery(10), Tone::Normal));
+        assert_eq!(battery(4, false), (Icon::Battery(0), Tone::Warning));
+        assert_eq!(battery(4, true), (Icon::Charging(0), Tone::Normal));
+
+        let wifi = |bars| {
+            let network = Some(Network::Wifi(bars));
+            icon(Status { network, ..Status::default() }, Module::Network).unwrap().0
+        };
+        assert_eq!([0, 1, 2, 4, 5].map(wifi), [0, 0, 1, 3, 3].map(Icon::Wifi));
+    }
+
+    #[test]
+    fn titles_are_cleaned() {
+        assert_eq!(one_line("a\t\r\n  b\u{202e}c"), "a bc");
+        assert_eq!(one_line(&"é".repeat(5000)).chars().count(), 200);
+        assert_eq!(one_line(" \n "), "");
+    }
+
+    #[test]
+    fn the_bar_takes_its_room_once() {
+        let options = BarOptions::default();
+        let bounds = Rect::new(-1920, 0, 1920, 1080);
+        let mut monitor = MonitorInfo {
+            id: "A".into(),
+            bounds,
+            work: Rect::new(-1920, 0, 1920, 1040),
+            scale: 1.5,
+            primary: true,
+        };
+        options.reserve(&mut monitor);
+        assert_eq!(monitor.work, Rect::new(-1920, 57, 1920, 983));
+        options.reserve(&mut monitor);
+        assert_eq!(monitor.work, Rect::new(-1920, 57, 1920, 983));
+
+        // Under a taskbar that is already there, taller than the bar.
+        let bottom = BarOptions { position: Edge::Bottom, ..options };
+        monitor.work = Rect::new(-1920, 0, 1920, 1000);
+        bottom.reserve(&mut monitor);
+        assert_eq!(monitor.work, Rect::new(-1920, 0, 1920, 1000));
+    }
+
+    fn rigid(w: f32) -> Wish {
+        Wish { ideal: w, least: w }
+    }
+
+    #[test]
+    fn center_is_centered_when_possible() {
+        let spans = arrange(1000.0, 10.0, [&[rigid(100.0)], &[rigid(200.0)], &[rigid(300.0)]]);
+        assert_eq!(spans[0], [Some(Span { x: 0.0, w: 100.0 })]);
+        assert_eq!(spans[1], [Some(Span { x: 400.0, w: 200.0 })]);
+        assert_eq!(spans[2], [Some(Span { x: 700.0, w: 300.0 })]);
+        // Pushed by the right.
+        let spans = arrange(1000.0, 10.0, [&[rigid(100.0)], &[rigid(200.0)], &[rigid(500.0)]]);
+        assert_eq!(spans[1], [Some(Span { x: 290.0, w: 200.0 })]);
+    }
+
+    #[test]
+    fn crowded_bars_keep_the_ends() {
+        let spans = arrange(
+            250.0,
+            10.0,
+            [&[rigid(100.0), rigid(100.0)], &[rigid(100.0)], &[rigid(100.0), rigid(100.0)]],
+        );
+        assert_eq!(spans[0], [Some(Span { x: 0.0, w: 100.0 }), None]);
+        assert_eq!(spans[1], [None]);
+        assert_eq!(spans[2], [None, Some(Span { x: 150.0, w: 100.0 })]);
+    }
+
+    fn wishes() -> impl Strategy<Value = Vec<Wish>> {
+        let wish = (1.0f32..500.0, 0.0f32..=1.0)
+            .prop_map(|(ideal, least)| Wish { ideal, least: ideal * least });
+        prop::collection::vec(wish, 0..6)
+    }
+
+    proptest! {
+        #[test]
+        fn groups_never_overlap_nor_overflow(
+            width in 0.0f32..4000.0, gap in 0.0f32..20.0,
+            left in wishes(), center in wishes(), right in wishes(),
+        ) {
+            const SLACK: f32 = 0.01;
+            let wanted = [&left[..], &center[..], &right[..]];
+            let spans = arrange(width, gap, wanted);
+            let mut end = -gap;
+            for (span, wish) in spans.iter().flatten().zip(wanted.into_iter().flatten()) {
+                let Some(span) = span else { continue };
+                prop_assert!(span.x >= end + gap - SLACK, "{spans:?}");
+                prop_assert!(span.w >= wish.least - SLACK && span.w <= wish.ideal + SLACK);
+                end = span.x + span.w;
+            }
+            prop_assert!(end <= width + SLACK, "{spans:?}");
+
+            // Nothing is cut nor dropped without need.
+            let count = left.len() + center.len() + right.len();
+            let ideal: f32 = wanted.into_iter().flatten().map(|w| w.ideal).sum();
+            if ideal + gap * count.saturating_sub(1) as f32 <= width {
+                for (span, wish) in spans.iter().flatten().zip(wanted.into_iter().flatten()) {
+                    prop_assert!(span.is_some_and(|s| (s.w - wish.ideal).abs() < SLACK));
+                }
+            }
+        }
+    }
+}

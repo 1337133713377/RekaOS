@@ -750,6 +750,7 @@ impl Wm {
             | Action::Spawn(_)
             | Action::ReloadConfig
             | Action::ToggleBinds
+            | Action::ToggleBar
             | Action::Quit => return false,
         }
         true
