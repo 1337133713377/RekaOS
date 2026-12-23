@@ -29,7 +29,8 @@ static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
 const GAP: i32 = 10;
 
 /// Only touches our own windows, whatever else is open on the machine: tiles are
-/// named T1, T2... and floating windows F1, F2...
+/// named T1, T2... and floating windows F1, F2... Each monitor starts with a workspace,
+/// so the tests that need a hidden one use larger numbers.
 const CONFIG: &str = r##"
 mod = "super"
 [layout]
@@ -51,7 +52,7 @@ mode = "float"
 [binds]
 "Mod+Left" = "focus-left"
 "Mod+Right" = "focus-right"
-"Mod+Shift+2" = "move-to-workspace 2"
+"Mod+Shift+5" = "move-to-workspace 5"
 "##;
 
 fn wait<T>(what: &str, mut attempt: impl FnMut() -> Option<T>) -> T {
@@ -211,10 +212,7 @@ impl Reka {
     }
 
     fn monitor(&self) -> (Rect, Rect) {
-        let all = self.get("monitors");
-        let first = &all.as_array().unwrap()[0];
-        let rect = |key: &str| serde_json::from_value(first[key].clone()).unwrap();
-        (rect("bounds"), rect("work_area"))
+        self.monitors()[0]
     }
 
     fn workspace(&self) -> i64 {
@@ -243,12 +241,26 @@ impl Reka {
         );
     }
 
+    /// Bounds and work area of every monitor, the main one first.
+    fn monitors(&self) -> Vec<(Rect, Rect)> {
+        let all = self.get("monitors");
+        let rect = |m: &Value, key: &str| serde_json::from_value(m[key].clone()).unwrap();
+        all.as_array().unwrap().iter().map(|m| (rect(m, "bounds"), rect(m, "work_area"))).collect()
+    }
+
     fn on_screen(&self, w: &Window) -> bool {
-        !window::is_cloaked(w.id) && w.frame().intersects(&self.monitor().0)
+        let frame = w.frame();
+        !window::is_cloaked(w.id) && self.monitors().iter().any(|(b, _)| frame.intersects(b))
     }
 
     fn wait_hidden(&self, w: &Window) {
-        wait_until("the window to be hidden", || !self.on_screen(w));
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while self.on_screen(w) {
+            if Instant::now() > deadline {
+                panic!("{} is still at {:?}\n{}", window::title(w.id), w.frame(), self.log());
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
     }
 
     /// Waits until both the system and Reka give the focus to the window.
@@ -370,18 +382,18 @@ fn workspaces_hide_and_show() {
     reka.wait_in_place(&b);
     reka.wait_focus(&b);
 
-    reka.run("move-to-workspace-silent 2");
+    reka.run("move-to-workspace-silent 5");
     reka.wait_hidden(&b);
     // Through Explorer, unless there is none.
     assert_eq!(window::is_cloaked(b.id), !is_wine());
     reka.wait_focus(&a);
-    reka.run("focus-workspace 2");
+    reka.run("focus-workspace 5");
     reka.wait_in_place(&b);
     reka.wait_hidden(&a);
     reka.wait_focus(&b);
 
     // Nothing keeps the keyboard on an empty workspace.
-    reka.run("focus-workspace 3");
+    reka.run("focus-workspace 6");
     reka.wait_hidden(&b);
     wait_until("the desktop to have the focus", || {
         ![Some(a.id), Some(b.id)].contains(&window::foreground())
@@ -395,11 +407,11 @@ fn workspaces_hide_and_show() {
 
     // Closing the last window of a workspace must not jump to another one, even
     // though the system gives the focus to a hidden window.
-    reka.run("focus-workspace 2");
+    reka.run("focus-workspace 5");
     reka.wait_focus(&b);
     reka.run("close-window");
     wait_until("the window to close", || !window::exists(b.id));
-    stays("still on workspace 2", || reka.workspace() == 2);
+    stays("still on workspace 5", || reka.workspace() == 5);
     assert!(!reka.on_screen(&a));
     assert_ne!(window::foreground(), Some(a.id));
     reka.quit();
@@ -418,8 +430,8 @@ fn keyboard() {
     reka.wait_focus(&a);
     press(&[VK_LWIN, VK_RIGHT]);
     reka.wait_focus(&b);
-    press(&[VK_LWIN, VK_SHIFT, VK_2]);
-    wait_until("workspace 2", || reka.workspace() == 2);
+    press(&[VK_LWIN, VK_SHIFT, VK_5]);
+    wait_until("workspace 5", || reka.workspace() == 5);
     reka.wait_in_place(&b);
     reka.wait_hidden(&a);
     // The Start menu did not open when Super was released.
@@ -640,7 +652,7 @@ fn a_frozen_application_does_not_freeze_the_rest() {
     let frozen = Suspended::new(&b);
     let start = Instant::now();
     for _ in 0..5 {
-        reka.run("focus-workspace 2");
+        reka.run("focus-workspace 5");
         reka.run("focus-workspace 1");
     }
     reka.run("focus-left");
@@ -765,8 +777,8 @@ fn status_bar() {
     assert!(!reka.texts("clock")[0].is_empty());
 
     // Clicking on a workspace goes there, and gives the focus to its window.
-    reka.run("focus-workspace 3");
-    wait_until("workspace 3", || reka.texts("workspaces") == ["1", "3"]);
+    reka.run("focus-workspace 5");
+    wait_until("workspace 5", || reka.texts("workspaces") == ["1", "5"]);
     assert!(reka.texts("window").is_empty());
     reka.click_cell("workspaces", 0);
     wait_until("workspace 1", || reka.workspace() == 1);
@@ -820,6 +832,102 @@ fn music() {
     wait_until("the next song", || song() == "Aerodynamic  Daft Punk");
     drop(_player);
     wait_until("silence", || reka.cells("music").is_empty());
+    reka.quit();
+}
+
+#[test]
+fn several_monitors() {
+    let reka = Reka::start_with_bar("monitors", WITH_BAR);
+    let monitors = reka.monitors();
+    let [(main, main_work), (other, other_work)] = monitors[..] else {
+        eprintln!("skipped: needs two monitors, {monitors:?}");
+        return;
+    };
+    // One bar each.
+    let bars = || reka.get("bar").as_array().unwrap().clone();
+    wait_until("two bars", || bars().iter().filter(|b| b["visible"] == true).count() == 2);
+    for (bar, (bounds, work)) in bars().iter().zip(&monitors) {
+        let rect: Rect = serde_json::from_value(bar["rect"].clone()).unwrap();
+        assert_eq!((rect.x, rect.w), (bounds.x, bounds.w));
+        // Wine puts the second one lower, as if both were on the same monitor.
+        if !is_wine() {
+            assert_eq!((rect.y, rect.bottom()), (bounds.y, work.y));
+        }
+    }
+
+    // Tiles stay on their monitor: those that would stick out are hidden.
+    let a = Window::tile(1);
+    let first = reka.wait_in_place(&a);
+    assert!(main_work.contains_rect(&first), "{first:?}");
+    let b = Window::tile(2);
+    reka.wait_in_place(&b);
+    let c = Window::tile(3);
+    reka.wait_in_place(&c);
+    reka.wait_hidden(&a);
+    reka.run("focus-column-first");
+    reka.wait_focus(&a);
+    assert_eq!(reka.wait_in_place(&a), first);
+    reka.wait_hidden(&c);
+
+    // Past the last column, the next monitor.
+    let ((toward, back, last), (moved, stays)) = if other.x > main.x {
+        (("right", "left", "last"), (&c, &a))
+    } else {
+        (("left", "right", "first"), (&a, &c))
+    };
+    reka.run(&format!("focus-column-{last}"));
+    reka.wait_focus(moved);
+    reka.run(&format!("move-{toward}"));
+    let width = (other_work.w - 3 * GAP) / 2;
+    let (x, y) = (other_work.x + GAP, other_work.y + GAP);
+    let expected = Rect::new(x, y, width, other_work.h - 2 * GAP);
+    assert_eq!(reka.wait_in_place(moved), expected);
+    reka.wait_focus(moved);
+    assert_eq!(reka.workspace(), 2);
+    reka.run(&format!("focus-{back}"));
+    reka.wait_focus(&b);
+    reka.run(&format!("focus-monitor-{toward}"));
+    reka.wait_focus(moved);
+    let shows = |bar: usize, w: &Window| {
+        let title = format!("{:?}", window::title(w.id));
+        bars().get(bar).is_some_and(|bar| bar["cells"].to_string().contains(&title))
+    };
+    wait_until("each bar to show its own window", || shows(0, &b) && shows(1, moved));
+
+    // A workspace changes monitor with its windows.
+    reka.run(&format!("focus-monitor-{back}"));
+    reka.run(&format!("move-workspace-to-monitor-{toward}"));
+    for w in [stays, &b] {
+        assert!(other_work.contains_rect(&reka.wait_in_place(w)));
+    }
+    reka.wait_hidden(moved);
+    reka.run("focus-workspace 2");
+    reka.wait_in_place(moved);
+    reka.wait_hidden(&b);
+
+    // New windows open where the focus is, and floating ones change monitor by moving.
+    reka.run(&format!("focus-monitor-{back}"));
+    let d = Window::tile(4);
+    assert!(main_work.contains_rect(&reka.wait_in_place(&d)));
+    let place = Rect::new(main_work.x + 80, main_work.y + 50, 320, 240);
+    let f = Window::open("F1", place, &[]).focused();
+    reka.wait_in_place(&f);
+    let target = Point { x: other_work.x + 100, y: other_work.y + 100 };
+    window::move_outer_to(f.id, target).unwrap();
+    wait_until("the floating window to change workspace", || {
+        reka.state(&f).is_some_and(|s| s["workspace"] == 2)
+    });
+    assert_eq!(reka.workspace(), 2);
+
+    // Fullscreen covers one monitor, and only its bar goes away.
+    reka.run(&format!("focus-monitor-{back}"));
+    reka.wait_focus(&d);
+    reka.run("toggle-fullscreen");
+    assert_eq!(reka.wait_in_place(&d), main);
+    wait_until("one bar", || {
+        let visible: Vec<_> = bars().iter().map(|b| b["visible"].clone()).collect();
+        visible == [json!(false), json!(true)]
+    });
     reka.quit();
 }
 
