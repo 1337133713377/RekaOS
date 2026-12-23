@@ -45,28 +45,6 @@ jobs:
       # Again, with the very programs that are published.
       - run: cargo build --locked --release -p reka --bins --example testwin
       - run: cargo test --locked --release -p reka --test e2e -- --test-threads=1 --show-output
-      - name: Show the bar (temporary)
-        if: always()
-        shell: pwsh
-        run: |
-          $d = "$env:RUNNER_TEMP\shots"; mkdir $d | Out-Null
-          cargo run --locked -p reka --example barshot -- $d
-          Start-Process target\release\reka.exe; Start-Sleep 3
-          Add-Type -AssemblyName System.Drawing, System.Windows.Forms
-          1..2 | % { Start-Process target\release\examples\testwin.exe -ArgumentList "T$_","60","70","320","240" ; Start-Sleep 1 }
-          Start-Process target\release\examples\testwin.exe -ArgumentList "Music","60","70","320","240","music"; Start-Sleep 5
-          target\release\rekactl.exe get bar
-          $s = [System.Windows.Forms.Screen]::PrimaryScreen; "$($s.Bounds) $($s.WorkingArea)"
-          $b = New-Object System.Drawing.Bitmap $s.Bounds.Width, $s.Bounds.Height
-          [System.Drawing.Graphics]::FromImage($b).CopyFromScreen(0, 0, 0, 0, $b.Size)
-          $b.Save("$d\screen.bmp", [System.Drawing.Imaging.ImageFormat]::Bmp)
-          target\release\rekactl.exe quit; Stop-Process -Name testwin
-          foreach ($f in Get-ChildItem $d\*.bmp) {
-            $m = New-Object System.IO.MemoryStream
-            [System.Drawing.Image]::FromFile($f).Save($m, [System.Drawing.Imaging.ImageFormat]::Png)
-            $t = [Convert]::ToBase64String($m.ToArray())
-            for ($i = 0; $i -lt $t.Length; $i += 3000) { "IMG $($f.BaseName) " + $t.Substring($i, [Math]::Min(3000, $t.Length - $i)) }
-          }
       - name: Check that nothing needs to be installed
         shell: bash
         run: |
@@ -82,6 +60,57 @@ jobs:
             target/release/reka.exe
             target/release/rekactl.exe
           if-no-files-found: error
+
+  debug:
+    name: debug ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2022, windows-2025]
+    steps:
+      - uses: actions/checkout@v5
+      - run: cargo build --locked -p reka --bins --examples
+      - name: Media probe
+        if: always()
+        shell: pwsh
+        run: |
+          Get-Service | ? { $_.Name -match 'NPSM|Audio|Media' } | Format-Table Name, Status, StartType
+          Start-Process target\debug\examples\testwin.exe -ArgumentList "Music","60","70","320","240","music"; Start-Sleep 2
+          target\debug\examples\mediaprobe.exe
+          Get-Service | ? { $_.Name -match 'NPSM' } | Format-Table Name, Status, StartType
+          Stop-Process -Name testwin
+      - name: Pictures
+        if: always()
+        shell: pwsh
+        run: |
+          $d = "$env:RUNNER_TEMP\shots"; mkdir $d | Out-Null
+          target\debug\examples\barshot.exe $d
+          Start-Process target\debug\reka.exe; Start-Sleep 3
+          Add-Type -AssemblyName System.Drawing, System.Windows.Forms
+          1..2 | % { Start-Process target\debug\examples\testwin.exe -ArgumentList "T$_","60","70","320","240" ; Start-Sleep 1 }
+          Start-Process target\debug\examples\testwin.exe -ArgumentList "Music","60","70","320","240","music"; Start-Sleep 5
+          target\debug\rekactl.exe get bar
+          $s = [System.Windows.Forms.Screen]::PrimaryScreen; "$($s.Bounds) $($s.WorkingArea)"
+          $b = New-Object System.Drawing.Bitmap $s.Bounds.Width, $s.Bounds.Height
+          [System.Drawing.Graphics]::FromImage($b).CopyFromScreen(0, 0, 0, 0, $b.Size)
+          $b.Save("$d\screen.bmp", [System.Drawing.Imaging.ImageFormat]::Bmp)
+          target\debug\rekactl.exe quit; Stop-Process -Name testwin
+          foreach ($f in Get-ChildItem $d\*.bmp) {
+            $m = New-Object System.IO.MemoryStream
+            [System.Drawing.Image]::FromFile($f).Save($m, [System.Drawing.Imaging.ImageFormat]::Png)
+            $t = [Convert]::ToBase64String($m.ToArray())
+            for ($i = 0; $i -lt $t.Length; $i += 3000) { "IMG $($f.BaseName) " + $t.Substring($i, [Math]::Min(3000, $t.Length - $i)) }
+          }
+      - name: Traces
+        if: always()
+        shell: pwsh
+        env:
+          REKA_LOG: trace
+        run: |
+          1..3 | % { cargo test --locked -p reka --test e2e -- --test-threads=1 --show-output status_bar tiles_scrolls }
+          exit 0
 
   # Publishes the programs tested above when a version tag is pushed.
   release:
