@@ -8,15 +8,15 @@ use std::mem::size_of;
 use reka_core::{Point, Rect, Size, WindowId};
 use windows::core::{Error, Result, PWSTR};
 use windows::Win32::Foundation::{
-    CloseHandle, ERROR_ACCESS_DENIED, HWND, LPARAM, POINT, RECT, WPARAM,
+    CloseHandle, ERROR_ACCESS_DENIED, FILETIME, HANDLE, HWND, LPARAM, POINT, RECT, WPARAM,
 };
 use windows::Win32::Graphics::Dwm::{
     DwmGetWindowAttribute, DwmSetWindowAttribute, DWMWA_BORDER_COLOR, DWMWA_CLOAKED,
     DWMWA_EXTENDED_FRAME_BOUNDS, DWMWINDOWATTRIBUTE,
 };
 use windows::Win32::System::Threading::{
-    GetCurrentProcessId, OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
-    PROCESS_QUERY_LIMITED_INFORMATION,
+    GetCurrentProcessId, GetProcessTimes, OpenProcess, QueryFullProcessImageNameW,
+    PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{IsWindowEnabled, SendInput, INPUT, INPUT_MOUSE};
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -250,28 +250,42 @@ pub fn pid(id: WindowId) -> u32 {
     pid
 }
 
+/// Runs a query on the process owning the window.
+fn with_process<T>(id: WindowId, query: impl FnOnce(HANDLE) -> Result<T>) -> Result<T> {
+    // SAFETY: the handle is closed below, whatever the query returns, and the query
+    // cannot keep it.
+    unsafe {
+        let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid(id))?;
+        let result = query(process);
+        let _ = CloseHandle(process);
+        result
+    }
+}
+
 /// File name of the executable owning the window, or an empty string.
 pub fn exe_name(id: WindowId) -> String {
-    let query = || -> Result<String> {
-        let mut buffer = vec![0u16; 1024];
+    let path = with_process(id, |process| {
+        let mut buffer = [0u16; 1024];
         let mut len = buffer.len() as u32;
-        // SAFETY: the handle is closed below, on every path, and `len` holds the
-        // capacity of the buffer.
-        unsafe {
-            let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid(id))?;
-            let result = QueryFullProcessImageNameW(
-                process,
-                PROCESS_NAME_WIN32,
-                PWSTR(buffer.as_mut_ptr()),
-                &mut len,
-            );
-            let _ = CloseHandle(process);
-            result?;
-        }
+        let text = PWSTR(buffer.as_mut_ptr());
+        // SAFETY: `len` holds the capacity of the buffer, then the length written.
+        unsafe { QueryFullProcessImageNameW(process, PROCESS_NAME_WIN32, text, &mut len) }?;
         Ok(String::from_utf16_lossy(&buffer[..len as usize]))
-    };
-    let path = query().unwrap_or_default();
-    path.rsplit(['\\', '/']).next().unwrap_or_default().to_owned()
+    });
+    path.unwrap_or_default().rsplit(['\\', '/']).next().unwrap_or_default().to_owned()
+}
+
+/// When the process owning the window started. Together with its identifier, which
+/// the system reuses, this designates one process forever.
+pub fn process_start(id: WindowId) -> Option<u64> {
+    let start = with_process(id, |process| {
+        let mut times = [FILETIME::default(); 4];
+        let [start, exit, kernel, user] = &mut times;
+        // SAFETY: every output is writable.
+        unsafe { GetProcessTimes(process, start, exit, kernel, user) }?;
+        Ok(u64::from(start.dwHighDateTime) << 32 | u64::from(start.dwLowDateTime))
+    });
+    start.ok()
 }
 
 /// Smallest visible size the application accepts for its window.

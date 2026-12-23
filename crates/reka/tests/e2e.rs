@@ -6,6 +6,7 @@
 
 #![cfg(windows)]
 
+use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output};
 use std::sync::{Mutex, MutexGuard};
@@ -14,7 +15,11 @@ use std::time::{Duration, Instant};
 use reka::window::{self, Class};
 use reka_core::{Rect, WindowId};
 use serde_json::Value;
-use windows::core::HSTRING;
+use windows::core::{s, w, HSTRING, PCWSTR};
+use windows::Win32::Foundation::{HANDLE, WAIT_OBJECT_0};
+use windows::Win32::Security::*;
+use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
+use windows::Win32::System::Threading::*;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
@@ -70,9 +75,8 @@ fn stays(what: &str, mut condition: impl FnMut() -> bool) {
 }
 
 fn testwin() -> PathBuf {
-    // Examples are built next to the directory of the test binaries.
-    let exe = std::env::current_exe().unwrap();
-    let path = exe.parent().unwrap().with_file_name("examples").join("testwin.exe");
+    // The place of the test binary itself depends on the version of cargo.
+    let path = Path::new(env!("CARGO_BIN_EXE_reka")).with_file_name("examples").join("testwin.exe");
     assert!(path.exists(), "run `cargo build -p reka --example testwin` first");
     path
 }
@@ -126,25 +130,37 @@ impl Drop for Window {
 }
 
 struct Reka {
-    process: Child,
+    process: OwnedHandle,
     dir: PathBuf,
     _alone: MutexGuard<'static, ()>,
 }
 
 impl Reka {
     fn start(name: &str) -> Self {
-        Self::start_with(name, CONFIG)
+        Self::start_with(name, |dir| {
+            Self::command(env!("CARGO_BIN_EXE_reka"), dir).spawn().unwrap().into()
+        })
     }
 
-    fn start_with(name: &str, config: &str) -> Self {
+    fn start_with(name: &str, spawn: impl FnOnce(&Path) -> OwnedHandle) -> Self {
         let alone = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
         let dir = std::env::temp_dir().join(format!("reka-e2e-{}-{name}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("config.toml"), config).unwrap();
-        let process = Self::command(env!("CARGO_BIN_EXE_reka"), &dir).spawn().unwrap();
-        let reka = Self { process, dir, _alone: alone };
+        std::fs::write(dir.join("config.toml"), CONFIG).unwrap();
+        let reka = Self { process: spawn(&dir), dir, _alone: alone };
         wait_until("reka to answer", || reka.ctl(&["get", "version"]).status.success());
         reka
+    }
+
+    fn has_exited(&self) -> bool {
+        // SAFETY: the handle is open for as long as `self`.
+        unsafe { WaitForSingleObject(HANDLE(self.process.as_raw_handle()), 0) == WAIT_OBJECT_0 }
+    }
+
+    fn kill(&self) {
+        // SAFETY: same as above. Fails if it has already exited, which is fine.
+        let _ = unsafe { TerminateProcess(HANDLE(self.process.as_raw_handle()), 1) };
+        wait_until("reka to die", || self.has_exited());
     }
 
     fn command(exe: &str, dir: &Path) -> Command {
@@ -241,9 +257,9 @@ impl Reka {
         std::fs::read_to_string(self.dir.join("reka").join("reka.log")).unwrap_or_default()
     }
 
-    fn quit(mut self) {
+    fn quit(self) {
         self.run("quit");
-        wait_until("reka to exit", || self.process.try_wait().unwrap().is_some());
+        wait_until("reka to exit", || self.has_exited());
         assert!(!self.dir.join("reka").join("session.json").exists());
     }
 }
@@ -253,8 +269,7 @@ impl Drop for Reka {
         if std::thread::panicking() {
             eprintln!("----- reka.log -----\n{}", self.log());
         }
-        let _ = self.process.kill();
-        let _ = self.process.wait();
+        self.kill();
         // Let the watchdog finish before the next test.
         std::thread::sleep(Duration::from_millis(300));
         let _ = std::fs::remove_dir_all(&self.dir);
@@ -478,13 +493,12 @@ fn everything_returns_to_its_place() {
     wait_until("everything restored after quitting", in_place);
 
     // Killed without warning.
-    let mut reka = Reka::start("kill");
+    let reka = Reka::start("kill");
     reka.run("focus-workspace 5");
     for w in [&a, &b, &m] {
         reka.wait_hidden(w);
     }
-    reka.process.kill().unwrap();
-    reka.process.wait().unwrap();
+    reka.kill();
     wait_until("everything restored after a crash", in_place);
 }
 
@@ -536,11 +550,10 @@ fn a_frozen_application_does_not_freeze_the_rest() {
 }
 
 /// Suspends the thread of a window, which then looks hung.
-struct Suspended(windows::Win32::Foundation::HANDLE);
+struct Suspended(HANDLE);
 
 impl Suspended {
     fn new(w: &Window) -> Self {
-        use windows::Win32::System::Threading::*;
         // SAFETY: the handle is valid from here until it is closed on drop.
         unsafe {
             let thread = GetWindowThreadProcessId(window::hwnd(w.id), None);
@@ -555,10 +568,98 @@ impl Drop for Suspended {
     fn drop(&mut self) {
         // SAFETY: the handle is still open, and never used again.
         unsafe {
-            windows::Win32::System::Threading::ResumeThread(self.0);
+            ResumeThread(self.0);
             let _ = windows::Win32::Foundation::CloseHandle(self.0);
         }
     }
+}
+
+/// Runs Reka with the rights of a program that is not run as administrator.
+fn spawn_unprivileged(dir: &Path) -> OwnedHandle {
+    let exe = HSTRING::from(env!("CARGO_BIN_EXE_reka"));
+    // The environment can only be inherited here.
+    let variables = [("LOCALAPPDATA", dir.to_owned()), ("REKA_CONFIG", dir.join("config.toml"))];
+    let saved = variables.each_ref().map(|(name, _)| (*name, std::env::var_os(name)));
+    for (name, value) in variables {
+        std::env::set_var(name, value);
+    }
+    let mut process = PROCESS_INFORMATION::default();
+    // SAFETY: every output is writable, every size is given, and the label points to
+    // the identifier for as long as it is used.
+    unsafe {
+        let (mut own, mut lowered) = (HANDLE::default(), HANDLE::default());
+        OpenProcessToken(GetCurrentProcess(), TOKEN_ALL_ACCESS, &mut own).unwrap();
+        DuplicateTokenEx(
+            own,
+            TOKEN_ALL_ACCESS,
+            None,
+            SecurityImpersonation,
+            TokenPrimary,
+            &mut lowered,
+        )
+        .unwrap();
+        let mut sid = [0u32; 17];
+        let sid = PSID(sid.as_mut_ptr().cast());
+        let mut size = 68;
+        CreateWellKnownSid(WinMediumLabelSid, None, Some(sid), &mut size).unwrap();
+        let label = TOKEN_MANDATORY_LABEL {
+            Label: SID_AND_ATTRIBUTES { Sid: sid, Attributes: 0x20 }, // SE_GROUP_INTEGRITY
+        };
+        let size = size_of_val(&label) as u32 + size;
+        SetTokenInformation(lowered, TokenIntegrityLevel, (&raw const label).cast(), size).unwrap();
+        CreateProcessAsUserW(
+            Some(lowered),
+            &exe,
+            None,
+            None,
+            None,
+            false,
+            PROCESS_CREATION_FLAGS(0),
+            None,
+            PCWSTR::null(),
+            &STARTUPINFOW { cb: size_of::<STARTUPINFOW>() as u32, ..Default::default() },
+            &mut process,
+        )
+        .unwrap();
+    }
+    for (name, value) in saved {
+        match value {
+            Some(value) => std::env::set_var(name, value),
+            None => std::env::remove_var(name),
+        }
+    }
+    // SAFETY: we own this handle.
+    unsafe { OwnedHandle::from_raw_handle(process.hProcess.0) }
+}
+
+/// Whether windows are protected from less privileged programs here: the tests must
+/// run as administrator, and Wine does not implement this.
+fn can_test_privileges() -> bool {
+    // SAFETY: every output is writable and its size is given.
+    unsafe {
+        let ntdll = GetModuleHandleW(w!("ntdll.dll")).unwrap();
+        let wine = GetProcAddress(ntdll, s!("wine_get_version")).is_some();
+        let (mut token, mut elevated, mut size) = (HANDLE::default(), 0u32, 0);
+        OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token).unwrap();
+        let output = Some((&raw mut elevated).cast());
+        GetTokenInformation(token, TokenElevation, output, 4, &mut size).unwrap();
+        !wine && elevated != 0
+    }
+}
+
+#[test]
+fn administrator_windows_are_left_alone() {
+    if !can_test_privileges() {
+        eprintln!("skipped: needs Windows and administrator rights");
+        return;
+    }
+    let a = Window::tile(1);
+    let before = a.frame();
+    let reka = Reka::start_with("administrator", spawn_unprivileged);
+    wait_until("the window to be noticed", || reka.log().contains("runs as administrator"));
+    assert!(reka.state(&a).is_none());
+    stays("the window does not move", || a.frame() == before);
+    reka.quit();
 }
 
 #[test]

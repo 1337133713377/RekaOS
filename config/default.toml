@@ -53,6 +53,7 @@ hide-method = "auto"
 # Règles par fenêtre. exe, class et title sont des expressions régulières,
 # insensibles à la casse ; toutes celles qui sont présentes doivent correspondre.
 # mode : "tile", "float" ou "ignore". workspace et column-width sont facultatifs.
+# Elles s'appliquent aux fenêtres au moment où elles s'ouvrent.
 [[rules]]
 exe = '^(calculatorapp|calc)\.exe$'
 mode = "float"

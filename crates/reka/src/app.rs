@@ -604,7 +604,13 @@ impl App {
 
         let maximized = window::is_maximized(id);
         let margins = Margins::of(id);
-        let original = Original { id, pid: window::pid(id), rect, maximized };
+        let original = Original {
+            id,
+            pid: window::pid(id),
+            process_start: window::process_start(id),
+            rect,
+            maximized,
+        };
         let expected = self.spawned.is_some_and(|when| when.elapsed() < SPAWN_GRACE);
         let focus = focus
             || expected

@@ -24,8 +24,10 @@ use crate::{files, window};
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Original {
     pub id: WindowId,
-    /// Guards against handles reused by another application.
     pub pid: u32,
+    /// With `pid`, guards against handles reused by another application, including
+    /// after a reboot.
+    pub process_start: Option<u64>,
     pub rect: Rect,
     pub maximized: bool,
 }
