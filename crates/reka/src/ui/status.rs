@@ -188,7 +188,14 @@ impl Probe {
         if check_device || self.audio.is_none() {
             self.open_audio();
         }
-        self.audio.as_ref()?.read().ok()
+        let volume = self.audio.as_ref()?.read();
+        // The output went away for a moment, or the service that manages sound did: what was
+        // opened before is of no use, even if the output is still the same.
+        if let Err(e) = &volume {
+            log::debug!("the output does not answer: {e}");
+            self.audio = None;
+        }
+        volume.ok()
     }
 
     fn open_audio(&mut self) {
@@ -203,7 +210,7 @@ impl Probe {
     }
 
     fn mixer(&mut self) -> Mixer {
-        self.open_audio();
+        self.volume(true);
         self.audio.as_ref().map(|audio| audio.mixer(&mut self.names)).unwrap_or_default()
     }
 

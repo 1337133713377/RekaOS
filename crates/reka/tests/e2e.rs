@@ -1914,10 +1914,24 @@ fn mixer() {
         wait_until("the end of the application", || is_there() == Some(false));
         press(&[VK_ESCAPE]);
         reka.wait_no_panel();
-        let _other = Window::open("T3", Rect::new(160, 160, 400, 300), &["sound"]).focused();
+        let other = Window::open("T3", Rect::new(160, 160, 400, 300), &["sound"]).focused();
         reka.run("show-mixer");
         reka.wait_panel("mixer");
         wait_until("another application", || is_there() == Some(true));
+
+        // Even the service that manages sound can restart.
+        press(&[VK_ESCAPE]);
+        reka.wait_no_panel();
+        drop(other);
+        reka.wait_focus(&a);
+        let restart = "Restart-Service Audiosrv -Force";
+        let done = Command::new("powershell").args(["-NoProfile", "-Command", restart]).status();
+        assert!(done.unwrap().success());
+        wait_until("the volume, once more", || !reka.cells("volume").is_empty());
+        let _last = Window::open("T4", Rect::new(160, 160, 400, 300), &["sound"]).focused();
+        reka.run("show-mixer");
+        reka.wait_panel("mixer");
+        wait_until("applications, once more", || is_there() == Some(true));
     }
     press(&[VK_ESCAPE]);
     reka.wait_no_panel();
