@@ -88,6 +88,22 @@ Shot 'launcher-text' 1.5
 Keys '{ESC}'
 Start-Sleep 0.5
 
+# ----- Several workspaces, seen from further away -----
+Ctl move-to-workspace-silent 2
+Ctl focus-workspace 2
+Open 'explorer.exe' @("$env:SystemDrive\Users") 3
+Open 'charmap.exe' @() 2
+Ctl focus-workspace 1
+Ctl show-overview
+Shot 'overview' 2
+Ctl get panel | Out-File "$Output\overview.json"
+Keys '{DOWN}'
+Shot 'overview-down' 1
+Keys '{ENTER}'
+Shot 'overview-done' 1
+Ctl focus-workspace 1
+Start-Sleep 0.5
+
 if (Test-Path "$PSScriptRoot\scenes.ps1") { . "$PSScriptRoot\scenes.ps1" }
 
 Ctl quit

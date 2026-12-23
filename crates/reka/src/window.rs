@@ -15,7 +15,7 @@ use windows::Win32::Foundation::{
     CloseHandle, ERROR_ACCESS_DENIED, FILETIME, HANDLE, HWND, LPARAM, POINT, RECT, WPARAM,
 };
 use windows::Win32::Graphics::Dwm::{
-    DwmGetWindowAttribute, DwmSetWindowAttribute, DWMWA_BORDER_COLOR, DWMWA_CLOAKED,
+    DwmFlush, DwmGetWindowAttribute, DwmSetWindowAttribute, DWMWA_BORDER_COLOR, DWMWA_CLOAKED,
     DWMWA_EXTENDED_FRAME_BOUNDS, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DEFAULT, DWMWCP_DONOTROUND,
     DWMWINDOWATTRIBUTE,
 };
@@ -479,6 +479,16 @@ pub fn focus_desktop() -> bool {
         set_foreground(unsafe { GetDesktopWindow() })
     } else {
         set_foreground(shell)
+    }
+}
+
+/// Returns at the next refresh of the screen.
+pub fn wait_for_frame() {
+    let start = Instant::now();
+    // SAFETY: no preconditions.
+    let synced = unsafe { DwmFlush() }.is_ok();
+    if !synced || start.elapsed() < Duration::from_millis(1) {
+        std::thread::sleep(Duration::from_millis(8));
     }
 }
 

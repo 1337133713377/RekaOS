@@ -36,7 +36,10 @@ pub enum Event {
     Action(Action),
     /// Something was chosen in the launcher.
     Launch(Launch),
-    /// The same with a button or the wheel of the mouse, there.
+    CloseWindow(WindowId),
+    /// To a workspace, without following it.
+    SendWindow(WindowId, u8),
+    /// An action, with a button or the wheel of the mouse, there.
     Mouse {
         action: Action,
         at: Point,

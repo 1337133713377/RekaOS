@@ -12,6 +12,7 @@ use crate::action::{Action, MAX_WORKSPACE};
 use crate::config::LayoutOptions;
 use crate::geometry::{neighbor, Candidate, Direction, Point, Rect, Size};
 use crate::layout::{LayoutCtx, LayoutKind, Tiling};
+use crate::overview::{Actor, Scene, Stage};
 
 /// Opaque window handle (an `HWND` on Windows).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
@@ -737,9 +738,17 @@ impl Wm {
     }
 
     fn move_to_workspace(&mut self, n: u8, follow: bool) {
-        let Some(id) = self.focused_window() else { return };
-        let from = self.focused_workspace();
-        if n == from {
+        if let Some(id) = self.focused_window() {
+            self.send(id, n, follow);
+        }
+    }
+
+    /// Moves any window to a workspace, and goes there with it if `follow` is set.
+    pub fn send(&mut self, id: WindowId, n: u8, follow: bool) {
+        let Some(from) = self.windows.get(&id).filter(|w| !w.minimized).map(|w| w.workspace) else {
+            return;
+        };
+        if n == from || !(1..=MAX_WORKSPACE).contains(&n) {
             return;
         }
         self.ensure_workspace(n);
@@ -860,6 +869,7 @@ impl Wm {
             | Action::ToggleBar
             | Action::ShowBinds
             | Action::ShowLauncher
+            | Action::ShowOverview
             | Action::ShowPlayer
             | Action::MouseMove
             | Action::MouseResize
@@ -1076,6 +1086,40 @@ impl Wm {
             }
         }
         out
+    }
+
+    /// What the overview shows. The focused monitor also has an empty workspace after the
+    /// others, to go or to send windows there.
+    pub fn stages(&mut self) -> Vec<Stage> {
+        let placements = self.arrange();
+        let stage = |index: usize, monitor: &Monitor| {
+            let here = |ws: &Workspace| ws.monitor == monitor.info.id;
+            let scene = |(n, _): (&u8, &Workspace)| {
+                let mut windows = Vec::new();
+                for p in &placements {
+                    let Some(w) = self.windows.get(&p.id).filter(|w| w.workspace == *n) else {
+                        continue;
+                    };
+                    let above = p.floating || p.fullscreen.is_some();
+                    let rect = if p.fullscreen.is_some() { monitor.info.work } else { p.rect };
+                    windows.push((above, Actor { id: p.id, rect, recency: w.last_focus }));
+                }
+                windows.sort_by_key(|(above, w)| (*above, w.recency));
+                let windows = windows.into_iter().map(|(_, w)| w).collect();
+                Scene { number: *n, active: monitor.active == *n, windows }
+            };
+            let mut workspaces: Vec<Scene> =
+                self.workspaces.iter().filter(|(_, ws)| here(ws)).map(scene).collect();
+            if let Some(last) = workspaces.last().filter(|last| !last.windows.is_empty()) {
+                let is_free = |n: &u8| !self.workspaces.contains_key(n);
+                let next = (last.number..=MAX_WORKSPACE).find(is_free);
+                let next = next.filter(|_| index == self.focused_monitor);
+                let empty = |number| Scene { number, active: false, windows: Vec::new() };
+                workspaces.extend(next.map(empty));
+            }
+            Stage { area: monitor.info.work, scale: monitor.info.scale, workspaces }
+        };
+        self.monitors.iter().enumerate().map(|(index, m)| stage(index, m)).collect()
     }
 
     /// Serializable view of the state, for `rekactl get`.

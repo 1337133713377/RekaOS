@@ -136,6 +136,7 @@ fn families(binds: &Binds) -> Vec<Family> {
         one(WORKSPACES, FocusWorkspaceLast),
         many(WORKSPACES, directions(MoveWorkspaceToMonitor), "Envoyer sur un autre écran"),
         one(PROGRAMS, ShowLauncher),
+        one(WORKSPACES, ShowOverview),
         one(REKA, ShowBinds),
         one(REKA, ShowPlayer),
         one(REKA, ToggleBar),

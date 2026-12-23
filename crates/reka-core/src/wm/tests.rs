@@ -155,6 +155,22 @@ fn check(wm: &mut Wm) {
         assert_eq!(p.visibility, Visibility::Visible);
         assert!(p.floating || p.self_placed() || wm.bounds_for(f).unwrap().contains_rect(&p.rect));
     }
+    // The overview shows each of them once, where it is.
+    let stages = wm.stages();
+    assert_eq!(stages.len(), wm.monitors.len());
+    let mut shown = Vec::new();
+    for (stage, monitor) in stages.iter().zip(&wm.monitors) {
+        assert_eq!(stage.workspaces.iter().filter(|s| s.active).count(), 1);
+        assert!(stage.workspaces.windows(2).all(|two| two[0].number < two[1].number));
+        for scene in &stage.workspaces {
+            let known = wm.workspaces.get(&scene.number);
+            assert!(known.is_none_or(|ws| ws.monitor == monitor.info.id));
+            assert!(known.is_some() || scene.windows.is_empty());
+            shown.extend(scene.windows.iter().map(|w| w.id));
+        }
+    }
+    shown.sort_unstable();
+    assert_eq!(shown, listed);
     // Tiles of a workspace never overlap, as long as they have a sane size.
     for (i, a) in placements.iter().enumerate() {
         for b in &placements[i + 1..] {
@@ -170,6 +186,58 @@ fn check(wm: &mut Wm) {
             }
         }
     }
+}
+
+#[test]
+fn the_overview_has_everything() {
+    let mut wm = wm(two_monitors());
+    // Nothing to add when the last workspace is empty.
+    assert_eq!(wm.stages().iter().map(|s| s.workspaces.len()).collect::<Vec<_>>(), [1, 1]);
+    for n in 1..=3 {
+        open(&mut wm, n);
+    }
+    open_floating(&mut wm, 4);
+    run(&mut wm, "focus-left, toggle-fullscreen");
+    wm.minimize(id(1));
+    let stages = wm.stages();
+    let numbers = |stage: &Stage| stage.workspaces.iter().map(|s| s.number).collect::<Vec<_>>();
+    // An empty one at the end of the focused monitor only. The other one has the second.
+    assert_eq!([numbers(&stages[0]), numbers(&stages[1])], [vec![1, 3], vec![2]]);
+    assert_eq!(stages[0].area, Rect { h: 560, ..LEFT });
+    let scene = &stages[0].workspaces[0];
+    assert!(scene.active && !stages[0].workspaces[1].active);
+    let focused = wm.focused_window().unwrap();
+    let ids: Vec<WindowId> = scene.windows.iter().map(|w| w.id).collect();
+    assert_eq!(ids.len(), 3);
+    // What is above comes last, and a fullscreen window is as large as its workspace.
+    assert_eq!(ids[2], focused);
+    assert_eq!(scene.windows[2].rect, stages[0].area);
+    assert!(scene.windows.iter().all(|w| w.recency <= scene.windows[2].recency));
+}
+
+#[test]
+fn any_window_can_be_sent_away() {
+    let mut wm = single();
+    for n in 1..=3 {
+        open(&mut wm, n);
+    }
+    wm.send(id(1), 5, false);
+    check(&mut wm);
+    assert_eq!((workspace_of(&wm, 1), wm.focused_window()), (5, Some(id(3))));
+    assert_eq!(visible(&mut wm), [2, 3]);
+    wm.send(id(3), 5, true);
+    check(&mut wm);
+    assert_eq!((wm.focused_workspace(), wm.focused_window()), (5, Some(id(3))));
+    // Back to a workspace that is shown.
+    run(&mut wm, "focus-workspace 1");
+    wm.send(id(1), 1, false);
+    check(&mut wm);
+    assert_eq!(visible(&mut wm), [1, 2]);
+    // Nonsense changes nothing.
+    wm.send(id(42), 2, true);
+    wm.send(id(1), 0, true);
+    assert_eq!((workspace_of(&wm, 1), wm.focused_workspace()), (1, 1));
+    check(&mut wm);
 }
 
 #[test]
@@ -658,6 +726,7 @@ enum Op {
         y: i32,
     },
     Monitors(u8),
+    Send(i64, u8, bool),
     Act(Action),
 }
 
@@ -686,9 +755,10 @@ fn op() -> impl Strategy<Value = Op> {
         1 => (id.clone(), any::<Option<bool>>()).prop_map(|(id, s)| Op::SelfFullscreen(id, s)),
         2 => (id.clone(), -900i32..900, -500i32..500, 0..1000i32, 0..1000i32)
             .prop_map(|(id, dx, dy, x, y)| Op::Pull { id, dx, dy, x, y }),
-        2 => (id, -900i32..900, -500i32..500, prop_oneof![Just(0), -300i32..300], -100i32..2200, -100i32..800)
+        2 => (id.clone(), -900i32..900, -500i32..500, prop_oneof![Just(0), -300i32..300], -100i32..2200, -100i32..800)
             .prop_map(|(id, dx, dy, dw, x, y)| Op::Drag { id, dx, dy, dw, x, y }),
         1 => (0u8..8).prop_map(Op::Monitors),
+        2 => (id.clone(), 0u8..6, any::<bool>()).prop_map(|(id, n, follow)| Op::Send(id, n, follow)),
         10 => action().prop_map(Op::Act),
     ]
 }
@@ -763,6 +833,7 @@ proptest! {
                     let some = (0..3).filter(|i| mask & (1 << i) != 0).map(|i| all[i].clone());
                     wm.set_monitors(some.collect());
                 }
+                Op::Send(n, to, follow) => wm.send(id(n), to, follow),
                 Op::Act(action) => { wm.run(&action); }
             }
             check(&mut wm);

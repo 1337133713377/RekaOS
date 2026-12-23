@@ -7,7 +7,7 @@ use crate::action::Action;
 use crate::config::{Color, Rgba};
 use crate::launcher::Launch;
 use crate::theme::Palette;
-use crate::wm::MonitorInfo;
+use crate::wm::{MonitorInfo, WindowId};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -333,6 +333,9 @@ pub enum Command {
     SetAutostart(bool),
     /// Opens the menu of Reka.
     ShowMenu,
+    CloseWindow(WindowId),
+    /// To a workspace, without following it.
+    SendWindow(WindowId, u8),
     Launch(Launch),
     /// Puts a text in the clipboard.
     Copy(String),

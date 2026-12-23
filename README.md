@@ -13,6 +13,8 @@ Un gestionnaire de fenêtres en tuiles pour Windows 10 et 11, dans l'esprit de
 - **Souris** : `Win` + clic déplace ou redimensionne une fenêtre depuis n'importe où, en
   montrant où elle ira. `Win` + molette change de workspace. Focus au survol en option.
 - **Lanceur** (`Win+D`) d'applications, de fenêtres et d'actions, qui calcule aussi.
+- **Vue d'ensemble** (`Win+O`) : tous les workspaces de loin, avec leurs fenêtres en direct,
+  à la souris ou au clavier.
 - **Barre d'état** en haut de chaque écran, comme Waybar : workspaces, titre, musique avec
   ses boutons, processeur, mémoire, réseau, volume, batterie, heure.
 - **Bordures** de l'épaisseur voulue, arrondies et en dégradé, y compris sur Windows 10.
@@ -47,6 +49,7 @@ modifier la configuration, de suspendre les raccourcis et de lancer Reka avec Wi
 | --- | --- |
 | `Win+F1` | aide-mémoire des raccourcis |
 | `Win+D` | lanceur |
+| `Win+O` | vue d'ensemble |
 | `Win+Entrée` | ouvrir Windows Terminal |
 | `Win+Q` | fermer la fenêtre |
 | `Win+flèches` | changer de fenêtre, ou d'écran au bord |
@@ -94,6 +97,24 @@ Les raccourcis Windows les plus utiles sont laissés libres : `Win+E`, `R`, `V`,
 | un calcul (`1920/3`, `15% * 80`) | copie le résultat |
 | une adresse (`github.com`) | l'ouvre dans le navigateur |
 | n'importe quoi d'autre | l'exécute, ou le cherche sur le web |
+
+## Vue d'ensemble
+
+`Win+O` recule jusqu'à montrer tous les workspaces de chaque écran, l'un au-dessus de
+l'autre, avec l'image de leurs fenêtres en direct : une vidéo continue de tourner.
+
+| Clavier et souris | Action |
+| --- | --- |
+| flèches, ou `H` `J` `K` `L` | choisir une fenêtre |
+| `Tab`, `Page suivante` / `précédente`, molette | choisir un workspace |
+| `Entrée`, `Espace`, `Win+O`, ou un clic | y aller |
+| `1` … `9` | aller à ce workspace |
+| glisser une fenêtre | l'envoyer dans un autre workspace |
+| `Suppr`, ou clic molette | la fermer |
+| `Échap`, ou un clic à côté | revenir où l'on était |
+
+Les raccourcis habituels marchent aussi, sur la fenêtre choisie. Le dernier workspace est
+vide : y glisser une fenêtre en crée un nouveau.
 
 ## Barre d'état
 

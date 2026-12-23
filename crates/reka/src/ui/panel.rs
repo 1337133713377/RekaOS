@@ -1,10 +1,17 @@
 //! A window that shows a drawing, with transparency.
 
+use std::mem::size_of;
+
 use reka_core::config::Rgba;
 use reka_core::{Rect, Size};
-use windows::core::{w, Result, PCWSTR};
+use windows::core::{w, Result, BOOL, PCWSTR};
 use windows::Win32::Foundation::{COLORREF, HWND, POINT, SIZE};
-use windows::Win32::Graphics::Gdi::{AC_SRC_ALPHA, AC_SRC_OVER, BLENDFUNCTION};
+use windows::Win32::Graphics::Dwm::{
+    DwmSetWindowAttribute, DWMWA_CLOAK, DWMWA_TRANSITIONS_FORCEDISABLED, DWMWINDOWATTRIBUTE,
+};
+use windows::Win32::Graphics::Gdi::{
+    BitBlt, GetDC, ReleaseDC, AC_SRC_ALPHA, AC_SRC_OVER, BLENDFUNCTION, SRCCOPY,
+};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
@@ -32,12 +39,17 @@ pub enum Kind {
     Border,
     /// Above everything, and clicks go through it.
     Hint,
+    /// Like [`Focusable`](Self::Focusable), without transparency: the system can draw
+    /// pictures of other windows over the drawing.
+    Opaque,
 }
 
 pub struct Panel {
     pub hwnd: HWND,
     kind: Kind,
     surface: Option<Surface>,
+    /// Of an opaque window.
+    rect: Option<Rect>,
     visible: bool,
 }
 
@@ -51,11 +63,13 @@ impl Panel {
             Kind::Hint => {
                 (WS_EX_TOPMOST | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE, borders::HINT_CLASS)
             }
+            Kind::Opaque => (WS_EX_TOPMOST, CLASS),
         };
+        let layered = if kind == Kind::Opaque { WINDOW_EX_STYLE(0) } else { WS_EX_LAYERED };
         // SAFETY: the class is registered. The window is destroyed on drop.
         let hwnd = unsafe {
             CreateWindowExW(
-                style | WS_EX_LAYERED | WS_EX_TOOLWINDOW,
+                style | layered | WS_EX_TOOLWINDOW,
                 class,
                 w!("Reka"),
                 WS_POPUP,
@@ -69,7 +83,11 @@ impl Panel {
                 None,
             )?
         };
-        Ok(Self { hwnd, kind, surface: None, visible: false })
+        let panel = Self { hwnd, kind, surface: None, rect: None, visible: false };
+        if kind == Kind::Opaque {
+            panel.set_flag(DWMWA_TRANSITIONS_FORCEDISABLED, true);
+        }
+        Ok(panel)
     }
 
     /// Draws the content, and puts the window there.
@@ -87,6 +105,12 @@ impl Panel {
             None => Surface::new(size)?,
         };
         let result = canvas.draw(&surface, scale, background, draw)?;
+        if self.kind == Kind::Opaque {
+            self.surface = Some(surface);
+            self.place(rect)?;
+            self.present();
+            return Ok(result);
+        }
         let position = POINT { x: rect.x, y: rect.y };
         let extent = SIZE { cx: size.w, cy: size.h };
         // SAFETY: every pointer is valid during the call, and the bitmap has the size
@@ -106,6 +130,51 @@ impl Panel {
         }
         self.surface = Some(surface);
         Ok(result)
+    }
+
+    /// Moves an opaque window.
+    fn place(&mut self, rect: Rect) -> Result<()> {
+        if self.rect != Some(rect) {
+            let flags = SWP_NOZORDER | SWP_NOACTIVATE;
+            // SAFETY: no pointers involved.
+            unsafe { SetWindowPos(self.hwnd, None, rect.x, rect.y, rect.w, rect.h, flags)? };
+            self.rect = Some(rect);
+        }
+        Ok(())
+    }
+
+    /// Copies the drawing to an opaque window. The system forgets it while it is hidden.
+    pub fn present(&self) {
+        let Some(surface) = self.surface.as_ref().filter(|_| self.kind == Kind::Opaque) else {
+            return;
+        };
+        let Size { w, h } = surface.size();
+        // SAFETY: the window belongs to this thread, and its DC is released after use. The
+        // bitmap has this size.
+        unsafe {
+            let dc = GetDC(Some(self.hwnd));
+            if let Err(e) = BitBlt(dc, 0, 0, w, h, Some(surface.dc()), 0, 0, SRCCOPY) {
+                log::debug!("could not show a drawing: {e}");
+            }
+            ReleaseDC(Some(self.hwnd), dc);
+        }
+    }
+
+    /// Lets a window get ready before anyone sees it.
+    pub fn set_cloaked(&self, cloaked: bool) {
+        self.set_flag(DWMWA_CLOAK, cloaked);
+    }
+
+    fn set_flag(&self, attribute: DWMWINDOWATTRIBUTE, on: bool) {
+        let value = BOOL::from(on);
+        let size = size_of::<BOOL>() as u32;
+        // SAFETY: `value` is valid during the call, and has this size.
+        let result = unsafe {
+            DwmSetWindowAttribute(self.hwnd, attribute, std::ptr::from_ref(&value).cast(), size)
+        };
+        if let Err(e) = result {
+            log::debug!("could not change {attribute:?} of a window: {e}");
+        }
     }
 
     /// Changes the transparency of the whole window, from 0 (invisible) to 255.

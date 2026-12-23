@@ -13,14 +13,16 @@ pub mod decode;
 pub mod launcher;
 pub mod media;
 pub mod menu;
+pub mod overview;
 pub mod panel;
 pub mod player;
 pub mod sheet;
 pub mod status;
+pub mod thumbnail;
 pub mod tray;
 
 use std::cell::{Cell, RefCell};
-use std::mem::size_of;
+use std::mem::{size_of, Discriminant};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
@@ -28,6 +30,7 @@ use std::time::{Duration, Instant};
 
 use reka_core::bar::{content, Command, Module, Screen, Status};
 use reka_core::keys::Mods;
+use reka_core::overview::{Choice, Stage};
 use reka_core::{Action, Config, MonitorInfo, Point, Rect, WindowId};
 use serde_json::{json, Value};
 use windows::core::{w, Error, Result};
@@ -37,8 +40,8 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::{GetCurrentThreadId, INFINITE};
 use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT, VIRTUAL_KEY, VK_CONTROL, VK_LWIN,
-    VK_MENU, VK_RWIN, VK_SHIFT,
+    GetKeyState, ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
+    VIRTUAL_KEY, VK_CONTROL, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT,
 };
 use windows::Win32::UI::Shell::{ABN_POSCHANGED, NINF_KEY, NIN_SELECT};
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -49,6 +52,7 @@ use self::catalog::Catalog;
 use self::launcher::Launcher;
 use self::media::Playing;
 use self::menu::Menu;
+use self::overview::Overview;
 use self::panel::Panel;
 use self::player::Player;
 use self::sheet::Sheet;
@@ -68,12 +72,14 @@ pub struct Place {
 }
 
 /// What can be displayed over everything else.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum Overlay {
     Sheet,
     Player,
     /// With the open windows and their workspaces.
     Launcher(Vec<(WindowId, u8)>),
+    /// With what the monitors show, and what is chosen at first.
+    Overview(Vec<Stage>, Choice),
 }
 
 /// Where a panel appears.
@@ -92,9 +98,36 @@ struct Live<'a> {
 
 /// A window over the rest. It has the keyboard, and goes away when it loses it.
 trait View {
+    /// The one that has the keyboard.
     fn panel(&self) -> &Panel;
     fn panel_mut(&mut self) -> &mut Panel;
+    /// What to add to the points of one of its windows, or `None` if it is not its own.
+    fn offset(&self, window: HWND) -> Option<Point> {
+        (self.panel().hwnd == window).then(Point::default)
+    }
+    fn show(&mut self) {
+        self.panel_mut().set_visible(true);
+    }
+    /// Whether it appears little by little.
+    fn fades(&self) -> bool {
+        true
+    }
     fn handle(&mut self, input: Input) -> Reaction;
+    /// What opens it was asked once more.
+    fn toggled(&mut self) -> Reaction {
+        Reaction::CLOSE
+    }
+    /// Goes away. Returns when it can be destroyed: closing the active window would let the
+    /// system choose the next one, so the window manager first gives the focus to the right
+    /// one.
+    fn leave(&mut self) -> Duration {
+        self.panel().set_opacity(0);
+        CLOSE_DELAY
+    }
+    /// Whether it still has something to show without the keyboard, while it goes away.
+    fn outlives_focus(&self) -> bool {
+        false
+    }
     /// Draws it again if something changed.
     fn refresh(&mut self, _: &Canvas, _: &Live) -> Result<()> {
         Ok(())
@@ -103,12 +136,30 @@ trait View {
     fn is_moving(&self) -> bool {
         false
     }
+    /// Whether it changes at each frame of the screen.
+    fn is_animated(&self) -> bool {
+        false
+    }
     /// For the mouse cursor.
     fn is_clickable(&self, _: Point) -> bool {
         false
     }
     /// For `rekactl get panel`.
     fn describe(&self) -> Value;
+
+    // ----- For the overview -----
+
+    fn choice(&self) -> Option<Choice> {
+        None
+    }
+    /// Something changed in the workspaces.
+    fn update(&mut self, _: Vec<Stage>) -> Reaction {
+        Reaction::default()
+    }
+    /// The user wants to go somewhere.
+    fn steer(&mut self, _: Action) -> Reaction {
+        Reaction::default()
+    }
 }
 
 /// What a view wants after some input.
@@ -137,6 +188,13 @@ struct Shared {
     toggle: Option<(Overlay, Spot)>,
     /// A panel has, or will soon have, the keyboard.
     occupied: bool,
+    /// What is chosen in the overview, while it is open.
+    choice: Option<Choice>,
+    /// Whether it needs to know what changes: also while it goes away.
+    staged: bool,
+    stages: Option<Vec<Stage>>,
+    /// Actions for the overview.
+    steps: Vec<Action>,
     /// Told once everything is cleaned up.
     quit: Option<Sender<()>>,
     /// What is displayed, for `rekactl get bar` and `rekactl get panel`.
@@ -157,6 +215,10 @@ fn shared() -> MutexGuard<'static, Shared> {
             playing: None,
             toggle: None,
             occupied: false,
+            choice: None,
+            staged: false,
+            stages: None,
+            steps: Vec::new(),
             quit: None,
             view: json!([]),
             panel_view: Value::Null,
@@ -217,8 +279,50 @@ pub fn publish(config: &Arc<Config>, places: Vec<Place>) {
 
 /// Opens a panel, or closes it.
 pub fn toggle(overlay: Overlay, spot: Spot) {
-    shared().toggle = Some((overlay, spot));
+    let mut shared = shared();
+    if let (Overlay::Overview(_, choice), false) = (&overlay, shared.staged) {
+        // From now on.
+        (shared.choice, shared.staged) = (Some(*choice), true);
+    }
+    shared.toggle = Some((overlay, spot));
+    drop(shared);
     wake();
+}
+
+/// What is chosen in the overview, if it is open.
+pub fn choice() -> Option<Choice> {
+    shared().choice
+}
+
+/// Gives an action to the overview, if it is open and if the action is about what it shows.
+/// Returns whether it is.
+pub fn steer(action: &Action) -> bool {
+    let is_about = matches!(
+        action,
+        Action::Focus(_)
+            | Action::FocusWindow(_)
+            | Action::FocusWorkspace(_)
+            | Action::FocusWorkspaceNext
+            | Action::FocusWorkspacePrev
+            | Action::FocusWorkspaceLast
+    );
+    let mut shared = shared();
+    if !is_about || shared.choice.is_none() {
+        return false;
+    }
+    shared.steps.push(action.clone());
+    drop(shared);
+    wake();
+    true
+}
+
+/// Shows what changed in the overview. `stages` is called if it is displayed.
+pub fn update_stages(stages: impl FnOnce() -> Vec<Stage>) {
+    if !shared().staged {
+        return;
+    }
+    let stages = Some(stages());
+    change(|shared| &mut shared.stages, stages);
 }
 
 /// Whether a panel has the keyboard, or is about to.
@@ -256,6 +360,8 @@ pub fn panel_view() -> Value {
 
 const WM_APPBAR: u32 = WM_APP + 1;
 const WM_TRAY: u32 = WM_APP + 2;
+/// The left button of the mouse is held.
+const MK_LBUTTON: usize = 1;
 /// Like [`NIN_SELECT`], with the keyboard.
 const NIN_KEYSELECT: u32 = NIN_SELECT | NINF_KEY;
 
@@ -264,8 +370,13 @@ const NIN_KEYSELECT: u32 = NIN_SELECT | NINF_KEY;
 enum Input {
     Hover(Point),
     Leave,
+    /// The left button is down. It comes before [`Click`](Self::Click), when it is released.
+    Press(Point),
+    /// Moved since then.
+    Drag(Point),
     Click(Point),
     RightClick(Point),
+    MiddleClick(Point),
     Wheel(i32, Point),
     /// Virtual key code.
     Key(u8, Mods),
@@ -273,6 +384,8 @@ enum Input {
     Unit(u16),
     /// Another window got the keyboard.
     Deactivated,
+    /// What an opaque window showed is lost.
+    Exposed,
     /// Asked to close, by Alt+F4 or another program.
     Close,
     /// Other bars moved.
@@ -280,6 +393,23 @@ enum Input {
     /// The icon in the notification area was clicked, at this point of the screen.
     Tray(Point),
     ExplorerRestarted,
+}
+
+impl Input {
+    /// With points seen from somewhere else.
+    fn offset(self, by: Point) -> Self {
+        let from = |p: Point| Point { x: p.x + by.x, y: p.y + by.y };
+        match self {
+            Self::Hover(p) => Self::Hover(from(p)),
+            Self::Press(p) => Self::Press(from(p)),
+            Self::Drag(p) => Self::Drag(from(p)),
+            Self::Click(p) => Self::Click(from(p)),
+            Self::RightClick(p) => Self::RightClick(from(p)),
+            Self::MiddleClick(p) => Self::MiddleClick(from(p)),
+            Self::Wheel(delta, p) => Self::Wheel(delta, from(p)),
+            other => other,
+        }
+    }
 }
 
 thread_local! {
@@ -297,10 +427,22 @@ unsafe extern "system" fn on_message(h: HWND, message: u32, w: WPARAM, l: LPARAM
         wake();
     };
     match message {
+        WM_MOUSEMOVE if w.0 & MK_LBUTTON != 0 => note(Input::Drag(point())),
         WM_MOUSEMOVE => note(Input::Hover(point())),
         WM_MOUSELEAVE => note(Input::Leave),
-        WM_LBUTTONUP => note(Input::Click(point())),
+        WM_LBUTTONDOWN => {
+            // Until it is released, even outside.
+            // SAFETY: no preconditions.
+            unsafe { SetCapture(h) };
+            note(Input::Press(point()));
+        }
+        WM_LBUTTONUP => {
+            // SAFETY: no preconditions.
+            let _ = unsafe { ReleaseCapture() };
+            note(Input::Click(point()));
+        }
         WM_RBUTTONUP => note(Input::RightClick(point())),
+        WM_MBUTTONUP => note(Input::MiddleClick(point())),
         WM_MOUSEWHEEL => {
             let mut p = POINT { x: point().x, y: point().y };
             // SAFETY: `p` is writable. This message has screen coordinates.
@@ -315,6 +457,11 @@ unsafe extern "system" fn on_message(h: HWND, message: u32, w: WPARAM, l: LPARAM
         // Nothing to choose with Alt here: the system would beep.
         WM_SYSCHAR => {}
         WM_ACTIVATE if w.0 as u16 == WA_INACTIVE as u16 => note(Input::Deactivated),
+        WM_PAINT => {
+            note(Input::Exposed);
+            // SAFETY: the arguments are the ones we received.
+            return unsafe { DefWindowProcW(h, message, w, l) };
+        }
         // Clicking on a bar must not take the focus away.
         WM_MOUSEACTIVATE => return LRESULT(MA_NOACTIVATE as isize),
         // The cursor is chosen when the mouse moves.
@@ -446,6 +593,8 @@ const FRAME: Duration = Duration::from_millis(12);
 
 struct Open {
     view: Box<dyn View>,
+    /// What opens it, if it can be asked again.
+    overlay: Option<Discriminant<Overlay>>,
     /// Appearing since then, for this long.
     fading: Option<(Instant, Duration)>,
     /// Did not get the keyboard yet: until when to ask for it.
@@ -480,15 +629,17 @@ struct Ui {
 impl Ui {
     /// Makes the windows match the shared state. Returns false to stop.
     fn refresh(&mut self) -> bool {
-        let (config, places, status, playing, toggle) = {
+        let (config, places, status, playing, toggle, stages, steps) = {
             let mut shared = shared();
             if shared.quit.is_some() {
                 return false;
             }
             let toggle = shared.toggle.take();
             shared.occupied |= toggle.is_some();
+            let (stages, steps) = (shared.stages.take(), std::mem::take(&mut shared.steps));
             let Shared { config, places, status, playing, .. } = &*shared;
-            (config.clone(), places.clone(), status.clone(), playing.clone(), toggle)
+            let (status, playing) = (status.clone(), playing.clone());
+            (config.clone(), places.clone(), status, playing, toggle, stages, steps)
         };
         let live = Live { playing: playing.as_ref(), now: media::now() };
         let suspended = keyboard::is_suspended();
@@ -507,6 +658,12 @@ impl Ui {
         if let Some((overlay, spot)) = toggle {
             self.toggle(overlay, spot, &live, &config);
         }
+        if let Some(stages) = stages {
+            self.react(|view| view.update(stages));
+        }
+        for step in steps {
+            self.react(|view| view.steer(step));
+        }
         let now = Instant::now();
         self.open.take_if(|open| open.closing.is_some_and(|when| now >= when));
         if let Err(e) = self.refresh_panel(&live) {
@@ -517,7 +674,11 @@ impl Ui {
         let mut shared = shared();
         shared.view = self.bars.iter().map(Bar::describe).collect();
         let open = self.open.as_ref().filter(|open| open.closing.is_none());
-        shared.occupied = open.is_some();
+        if shared.toggle.is_none() {
+            shared.occupied = open.is_some();
+            shared.choice = open.and_then(|open| open.view.choice());
+            shared.staged = self.open.as_ref().is_some_and(|open| open.view.choice().is_some());
+        }
         shared.panel_view = open.map_or(Value::Null, |open| open.view.describe());
         true
     }
@@ -530,17 +691,20 @@ impl Ui {
         let frame = open
             .filter(|open| open.fading.is_some() || open.focusing.is_some())
             .map(|_| now + FRAME);
+        // Waiting for the screen is what sets the pace.
+        let next = open.filter(|open| open.view.is_animated()).map(|_| now);
         let is_moving =
             open.is_some_and(|open| open.view.is_moving()) || self.bars.iter().any(Bar::is_moving);
         let tick = is_moving.then(|| now + TICK);
-        closing.into_iter().chain(self.tray_due).chain(frame).chain(tick).min()
+        closing.into_iter().chain(self.tray_due).chain(frame).chain(next).chain(tick).min()
     }
 
     fn refresh_panel(&mut self, live: &Live) -> Result<()> {
-        let Some(open) = self.open.as_mut().filter(|open| open.closing.is_none()) else {
+        let goes_on = |open: &&mut Open| open.closing.is_none() || open.view.outlives_focus();
+        let Some(open) = self.open.as_mut().filter(goes_on) else {
             return Ok(());
         };
-        if let Some(until) = open.focusing {
+        if let Some(until) = open.focusing.filter(|_| open.closing.is_none()) {
             let panel = window::id(open.view.panel().hwnd);
             if window::foreground() == Some(panel) || Instant::now() > until {
                 open.focusing = None;
@@ -557,10 +721,12 @@ impl Ui {
             open.view.panel().set_opacity((part.min(1.0) * 255.0) as u8);
         }
         self.canvas()?;
-        match (&mut self.open, &self.canvas) {
-            (Some(open), Some(canvas)) => open.view.refresh(canvas, live),
-            _ => Ok(()),
+        let (Some(open), Some(canvas)) = (&mut self.open, &self.canvas) else { return Ok(()) };
+        open.view.refresh(canvas, live)?;
+        if open.view.is_animated() {
+            window::wait_for_frame();
         }
+        Ok(())
     }
 
     fn canvas(&mut self) -> Result<&Canvas> {
@@ -598,7 +764,9 @@ impl Ui {
             Some(canvas) => bar.draw(canvas, content, cover, config),
             None => Ok(()),
         };
-        bar.panel.set_visible(!place.covered);
+        // The overview does not cover the place of the bar.
+        let is_staged = self.open.as_ref().is_some_and(|open| open.view.choice().is_some());
+        bar.panel.set_visible(!place.covered || is_staged);
         drawn
     }
 
@@ -625,13 +793,15 @@ impl Ui {
     // ----- Panels -----
 
     fn toggle(&mut self, overlay: Overlay, spot: Spot, live: &Live, config: &Arc<Config>) {
-        if self.open.as_ref().is_some_and(|open| open.closing.is_none()) {
-            return self.close_panel();
+        let kind = std::mem::discriminant(&overlay);
+        if self.open.as_ref().is_some_and(|o| o.closing.is_none() && o.overlay == Some(kind)) {
+            return self.react(|view| view.toggled());
         }
+        // Any other one is replaced, once the new one has the keyboard.
         match overlay {
             Overlay::Sheet => {
                 let sheet = self.canvas().and_then(|canvas| Sheet::open(canvas, spot, config));
-                self.show(sheet, config);
+                self.show(sheet, Some(kind), config);
             }
             Overlay::Player => {
                 // Under the title of the song, or in the middle.
@@ -643,33 +813,44 @@ impl Ui {
                 let player = self
                     .canvas()
                     .and_then(|canvas| Player::open(canvas, spot, anchor, live, config));
-                self.show(player, config);
+                self.show(player, Some(kind), config);
             }
             Overlay::Launcher(windows) => {
                 let Some((catalog, messages)) = self.programs.clone() else { return };
                 let launcher = self.canvas().and_then(|canvas| {
                     Launcher::open(canvas, spot, windows, &catalog, &messages, config)
                 });
-                self.show(launcher, config);
+                self.show(launcher, Some(kind), config);
+            }
+            Overlay::Overview(stages, choice) => {
+                let Some((catalog, messages)) = self.programs.clone() else { return };
+                let overview = self.canvas().and_then(|canvas| {
+                    Overview::open(canvas, stages, choice, &catalog, &messages, config)
+                });
+                self.show(overview, Some(kind), config);
             }
         }
     }
 
-    fn show(&mut self, opened: Result<impl View + 'static>, config: &Config) {
+    fn show(
+        &mut self,
+        opened: Result<impl View + 'static>,
+        overlay: Option<Discriminant<Overlay>>,
+        config: &Config,
+    ) {
         match opened {
             Ok(mut view) => {
-                let animations = &config.animations;
-                let length = Duration::from_millis(animations.duration_ms.min(150).into());
-                let fading =
-                    (animations.enabled && !length.is_zero()).then(|| (Instant::now(), length));
+                let length = config.animations.duration().min(Duration::from_millis(150));
+                let fading = (view.fades() && !length.is_zero()).then(|| (Instant::now(), length));
                 if fading.is_some() {
                     view.panel().set_opacity(0);
                 }
-                view.panel_mut().set_visible(true);
+                view.show();
                 self.mouse = window::cursor();
                 window::focus(window::id(view.panel().hwnd));
                 let focusing = Some(Instant::now() + FOCUS_PATIENCE);
-                self.open = Some(Open { view: Box::new(view), fading, focusing, closing: None });
+                let view = Box::new(view);
+                self.open = Some(Open { view, overlay, fading, focusing, closing: None });
             }
             Err(e) => self.fail(&e),
         }
@@ -687,17 +868,30 @@ impl Ui {
         };
         let items = tray::items(&config, has_bar);
         let menu = self.canvas().and_then(|c| Menu::open(c, spot, anchor, items, &config));
-        self.show(menu, &config);
+        self.show(menu, None, &config);
     }
 
-    /// Closing the active window would let the system choose the next one: the window
-    /// manager first gives the focus to the right one.
-    fn close_panel(&mut self) {
+    /// Lets the open panel do something, and does what it wants.
+    fn react(&mut self, f: impl FnOnce(&mut dyn View) -> Reaction) {
+        let Some(open) = self.open.as_mut() else { return };
+        let reaction = f(open.view.as_mut());
+        if reaction.close {
+            self.close_panel(reaction.run);
+        } else {
+            self.run(reaction.run, Rect::default());
+        }
+    }
+
+    fn close_panel(&mut self, run: Option<Command>) {
         if let Some(open) = self.open.as_mut().filter(|open| open.closing.is_none()) {
-            open.view.panel().set_opacity(0);
-            open.closing = Some(Instant::now() + CLOSE_DELAY);
+            open.closing = Some(Instant::now() + open.view.leave());
             // Before the window manager looks at it.
-            shared().occupied = false;
+            {
+                let mut shared = shared();
+                (shared.occupied, shared.choice) = (false, None);
+            }
+            // First, so that the focus goes straight to the right window.
+            self.run(run, Rect::default());
             send(Event::PanelClosed);
         }
     }
@@ -750,8 +944,10 @@ impl Ui {
     // ----- Input -----
 
     fn handle(&mut self, window: HWND, input: Input) {
-        if let Some(open) = self.open.as_mut().filter(|o| o.view.panel().hwnd == window) {
-            if let Input::Hover(at) = input {
+        let offset = self.open.as_ref().and_then(|open| open.view.offset(window));
+        if let (Some(open), Some(offset)) = (&mut self.open, offset) {
+            let input = input.offset(offset);
+            if let Input::Hover(at) | Input::Drag(at) = input {
                 set_cursor(window, open.view.is_clickable(at));
                 // The system also says so when something moves under a still mouse, which
                 // must not undo what the keyboard selected.
@@ -759,15 +955,13 @@ impl Ui {
                     return;
                 }
             }
-            let reaction = match input {
-                Input::Deactivated => return self.open = None,
-                Input::Close => Reaction::CLOSE,
-                _ => open.view.handle(input),
+            return match input {
+                Input::Deactivated if !open.view.outlives_focus() => self.open = None,
+                // Only the window that had the keyboard matters.
+                Input::Deactivated if open.view.panel().hwnd != window => {}
+                Input::Deactivated | Input::Close => self.react(|_| Reaction::CLOSE),
+                _ => self.react(|view| view.handle(input)),
             };
-            if reaction.close {
-                self.close_panel();
-            }
-            return self.run(reaction.run, Rect::default());
         }
         if let Some(tray) = self.tray.as_mut().filter(|tray| tray.hwnd == window) {
             match input {
@@ -824,6 +1018,8 @@ impl Ui {
             Some(Command::SetAutostart(on)) => tray::set_autostart(on),
             Some(Command::ShowMenu) => self.open_menu(anchor),
             Some(Command::Launch(launch)) => send(Event::Launch(launch)),
+            Some(Command::CloseWindow(id)) => send(Event::CloseWindow(id)),
+            Some(Command::SendWindow(id, n)) => send(Event::SendWindow(id, n)),
             Some(Command::Copy(text)) => launch::copy(text),
         }
     }

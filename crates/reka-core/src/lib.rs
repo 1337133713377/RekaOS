@@ -15,6 +15,7 @@ pub mod image;
 pub mod keys;
 pub mod launcher;
 pub mod layout;
+pub mod overview;
 pub mod ring;
 pub mod sheet;
 pub mod theme;

@@ -65,6 +65,7 @@ mode = "float"
 "Mod+Shift+5" = "move-to-workspace 5"
 "Mod+F1" = "show-binds"
 "Mod+D" = "show-launcher"
+"Mod+O" = "show-overview"
 "Mod+MouseLeft" = "mouse-move"
 "Mod+MouseRight" = "mouse-resize"
 "Mod+MouseMiddle" = "toggle-floating"
@@ -579,18 +580,7 @@ fn launcher() {
     let reka = Reka::start("launcher");
     let (a, b) = (Window::tile(1), Window::tile(2));
     reka.wait_focus(&b);
-    let open = || {
-        // Wine forgets the keys that are down when the focus changes.
-        let settle = || std::thread::sleep(Duration::from_millis(if is_wine() { 200 } else { 0 }));
-        settle();
-        press(&[VK_LWIN, VK_D]);
-        let panel = reka.wait_panel("launcher");
-        let has_keyboard =
-            || window::foreground().is_some_and(|id| window::exe_name(id) == "reka.exe");
-        wait_until("it to have the keyboard", has_keyboard);
-        settle();
-        panel
-    };
+    let open = || reka.open_panel(VK_D, "launcher");
     let first = || reka.get("panel")["rows"][0].clone();
     let wait_first = |name: &str| {
         let deadline = Instant::now() + Duration::from_secs(5);
@@ -984,13 +974,23 @@ fn click_with(rect: Rect, events: [MOUSE_EVENT_FLAGS; 2]) {
         r#type: INPUT_MOUSE,
         Anonymous: INPUT_0 { mi: MOUSEINPUT { dwFlags: flags, ..Default::default() } },
     };
-    // SAFETY: the inputs are fully initialized and their size is given.
-    unsafe {
-        SetCursorPos(p.x, p.y).unwrap();
+    put_mouse(p);
+    for flags in events {
+        // SAFETY: the input is fully initialized and its size is given.
+        unsafe { SendInput(&[button(flags)], size_of::<INPUT>() as i32) };
+        std::thread::sleep(Duration::from_millis(30));
+    }
+}
+
+fn put_mouse(p: Point) {
+    // SAFETY: no pointers involved.
+    let put = || unsafe { SetCursorPos(p.x, p.y) }.unwrap();
+    put();
+    // Wine comes back to earlier positions, for a short time.
+    for _ in 0..if is_wine() { 3 } else { 1 } {
         std::thread::sleep(Duration::from_millis(50));
-        for flags in events {
-            SendInput(&[button(flags)], size_of::<INPUT>() as i32);
-            std::thread::sleep(Duration::from_millis(30));
+        if window::cursor() != p {
+            put();
         }
     }
 }
@@ -1030,6 +1030,20 @@ impl Reka {
         wait(name, || Some(self.get("panel")).filter(|panel| panel["panel"] == name))
     }
 
+    /// With the shortcut of this key.
+    fn open_panel(&self, key: VIRTUAL_KEY, name: &str) -> Value {
+        // Wine forgets the keys that are down when the focus changes.
+        let settle = || std::thread::sleep(Duration::from_millis(if is_wine() { 200 } else { 0 }));
+        settle();
+        press(&[VK_LWIN, key]);
+        let panel = self.wait_panel(name);
+        let has_keyboard =
+            || window::foreground().is_some_and(|id| window::exe_name(id) == "reka.exe");
+        wait_until("it to have the keyboard", has_keyboard);
+        settle();
+        panel
+    }
+
     fn wait_no_panel(&self) {
         wait_until("the panel to close", || self.get("panel").is_null());
     }
@@ -1054,13 +1068,7 @@ fn move_mouse(from: Point, to: Point) {
         put(along(from.x, to.x), along(from.y, to.y));
         std::thread::sleep(Duration::from_millis(15));
     }
-    // Wine comes back to earlier positions, for a short time.
-    for _ in 0..3 {
-        std::thread::sleep(Duration::from_millis(50));
-        if window::cursor() != to {
-            put(to.x, to.y);
-        }
-    }
+    put_mouse(to);
 }
 
 /// Holds keys while something else happens.
@@ -1189,6 +1197,108 @@ fn mouse() {
     reka.quit();
 }
 
+#[test]
+fn overview() {
+    let reka = Reka::start("overview");
+    let [a, b, c] = [1, 2, 3].map(|n| Window::tile(n).focused());
+    reka.wait_focus(&c);
+    reka.run("move-to-workspace-silent 5");
+    reka.wait_hidden(&c);
+    reka.wait_focus(&b);
+
+    let workspaces = || reka.get("panel")["workspaces"].as_array().cloned().unwrap_or_default();
+    let windows = |ws: &Value| ws["windows"].as_array().cloned().unwrap_or_default();
+    let open = || {
+        reka.open_panel(VK_O, "overview");
+        wait_until("it to be still", || reka.get("panel")["moving"] == false);
+        workspaces()
+    };
+    let chosen = || {
+        let ws = workspaces().into_iter().find(|ws| ws["chosen"] == true)?;
+        let window = windows(&ws).into_iter().find(|w| w["chosen"] == true);
+        Some((ws["id"].as_i64()?, window.and_then(|w| w["id"].as_i64())))
+    };
+    let wait_choice = |ws: i64, w: Option<&Window>| {
+        let wanted = Some((ws, w.map(|w| w.id.0)));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while chosen() != wanted {
+            assert!(Instant::now() < deadline, "not {wanted:?}: {}", reka.get("panel"));
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    };
+    let place = |w: &Window| {
+        let windows = workspaces().iter().flat_map(windows).find(|part| part["id"] == w.id.0);
+        rect(&windows.unwrap())
+    };
+
+    // Every workspace, and an empty one, with pictures of the windows.
+    let shown = open();
+    let numbers: Vec<_> = shown.iter().map(|ws| ws["id"].as_i64().unwrap()).collect();
+    assert_eq!(numbers, [1, 5, 6]);
+    let work = reka.monitor().1;
+    assert!(shown.iter().all(|ws| work.contains_rect(&rect(ws))), "{shown:?}");
+    let known: Vec<Value> = shown.iter().flat_map(windows).collect();
+    assert_eq!(known.len(), 3);
+    assert!(known.iter().all(|w| w["live"] == !is_wine()), "{known:?}");
+    wait_choice(1, Some(&b));
+
+    // With the keyboard.
+    press(&[VK_DOWN]);
+    wait_choice(5, Some(&c));
+    press(&[VK_RETURN]);
+    reka.wait_no_panel();
+    reka.wait_focus(&c);
+    reka.wait_in_place(&c);
+    reka.wait_hidden(&a);
+    // Changing one's mind.
+    open();
+    press(&[VK_UP]);
+    wait_choice(1, Some(&a));
+    press(&[VK_ESCAPE]);
+    reka.wait_no_panel();
+    reka.wait_focus(&c);
+    stays("the same workspace", || reka.workspace() == 5);
+
+    // With the mouse.
+    open();
+    click(place(&a));
+    reka.wait_no_panel();
+    reka.wait_focus(&a);
+    reka.wait_in_place(&a);
+    reka.wait_in_place(&b);
+    // Sending a window elsewhere, then closing one, without leaving.
+    let shown = open();
+    let (from, to) = (place(&b).center(), rect(&shown[1]).center());
+    move_mouse(from, from);
+    send_mouse(MOUSEEVENTF_LEFTDOWN, 0);
+    move_mouse(from, to);
+    send_mouse(MOUSEEVENTF_LEFTUP, 0);
+    wait_until("the window to move", || reka.state(&b).unwrap()["workspace"] == 5);
+    let is_there = || windows(&workspaces()[1]).iter().any(|w| w["id"] == b.id.0);
+    wait_until("the overview to know", is_there);
+    click_with(place(&c), MIDDLE_BUTTON);
+    wait_until("the window to close", || reka.state(&c).is_none());
+    wait_choice(5, Some(&b));
+    stays("the overview is open", || reka.get("panel")["panel"] == "overview");
+
+    // Shortcuts work there too, on what is chosen.
+    holding(&[VK_LWIN], || press(&[VK_LEFT]));
+    stays("nothing on the left", || chosen() == Some((5, Some(b.id.0))));
+    reka.run("move-to-workspace 7");
+    wait_choice(7, Some(&b));
+    // The same shortcut goes there, a number elsewhere.
+    press(&[VK_LWIN, VK_O]);
+    reka.wait_no_panel();
+    reka.wait_focus(&b);
+    assert_eq!(reka.workspace(), 7);
+    open();
+    press(&[VK_3]);
+    reka.wait_no_panel();
+    wait_until("the empty workspace", || reka.workspace() == 3);
+    reka.wait_hidden(&b);
+    reka.quit();
+}
+
 fn rect(part: &Value) -> Rect {
     serde_json::from_value(part["rect"].clone()).unwrap()
 }
@@ -1232,8 +1342,13 @@ fn menu() {
 
     // With the keyboard. One panel replaces the other, which must not close it.
     assert_eq!(row(&click_icon(), "Barre d'état")["checked"], false);
+    let is_selected = |label| row(&reka.get("panel"), label)["selected"] == true;
     press(&[VK_DOWN]);
-    wait_until("the first row", || reka.get("panel")["rows"][0]["selected"] == true);
+    wait_until("the first row", || is_selected("Lanceur"));
+    while !is_selected("Raccourcis clavier") {
+        press(&[VK_DOWN]);
+        std::thread::sleep(Duration::from_millis(50));
+    }
     press(&[VK_RETURN]);
     reka.wait_panel("binds");
     stays("the cheat sheet", || reka.get("panel")["panel"] == "binds");

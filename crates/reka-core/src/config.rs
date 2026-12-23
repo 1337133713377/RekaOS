@@ -29,6 +29,7 @@ const NEW_BINDS: &[(u32, &[&str])] = &[
             "Mod+D",
             "Mod+F1",
             "Mod+M",
+            "Mod+O",
             "Mod+MouseLeft",
             "Mod+MouseRight",
             "Mod+MouseMiddle",

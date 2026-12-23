@@ -187,8 +187,11 @@ pub fn items(config: &Config, has_bar: bool) -> Vec<Item> {
     };
     let starts = autostart::is_enabled();
     vec![
-        run("\u{e765}", "Raccourcis clavier", Action::ShowBinds),
+        run("\u{e721}", "Lanceur", Action::ShowLauncher),
+        run("\u{e7c4}", "Vue d'ensemble", Action::ShowOverview),
         run("\u{e8d6}", "Lecteur de musique", Action::ShowPlayer),
+        run("\u{e765}", "Raccourcis clavier", Action::ShowBinds),
+        Item::Separator,
         run("\u{e713}", "Modifier la configuration", Action::OpenConfig),
         run("\u{e72c}", "Relire la configuration", Action::ReloadConfig),
         run("\u{e774}", "Page du projet", Action::Spawn(PROJECT.into())),

@@ -17,6 +17,7 @@ use reka_core::anim::{path_is_clear, Animator};
 use reka_core::bar::{BarOptions, Screen};
 use reka_core::config::{Color, HideMethod, Rgba, RuleMode};
 use reka_core::launcher::Launch;
+use reka_core::overview::Choice;
 use reka_core::ring::Ring;
 use reka_core::wm::Target;
 use reka_core::{
@@ -26,7 +27,6 @@ use reka_core::{
 use serde_json::{json, Value};
 use windows::core::HSTRING;
 use windows::Win32::Foundation::E_INVALIDARG;
-use windows::Win32::Graphics::Dwm::DwmFlush;
 use windows::Win32::UI::Shell::{
     AssocQueryStringW, ASSOCF_INIT_IGNOREUNKNOWN, ASSOCSTR_EXECUTABLE,
 };
@@ -262,7 +262,7 @@ impl App {
             }
             if !self.is_still() {
                 self.animate();
-                wait_for_frame();
+                window::wait_for_frame();
             }
         }
         self.shut_down();
@@ -333,6 +333,11 @@ impl App {
             Event::Release { canceled } => self.release(canceled),
             Event::MouseOver(id) => self.on_mouse_over(id),
             Event::Launch(launch) => self.launch(launch),
+            Event::CloseWindow(id) => self.close(id),
+            Event::SendWindow(id, n) => {
+                self.wm.send(id, n, false);
+                self.dirty = true;
+            }
             Event::PanelClosed => {
                 // Unless the user already went somewhere else, including another panel.
                 if !ui::has_panel() && window::foreground().is_none_or(window::is_ours) {
@@ -931,6 +936,15 @@ impl App {
 
     fn act(&mut self, action: &Action) {
         log::debug!("action: {action}");
+        if let Some(choice) = ui::choice() {
+            if ui::steer(action) {
+                return;
+            }
+            // It is about what the user sees chosen.
+            if let Some(id) = choice.window.filter(|_| action.needs_window()) {
+                self.wm.focus(id);
+            }
+        }
         if let Action::FocusWindow(id) = action {
             if self.wm.is_minimized(*id) {
                 self.restoring = Some(*id);
@@ -943,9 +957,7 @@ impl App {
             match action {
                 Action::CloseWindow => {
                     if let Some(id) = self.wm.focused_window() {
-                        if let Err(e) = window::close(id) {
-                            log::warn!("could not close {id:?}: {e}");
-                        }
+                        self.close(id);
                     }
                 }
                 Action::Spawn(command) => self.launch(Launch::command(command)),
@@ -966,6 +978,13 @@ impl App {
                     let windows = self.wm.recent_windows();
                     self.toggle_panel(Overlay::Launcher(windows));
                 }
+                Action::ShowOverview => {
+                    let (workspace, window) =
+                        (self.wm.focused_workspace(), self.wm.focused_window());
+                    let choice = Choice { workspace, window };
+                    let stages = self.wm.stages();
+                    self.toggle_panel(Overlay::Overview(stages, choice));
+                }
                 Action::ShowPlayer => self.toggle_panel(Overlay::Player),
                 Action::Quit => self.quit = true,
                 other => log::error!("unhandled action: {other}"),
@@ -979,6 +998,12 @@ impl App {
     fn toggle_panel(&mut self, overlay: Overlay) {
         let (work, scale) = self.wm.focused_screen();
         ui::toggle(overlay, Spot { work, scale });
+    }
+
+    fn close(&self, id: WindowId) {
+        if let Err(e) = window::close(id) {
+            log::warn!("could not close {id:?}: {e}");
+        }
     }
 
     fn launch(&mut self, launch: Launch) {
@@ -1083,6 +1108,7 @@ impl App {
         self.sync_borders();
         self.publish_rings();
         borders::restack();
+        ui::update_stages(|| self.wm.stages());
     }
 
     fn other_monitors(&self, id: WindowId) -> Vec<Rect> {
@@ -1234,6 +1260,10 @@ impl App {
     }
 
     fn sync_focus(&mut self, placements: &[Placement]) {
+        if ui::choice().is_some() {
+            // The overview has the keyboard, and shows where it will go.
+            return;
+        }
         let want = self.wm.focused_window();
         let astray = std::mem::take(&mut self.refocus) && window::foreground() != want;
         if want != self.os_focus || astray {
@@ -1338,16 +1368,6 @@ impl App {
             }
         }
         self.publish_rings();
-    }
-}
-
-/// Returns at the next refresh of the screen.
-fn wait_for_frame() {
-    let start = Instant::now();
-    // SAFETY: no preconditions.
-    let synced = unsafe { DwmFlush() }.is_ok();
-    if !synced || start.elapsed() < Duration::from_millis(1) {
-        std::thread::sleep(Duration::from_millis(8));
     }
 }
 

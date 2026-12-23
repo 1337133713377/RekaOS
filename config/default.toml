@@ -138,6 +138,7 @@ mode = "ignore"
 # Pour rendre des touches à Windows : "Mod+B" = "none".
 [binds]
 "Mod+D" = "show-launcher"
+"Mod+O" = "show-overview"
 "Mod+Return" = "spawn wt.exe"
 "Mod+Q" = "close-window"
 
