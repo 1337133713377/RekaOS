@@ -397,7 +397,8 @@ impl App {
             Event::Window(event, id) => self.on_window(event, id),
             Event::DisplaysChanged => self.displays_due = Some(Instant::now() + DISPLAY_DELAY),
             Event::ExplorerRestarted => self.on_explorer_restarted(),
-            Event::Action(action) => self.act(&action),
+            Event::Action(action) => self.act_with_mouse(&action),
+            Event::Clicked(action) => self.act(&action),
             Event::Mouse { action, at, wheel } => self.on_mouse(&action, at, wheel),
             Event::Release { canceled } => self.release(canceled),
             Event::MouseOver(id) => self.on_mouse_over(id),
@@ -1036,6 +1037,39 @@ impl App {
 
     // ----- Actions and requests -----
 
+    /// Runs an action that does not come from the mouse, which goes where the focus does if
+    /// the user likes it.
+    fn act_with_mouse(&mut self, action: &Action) {
+        let (screen, before) = (self.wm.focused_screen().0, self.focused_place());
+        self.act(action);
+        // Seen from the overview, windows are not there.
+        let is_free = self.grab.is_none() && self.drag.is_none() && ui::choice().is_none();
+        if !self.config.behavior.mouse_follows_focus || !is_free {
+            return;
+        }
+        let (at, after) = (window::cursor(), self.focused_place());
+        let is_elsewhere = after.0 != before.0 || self.wm.focused_screen().0 != screen;
+        // When only the window moves, the mouse may have been left out of it on purpose.
+        if (is_elsewhere || before.1.contains(at)) && !after.1.contains(at) {
+            mouse::lead(after.1.attract(at), self.animator.duration + SETTLE);
+        }
+    }
+
+    /// The window that has the focus, and where it is once it stops moving. Without any, this
+    /// is its monitor.
+    fn focused_place(&self) -> (Option<WindowId>, Rect) {
+        let id = self.wm.focused_window();
+        let place = id.and_then(|id| {
+            let place = self.managed.get(&id)?.last?;
+            if place.self_placed() {
+                self.wm.bounds_for(id)
+            } else {
+                Some(place.rect)
+            }
+        });
+        (id, place.unwrap_or_else(|| self.wm.focused_screen().0))
+    }
+
     fn act(&mut self, action: &Action) {
         log::debug!("action: {action}");
         if let Some(choice) = ui::choice() {
@@ -1134,7 +1168,7 @@ impl App {
         match request {
             Request::Action(text) => match text.parse() {
                 Ok(action) => {
-                    self.act(&action);
+                    self.act_with_mouse(&action);
                     Response::Ok(Value::Null)
                 }
                 Err(e) => Response::Error(e),

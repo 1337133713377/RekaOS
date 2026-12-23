@@ -3,13 +3,14 @@ Gestionnaire de fenêtres en tuiles pour Windows 10 et 11 (64 bits), dans l'espr
 ## Nouveau
 
 **Musique**
-- Un lecteur (`Win+M`) avec la pochette, la position dans le morceau et les boutons.
+- Un lecteur (`Win+M`) avec la pochette, les boutons et la position dans le morceau, que l'on peut faire glisser.
 - Des barres qui suivent le son dans la barre d'état, comme cava. Il n'est écouté que pendant la musique, et jamais enregistré.
 - Le volume de chaque application et le choix de la sortie (`Win+Ctrl+V`, ou clic droit sur le volume).
 
 **Fenêtres**
 - Une troisième disposition, `master` : une grande fenêtre, et les autres empilées à côté. `Win+Y` passe de l'une à l'autre.
 - `Win` + souris : déplacer (clic gauche), redimensionner (clic droit), changer de workspace (molette).
+- En option, la souris va dans la fenêtre que l'on choisit au clavier (`mouse-follows-focus`), ce qui est pratique avec plusieurs écrans.
 
 **Se déplacer**
 - `Win+D` : un lanceur d'applications, de fenêtres et d'actions, qui calcule aussi.

@@ -1,4 +1,5 @@
-//! The mouse: bindings of its buttons and of its wheel, and focus follows mouse.
+//! The mouse: bindings of its buttons and of its wheel, focus follows mouse, and the other
+//! way around.
 //!
 //! Neither slows the pointer down for the whole system. Bindings need a hook, which sees
 //! every movement: it only exists while the modifiers of one of them are held. And
@@ -6,7 +7,8 @@
 
 use std::cell::{Cell, RefCell};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 use reka_core::keys::{KeyCombo, Verdict, Wheel, WHEEL_DOWN, WHEEL_LEFT, WHEEL_RIGHT, WHEEL_UP};
 use reka_core::{Action, Point};
@@ -180,10 +182,29 @@ fn on_wheel(vk: u8, amount: i16, time: u32, at: Point) -> bool {
 // ----- Focus follows mouse -----
 
 static FOLLOWED: AtomicBool = AtomicBool::new(false);
+/// Until when the mouse gives the focus to nothing.
+static QUIET: Mutex<Option<Instant>> = Mutex::new(None);
 
 /// Whether the focus goes to the window under the mouse.
 pub fn set_followed(followed: bool) {
     FOLLOWED.store(followed, Ordering::Relaxed);
+}
+
+/// Takes the mouse there. Windows may slide under it for this time: they do not get the focus,
+/// even if a hand is on the mouse.
+pub fn lead(to: Point, slide: Duration) {
+    *QUIET.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now() + slide);
+    // Twice if needed: it can miss, the first time, between monitors of different scales.
+    for _ in 0..2 {
+        // SAFETY: no pointers involved.
+        if let Err(e) = unsafe { SetCursorPos(to.x, to.y) } {
+            // Another desktop is there, such as the lock screen.
+            log::debug!("could not move the mouse: {e}");
+        }
+        if window::cursor() == to {
+            break;
+        }
+    }
 }
 
 pub fn start() -> std::io::Result<()> {
@@ -203,6 +224,10 @@ fn watch() {
         // Only react to actual mouse movement: windows also slide under a still
         // cursor when the focus changes from the keyboard.
         let now = window::cursor();
+        let quiet = *QUIET.lock().unwrap_or_else(|e| e.into_inner());
+        if quiet.is_some_and(|until| Instant::now() < until) {
+            (position, hovered) = (now, None);
+        }
         if now == position || window::mouse_button_down() {
             continue;
         }

@@ -151,6 +151,9 @@ web-search = "https://www.google.com/search?q={}"
 [behavior]
 # Donne le focus à la fenêtre sous la souris.
 focus-follows-mouse = false
+# L'inverse : quand le focus change au clavier, amène la souris dans la fenêtre qui le reçoit.
+# Pratique avec plusieurs écrans. Les deux vont bien ensemble.
+mouse-follows-focus = false
 # Comment masquer les fenêtres des autres workspaces :
 #   "auto"       la méthode interne de Windows, sinon hors de l'écran
 #   "offscreen"  toujours hors de l'écran

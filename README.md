@@ -20,7 +20,8 @@ Un gestionnaire de fenêtres en tuiles pour Windows 10 et 11, dans l'esprit de
   écran déplace les siens, le rebrancher les lui rend.
 - **Clavier d'abord**, avec la touche Windows. Fonctionne en AZERTY.
 - **Souris** : `Win` + clic déplace ou redimensionne une fenêtre depuis n'importe où, en
-  montrant où elle ira. `Win` + molette change de workspace. Focus au survol en option.
+  montrant où elle ira. `Win` + molette change de workspace. En option, le focus suit la
+  souris, la souris suit le focus, ou les deux.
 - **Lanceur** (`Win+D`) d'applications, de fenêtres et d'actions, qui calcule aussi.
 - **Scratchpad** (`Win+S`), comme sur Hyprland : un workspace à part, qui descend par-dessus
   les autres pour un terminal, des notes ou la musique, et repart dès qu'on va ailleurs.

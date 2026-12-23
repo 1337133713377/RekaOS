@@ -39,6 +39,8 @@ pub enum Event {
     /// The taskbar was recreated, so Explorer restarted.
     ExplorerRestarted,
     Action(Action),
+    /// The same, clicked in the interface.
+    Clicked(Action),
     /// Something was chosen in the launcher.
     Launch(Launch),
     CloseWindow(WindowId),

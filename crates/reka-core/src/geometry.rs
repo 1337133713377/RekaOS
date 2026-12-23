@@ -45,6 +45,16 @@ impl Rect {
         p.x >= self.x && p.x < self.right() && p.y >= self.y && p.y < self.bottom()
     }
 
+    /// Brings a point inside, moving it as little as possible: to the middle, but only along
+    /// the axes where it is out.
+    pub const fn attract(&self, p: Point) -> Point {
+        let Point { x, y } = self.center();
+        Point {
+            x: if p.x >= self.x && p.x < self.right() { p.x } else { x },
+            y: if p.y >= self.y && p.y < self.bottom() { p.y } else { y },
+        }
+    }
+
     pub const fn contains_rect(&self, o: &Rect) -> bool {
         o.x >= self.x && o.y >= self.y && o.right() <= self.right() && o.bottom() <= self.bottom()
     }
@@ -288,6 +298,19 @@ pub fn split_lengths(total: i32, weights: &[f64], mins: &[i32]) -> Vec<i32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn attraction() {
+        let r = Rect::new(100, 200, 300, 400);
+        let attract = |x, y| {
+            let Point { x, y } = r.attract(Point { x, y });
+            (x, y)
+        };
+        assert_eq!(attract(110, 590), (110, 590));
+        assert_eq!(attract(400, 590), (250, 590));
+        assert_eq!(attract(110, -5), (110, 400));
+        assert_eq!(attract(99, 600), (250, 400));
+    }
 
     #[test]
     fn edges_under_the_mouse() {

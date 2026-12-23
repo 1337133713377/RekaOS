@@ -454,6 +454,8 @@ pub enum HideMethod {
 #[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
 pub struct Behavior {
     pub focus_follows_mouse: bool,
+    /// Only when the focus changes from the keyboard.
+    pub mouse_follows_focus: bool,
     pub hide_method: HideMethod,
 }
 
@@ -791,6 +793,7 @@ mod tests {
         assert_eq!(file.bar, empty.bar);
         assert_eq!(file.launcher, empty.launcher);
         assert_eq!(file.behavior.focus_follows_mouse, empty.behavior.focus_follows_mouse);
+        assert_eq!(file.behavior.mouse_follows_focus, empty.behavior.mouse_follows_focus);
         assert_eq!(file.behavior.hide_method, empty.behavior.hide_method);
     }
 

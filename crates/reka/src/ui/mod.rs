@@ -641,6 +641,7 @@ fn run() {
         saved: Vec::new(),
         open: None,
         mouse: Point::default(),
+        clicked: false,
         error: String::new(),
     };
     while ui.refresh() {
@@ -750,6 +751,8 @@ struct Ui {
     open: Option<Open>,
     /// Last known position of the mouse while a panel is open.
     mouse: Point,
+    /// Whether what is being handled comes from the mouse.
+    clicked: bool,
     /// Last drawing error, to log it once.
     error: String,
 }
@@ -1175,6 +1178,10 @@ impl Ui {
     // ----- Input -----
 
     fn handle(&mut self, window: HWND, input: Input) {
+        self.clicked = matches!(
+            input,
+            Input::Click(_) | Input::RightClick(_) | Input::MiddleClick(_) | Input::Wheel(..)
+        );
         let offset = self.open.as_ref().and_then(|open| open.view.offset(window));
         if let (Some(open), Some(offset)) = (&mut self.open, offset) {
             let input = input.offset(offset);
@@ -1238,6 +1245,7 @@ impl Ui {
         }
         match command {
             None => {}
+            Some(Command::Run(action)) if self.clicked => send(Event::Clicked(action)),
             Some(Command::Run(action)) => send(Event::Action(action)),
             Some(Command::PlayPause) => self.tell_media(media::Message::PlayPause),
             Some(Command::NextSong) => self.tell_media(media::Message::Next),

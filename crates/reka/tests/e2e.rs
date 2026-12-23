@@ -25,10 +25,13 @@ use reka_core::{Point, Rect, WindowId};
 use serde_json::{json, Value};
 use windows::core::{s, w, Interface, HSTRING, PCWSTR};
 use windows::Wdk::Foundation::{NtQueryObject, OBJECT_INFORMATION_CLASS};
-use windows::Wdk::System::Threading::{NtQueryInformationProcess, PROCESSINFOCLASS};
+use windows::Wdk::System::Threading::{
+    NtQueryInformationProcess, NtQueryInformationThread, ThreadQuerySetWin32StartAddress,
+    PROCESSINFOCLASS,
+};
 use windows::Win32::Foundation::{
-    CloseHandle, DuplicateHandle, DUPLICATE_SAME_ACCESS, FILETIME, HANDLE, LPARAM, RECT,
-    UNICODE_STRING, WAIT_OBJECT_0, WPARAM,
+    CloseHandle, DuplicateHandle, LocalFree, DUPLICATE_SAME_ACCESS, FILETIME, HANDLE, HLOCAL,
+    LPARAM, RECT, UNICODE_STRING, WAIT_OBJECT_0, WPARAM,
 };
 use windows::Win32::Security::*;
 use windows::Win32::System::Com::{
@@ -36,7 +39,9 @@ use windows::Win32::System::Com::{
     COINIT_MULTITHREADED,
 };
 use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
-use windows::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS_EX};
+use windows::Win32::System::ProcessStatus::{
+    GetMappedFileNameW, GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS_EX,
+};
 use windows::Win32::System::Threading::*;
 use windows::Win32::UI::Accessibility::NotifyWinEvent;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
@@ -1259,6 +1264,60 @@ fn hint() -> Option<Rect> {
     window::all().into_iter().find(is_hint).and_then(window::outer_rect)
 }
 
+/// The mouse goes where the keyboard does, and the focus where the mouse goes.
+#[test]
+fn mouse_and_focus_follow_each_other() {
+    let behavior = "[behavior]\nfocus-follows-mouse = true\nmouse-follows-focus = true";
+    let reka = Reka::start_with_bar("follow", &format!("[bar]\nenabled = true\n{behavior}"));
+    let a = Window::tile(1);
+    let b = Window::tile(2);
+    let (left, right) = (reka.wait_in_place(&a), reka.wait_in_place(&b));
+    reka.wait_focus(&b);
+    // It was in a corner, out of the window that opened.
+    assert!(!right.contains(window::cursor()));
+
+    let high = Point { x: left.center().x, y: left.y + left.h / 4 };
+    move_mouse(right.center(), high);
+    reka.wait_focus(&a);
+
+    // No further than needed.
+    reka.run("focus-right");
+    reka.wait_focus(&b);
+    wait_equal("the mouse", window::cursor, Point { x: right.center().x, y: high.y });
+    // Nothing takes the focus back, and the mouse still gives it.
+    std::thread::sleep(Duration::from_millis(400));
+    reka.wait_focus(&b);
+    assert_eq!(window::foreground(), Some(b.id));
+    move_mouse(window::cursor(), high);
+    reka.wait_focus(&a);
+
+    // With the window that it is in, wherever that goes.
+    reka.run("move-right");
+    wait_until("the tiles to swap", || reka.rect(&a) == Some(right));
+    wait_until("the mouse in the window", || right.contains(window::cursor()));
+    std::thread::sleep(Duration::from_millis(400));
+    assert_eq!(window::foreground(), Some(a.id));
+
+    // An empty workspace has nothing to go to, and it is already on the right monitor.
+    let still = window::cursor();
+    reka.run("focus-workspace 7");
+    wait_until("the workspace", || !window::is_visible(a.id) || window::foreground() != Some(a.id));
+    assert_eq!(window::cursor(), still);
+    reka.run("focus-workspace 1");
+    reka.wait_focus(&a);
+    assert_eq!(window::cursor(), still);
+
+    // The bar was clicked with the mouse, which has no reason to leave it.
+    reka.run("focus-workspace 7");
+    let first = || Some(rect(reka.cells("workspaces").first()?));
+    let cell = wait("the workspace in the bar", first);
+    click(cell);
+    reka.wait_focus(&a);
+    std::thread::sleep(Duration::from_millis(200));
+    assert!(cell.contains(window::cursor()));
+    reka.quit();
+}
+
 #[test]
 fn mouse() {
     let reka = Reka::start("mouse");
@@ -2159,6 +2218,9 @@ fn handle_kinds(process: HANDLE) -> BTreeMap<String, i32> {
             if copied.is_ok() && NtQueryObject(Some(copy), TYPE, into, size, None).is_ok() {
                 name = (*info.as_ptr().cast::<UNICODE_STRING>()).Buffer.to_string().unwrap();
             }
+            if name == "Thread" {
+                name = thread_name(process, copy);
+            }
             if copied.is_ok() {
                 let _ = CloseHandle(copy);
             }
@@ -2166,6 +2228,30 @@ fn handle_kinds(process: HANDLE) -> BTreeMap<String, i32> {
         }
     }
     kinds
+}
+
+/// What a thread of a process is called, which library started it, and whether it ended.
+fn thread_name(process: HANDLE, thread: HANDLE) -> String {
+    let (mut start, mut path) = (0usize, [0u16; 260]);
+    // SAFETY: the sizes are those of the buffers, and the name is freed after its last use.
+    unsafe {
+        let name = GetThreadDescription(thread).map_or_else(
+            |_| String::new(),
+            |text| {
+                let name = text.to_string().unwrap_or_default();
+                LocalFree(Some(HLOCAL(text.0.cast())));
+                name
+            },
+        );
+        let (size, into) = (size_of_val(&start) as u32, (&raw mut start).cast());
+        let _ =
+            NtQueryInformationThread(thread, ThreadQuerySetWin32StartAddress, into, size, &mut 0);
+        let length = GetMappedFileNameW(process, start as *const c_void, &mut path);
+        let path = String::from_utf16_lossy(&path[..length as usize]);
+        let library = path.rsplit('\\').next().unwrap_or_default();
+        let state = if WaitForSingleObject(thread, 0) == WAIT_OBJECT_0 { "ended" } else { "runs" };
+        format!("Thread {name} {library}+{:x} {state}", start & 0xf_ffff)
+    }
 }
 
 /// What a process uses.
