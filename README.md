@@ -113,4 +113,5 @@ cargo test -p reka --test e2e -- --test-threads=1    # pilote le vrai Reka ; ne 
 ```
 
 Pour publier une version : changer `version` dans `Cargo.toml`, puis pousser le tag
-correspondant (`v0.1.0`). La CI ne publie que si tous les tests passent.
+correspondant (`v0.1.0`) ou créer la release sur GitHub. La CI y ajoute les exécutables si
+tous les tests passent.

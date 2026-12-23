@@ -77,8 +77,16 @@ jobs:
         with:
           name: reka-windows-x64
           path: dist
-      - run: >
-          gh release create "$GITHUB_REF_NAME" dist/reka.exe dist/rekactl.exe
-          --verify-tag --title "Reka ${GITHUB_REF_NAME#v}" --notes-file .github/release-notes.md
+      - name: Publish
+        # The release already exists when the tag was created from GitHub's release page.
+        run: |
+          if gh release view "$GITHUB_REF_NAME" > /dev/null 2>&1; then
+            gh release edit "$GITHUB_REF_NAME" --title "$TITLE" --notes-file .github/release-notes.md
+            gh release upload "$GITHUB_REF_NAME" dist/reka.exe dist/rekactl.exe --clobber
+          else
+            gh release create "$GITHUB_REF_NAME" dist/reka.exe dist/rekactl.exe \
+              --verify-tag --title "$TITLE" --notes-file .github/release-notes.md
+          fi
         env:
           GH_TOKEN: ${{ github.token }}
+          TITLE: Reka ${{ github.ref_name }}
