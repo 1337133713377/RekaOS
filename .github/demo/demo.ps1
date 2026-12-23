@@ -122,6 +122,17 @@ Ctl toggle-scratchpad
 Ctl move-to-scratchpad
 Start-Sleep 0.5
 
+# ----- Another theme, from the wallpaper -----
+Ctl show-themes
+Start-Sleep 0.5
+Keys '{END}{LEFT}'
+Shot 'themes' 1.5
+Keys '{ENTER}'
+Shot 'theme-wallpaper' 1.2
+Ctl get theme | Out-File "$Output\theme.json"
+Ctl set-theme catppuccin-mocha
+Start-Sleep 0.5
+
 if (Test-Path "$PSScriptRoot\scenes.ps1") { . "$PSScriptRoot\scenes.ps1" }
 
 Ctl quit

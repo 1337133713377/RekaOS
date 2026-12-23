@@ -21,9 +21,11 @@ Un gestionnaire de fenêtres en tuiles pour Windows 10 et 11, dans l'esprit de
   leurs fenêtres, titre, musique avec ses boutons, processeur, mémoire, réseau, volume,
   batterie, heure avec calendrier, bouton marche/arrêt.
 - **Bordures** de l'épaisseur voulue, arrondies et en dégradé, y compris sur Windows 10.
-- **Animations**, y compris au changement de workspace, seize thèmes, règles par
-  application, configuration rechargée à chaque sauvegarde, pilotage en ligne de commande
-  avec sortie JSON.
+- **Thèmes** : seize, plus deux tirés des couleurs du fond d'écran, à essayer en direct
+  avec `Win+Ctrl+T`.
+- **Animations**, y compris au changement de workspace, règles par application,
+  configuration rechargée à chaque sauvegarde, pilotage en ligne de commande avec sortie
+  JSON.
 - **Aucune fenêtre perdue** : en quittant, tout reprend sa place d'origine. Même si Reka
   plante ou est tué, un processus de garde s'en charge.
 
@@ -172,8 +174,11 @@ configuration précédente.
 
 `theme = "nord"` recolore tout d'un coup. Seize thèmes sont fournis : Catppuccin (mocha,
 macchiato, frappe, latte), Dracula, Everforest, Gruvbox (sombre et clair), Kanagawa, Nord,
-OLED, One Dark, Rosé Pine (sombre et clair), Solarized et Tokyo Night. Chaque couleur peut
-ensuite être remplacée dans `[bar]` et `[border]`.
+OLED, One Dark, Rosé Pine (sombre et clair), Solarized et Tokyo Night. Deux autres,
+`wallpaper` et `wallpaper-light`, prennent les couleurs du fond d'écran et le suivent quand il
+change. `Win+Ctrl+T` les montre tous : chacun s'essaie en direct, `Entrée` garde celui qui
+est choisi et l'écrit dans le fichier. Chaque couleur peut ensuite être remplacée dans
+`[bar]` et `[border]`.
 
 Une nouvelle version de Reka n'efface jamais vos réglages. Elle ajoute seulement ses nouveaux
 raccourcis, si leurs touches sont libres.
@@ -183,6 +188,7 @@ rekactl check            # vérifie le fichier
 rekactl actions          # liste les actions utilisables
 rekactl get bar          # ce que la barre affiche
 rekactl get windows      # titre, exécutable et classe de chaque fenêtre, pour les règles
+rekactl get theme        # les couleurs du thème, pour les donner à d'autres programmes
 rekactl focus-workspace 3
 ```
 

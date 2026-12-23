@@ -19,12 +19,15 @@ pub mod session;
 pub mod shell;
 pub mod taskbar;
 pub mod ui;
+pub mod wallpaper;
 pub mod window;
 
 use std::sync::mpsc::Sender;
 use std::sync::OnceLock;
 
 use reka_core::launcher::Launch;
+use reka_core::theme::Theme;
+use reka_core::tints::Tints;
 use reka_core::{Action, Point, WindowId};
 
 /// Everything the window manager thread reacts to.
@@ -55,6 +58,10 @@ pub enum Event {
     MouseOver(WindowId),
     /// A panel of ours has no use for the focus anymore.
     PanelClosed,
+    /// Shows everything with another theme, or with the one of the configuration.
+    TryTheme(Option<Theme>),
+    /// The colors of the wallpaper.
+    Wallpaper(Tints),
     Request(ipc::Request, Sender<ipc::Response>),
 }
 

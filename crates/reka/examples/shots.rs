@@ -8,14 +8,16 @@ fn main() {}
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     use reka::ui::bar::{collect, draw, Mouse};
     use reka::ui::canvas::{Canvas, Surface};
-    use reka::ui::{calendar, menu, menus, player, sheet, Spot};
+    use reka::ui::{calendar, menu, menus, player, sheet, themes, Spot};
     use reka_core::bar::{
         content, Battery, Icon, Network, Scratchpad, Screen, Song, Space, Status, Timeline, Volume,
         TICKS_PER_SECOND,
     };
     use reka_core::calendar::Date;
     use reka_core::config::Rgba;
+    use reka_core::image::Image;
     use reka_core::theme::Theme;
+    use reka_core::tints::Tints;
     use reka_core::{Config, Rect, Size};
 
     let directory = std::path::PathBuf::from(std::env::args().nth(1).ok_or("which directory?")?);
@@ -149,6 +151,34 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             Ok(())
         })?;
         save(&format!("calendar-{theme}"), &surface)?;
+    }
+
+    // The wallpaper is a beach at sunset, then a gray one.
+    let spot = Spot { work: Rect::new(0, 0, 1920, 1080), scale: 1.5 };
+    let layout = themes::Layout::new(spot);
+    let pixel = |x: i32, y: i32| match (x + y) % 9 {
+        0..=4 => [140, 80, 30, 255],
+        5..=6 => [90, 150, 245, 255],
+        _ => [20, 20, 24, 255],
+    };
+    let pixels = (0..40).flat_map(|y| (0..40).flat_map(move |x| pixel(x, y))).collect();
+    let sunset = Image::new(Size { w: 40, h: 40 }, pixels).ok_or("a bad picture")?;
+    for (name, chosen, tints) in [
+        ("themes", Theme::TokyoNight, Tints::of(&sunset)),
+        ("themes-wallpaper", Theme::Wallpaper, Tints::of(&sunset)),
+        ("themes-light", Theme::WallpaperLight, Tints::default()),
+    ] {
+        let look = themes::Look {
+            kept: Theme::CatppuccinMocha,
+            chosen,
+            hovered: Some(Theme::Gruvbox),
+            tints: Some(tints),
+        };
+        let surface = Surface::new(layout.size())?;
+        canvas.draw(&surface, layout.scale, Rgba::default(), |canvas| {
+            themes::draw(canvas, layout, &look, &Config::default())
+        })?;
+        save(name, &surface)?;
     }
     Ok(())
 }

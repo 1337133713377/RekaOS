@@ -20,6 +20,7 @@ pub mod panel;
 pub mod player;
 pub mod sheet;
 pub mod status;
+pub mod themes;
 pub mod thumbnail;
 pub mod tray;
 
@@ -34,6 +35,7 @@ use std::time::{Duration, Instant};
 use reka_core::bar::{content, Command, Icon, Module, Screen, Status};
 use reka_core::keys::Mods;
 use reka_core::overview::{Choice, Stage};
+use reka_core::tints::Tints;
 use reka_core::{Action, Config, MonitorInfo, Point, Rect, WindowId};
 use serde_json::{json, Value};
 use windows::core::{w, Error, Result};
@@ -61,6 +63,7 @@ use self::overview::Overview;
 use self::panel::Panel;
 use self::player::Player;
 use self::sheet::Sheet;
+use self::themes::Themes;
 use self::tray::Tray;
 use crate::keyboard::VK_NOTHING;
 use crate::taskbar::{self, Taskbar};
@@ -84,6 +87,7 @@ pub enum Overlay {
     Player,
     Calendar,
     Power,
+    Themes,
     /// With the open windows and their workspaces.
     Launcher(Vec<(WindowId, u8)>),
     /// With what the monitors show, and what is chosen at first.
@@ -100,6 +104,8 @@ pub struct Spot {
 /// What changes while a view is open.
 struct Live<'a> {
     playing: Option<&'a Playing>,
+    /// The colors of the wallpaper, once something needed them.
+    tints: Option<&'a Tints>,
     /// Time of the system clock.
     now: i64,
 }
@@ -194,6 +200,7 @@ struct Shared {
     hides_taskbar: bool,
     status: Status,
     playing: Option<Playing>,
+    tints: Option<Tints>,
     /// Opens a panel, or closes it if it is already there.
     toggle: Option<(Overlay, Spot)>,
     /// A panel has, or will soon have, the keyboard.
@@ -224,6 +231,7 @@ fn shared() -> MutexGuard<'static, Shared> {
             hides_taskbar: false,
             status: Status::default(),
             playing: None,
+            tints: None,
             toggle: None,
             occupied: false,
             choice: None,
@@ -291,6 +299,11 @@ pub fn publish(config: &Arc<Config>, places: Vec<Place>) {
 /// Hides the taskbar of Windows, or brings it back.
 pub fn hide_taskbar(hide: bool) {
     change(|shared| &mut shared.hides_taskbar, hide);
+}
+
+/// Says what the colors of the wallpaper are.
+pub fn set_tints(tints: Tints) {
+    change(|shared| &mut shared.tints, Some(tints));
 }
 
 /// Opens a panel, or closes it.
@@ -663,7 +676,7 @@ struct Ui {
 impl Ui {
     /// Makes the windows match the shared state. Returns false to stop.
     fn refresh(&mut self) -> bool {
-        let (config, places, hides_taskbar, status, playing, toggle, stages, steps) = {
+        let (config, places, hides_taskbar, status, playing, tints, toggle, stages, steps) = {
             let mut shared = shared();
             if shared.quit.is_some() {
                 return false;
@@ -674,9 +687,10 @@ impl Ui {
             let Shared { config, places, status, playing, .. } = &*shared;
             let (config, places) = (config.clone(), places.clone());
             let (status, playing) = (status.clone(), playing.clone());
-            (config, places, shared.hides_taskbar, status, playing, toggle, stages, steps)
+            let (hides_taskbar, tints) = (shared.hides_taskbar, shared.tints);
+            (config, places, hides_taskbar, status, playing, tints, toggle, stages, steps)
         };
-        let live = Live { playing: playing.as_ref(), now: media::now() };
+        let live = Live { playing: playing.as_ref(), tints: tints.as_ref(), now: media::now() };
         let suspended = keyboard::is_suspended();
         if let Some(tray) = &mut self.tray {
             let again = tray.refresh(config.tray_icon, suspended);
@@ -872,6 +886,11 @@ impl Ui {
                     .canvas()
                     .and_then(|canvas| Menu::open("power", canvas, spot, anchor, items, config));
                 self.show(menu, Some(kind), config);
+            }
+            Overlay::Themes => {
+                let themes =
+                    self.canvas().and_then(|canvas| Themes::open(canvas, spot, live, config));
+                self.show(themes, Some(kind), config);
             }
             Overlay::Player => {
                 let anchor = self.anchor(Module::Music, spot.work);

@@ -5,7 +5,8 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
-use reka_core::config::{is_old_default, DEFAULT_TOML};
+use reka_core::config::{is_old_default, with_theme, DEFAULT_TOML};
+use reka_core::theme::Theme;
 use reka_core::Config;
 
 fn env_dir(name: &str) -> io::Result<PathBuf> {
@@ -56,6 +57,19 @@ pub fn load_config(path: &Path) -> Result<Config, String> {
     // Notepad may add a byte order mark.
     let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
     Config::parse(text).map_err(|e| format!("{}:\n{e}", path.display()))
+}
+
+/// Changes the theme in the file, and nothing else.
+pub fn set_theme(path: &Path, theme: Theme) -> Result<(), String> {
+    let fail = |e: io::Error| format!("{}: {e}", path.display());
+    let text = std::fs::read_to_string(path).map_err(fail)?;
+    let new = with_theme(&text, theme)?;
+    if new == text {
+        return Ok(());
+    }
+    // The file may be a link to another one, that people keep with their other settings.
+    let target = std::fs::canonicalize(path).map_err(fail)?;
+    write_atomically(&target, new.as_bytes()).map_err(fail)
 }
 
 /// Replaces a file in one step, so that readers never see half of it.

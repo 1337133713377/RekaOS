@@ -19,6 +19,8 @@ use reka_core::config::{Color, HideMethod, Rgba, RuleMode};
 use reka_core::launcher::Launch;
 use reka_core::overview::Choice;
 use reka_core::ring::Ring;
+use reka_core::theme::Theme;
+use reka_core::tints::Tints;
 use reka_core::wm::{Snapshot, Target, WorkspaceState, SCRATCHPAD};
 use reka_core::{
     Action, Config, Fullscreen, MonitorInfo, NewWindow, Placement, Point, Rect, Visibility,
@@ -41,7 +43,7 @@ use crate::shell::Shell;
 use crate::ui::borders::{self, Border};
 use crate::ui::{Overlay, Spot};
 use crate::window::{self, Class, Margins};
-use crate::{keyboard, launch, monitors, mouse, power, ui, Event, WindowEvent};
+use crate::{keyboard, launch, monitors, mouse, power, ui, wallpaper, Event, WindowEvent};
 
 mod grab;
 
@@ -70,6 +72,8 @@ const DISPLAY_DELAY: Duration = Duration::from_millis(300);
 const SWEEP: Duration = Duration::from_secs(1);
 /// Windows opened this soon after a `spawn` get the focus.
 const SPAWN_GRACE: Duration = Duration::from_secs(5);
+/// Longest time spent waiting for the colors of the wallpaper before starting without them.
+const WALLPAPER_DELAY: Duration = Duration::from_millis(700);
 /// Attempts at moving a window that does not go where it is told.
 const MAX_ATTEMPTS: u8 = 3;
 
@@ -173,6 +177,11 @@ pub struct App {
     borders_supported: bool,
     /// Something with a border moved without us.
     rings_due: bool,
+    /// The theme of the configuration file, while another one may be tried.
+    kept_theme: Theme,
+    /// What the wallpaper was when its colors were asked for.
+    wallpaper: Option<wallpaper::Source>,
+    tints: Option<Tints>,
     /// Toggled by the user, until the next start.
     bar_shown: bool,
     hides_taskbar: bool,
@@ -205,6 +214,9 @@ impl App {
         let mut app = Self {
             events,
             hides_taskbar: config.hide_taskbar,
+            kept_theme: config.theme_name,
+            wallpaper: None,
+            tints: None,
             config: Arc::new(config),
             config_path,
             loaded_stamp,
@@ -238,6 +250,12 @@ impl App {
             dirty: true,
             quit: false,
         };
+        if app.kept_theme.is_from_wallpaper() {
+            // Not to begin with other colors, unless this takes too long.
+            let tints = app.look_at_wallpaper().and_then(|t| t.recv_timeout(WALLPAPER_DELAY).ok());
+            app.tints = tints;
+            app.wear(app.kept_theme);
+        }
         app.configure();
         app.adopt_open_windows();
         for command in app.config.startup.clone() {
@@ -318,7 +336,12 @@ impl App {
         match files::load_config(&self.config_path) {
             Ok(config) => {
                 log::info!("configuration reloaded");
+                self.kept_theme = config.theme_name;
                 let old = std::mem::replace(&mut self.config, Arc::new(config));
+                if self.kept_theme.is_from_wallpaper() {
+                    self.wear(self.kept_theme);
+                    self.look_at_wallpaper();
+                }
                 self.configure();
                 if old.bar != self.config.bar {
                     self.on_displays_changed();
@@ -329,6 +352,33 @@ impl App {
             }
             Err(e) => report(format!("{e}\n\nLa configuration précédente reste active.")),
         }
+    }
+
+    /// Shows everything with the colors of a theme.
+    fn wear(&mut self, theme: Theme) {
+        Arc::make_mut(&mut self.config).wear(theme, self.tints.as_ref());
+        self.dirty = true;
+    }
+
+    fn set_theme(&mut self, theme: Theme) {
+        match files::set_theme(&self.config_path, theme) {
+            Ok(()) => self.reload(),
+            Err(e) => {
+                self.wear(self.kept_theme);
+                report(format!("Le thème n'a pas pu être changé dans la configuration.\n\n{e}"));
+            }
+        }
+    }
+
+    /// Asks for the colors of the wallpaper, unless it is still the same. They come with
+    /// [`Event::Wallpaper`] too.
+    fn look_at_wallpaper(&mut self) -> Option<Receiver<Tints>> {
+        let source = wallpaper::current();
+        if self.wallpaper.as_ref() == Some(&source) {
+            return None;
+        }
+        self.wallpaper = Some(source.clone());
+        Some(wallpaper::look(source))
     }
 
     fn poll_config(&mut self) {
@@ -361,6 +411,19 @@ impl App {
                 // Unless the user already went somewhere else, including another panel.
                 if !ui::has_panel() && window::foreground().is_none_or(window::is_ours) {
                     (self.refocus, self.dirty) = (true, true);
+                }
+            }
+            Event::TryTheme(theme) => {
+                let theme = theme.unwrap_or(self.kept_theme);
+                if theme != self.config.theme_name {
+                    self.wear(theme);
+                }
+            }
+            Event::Wallpaper(tints) => {
+                self.tints = Some(tints);
+                ui::set_tints(tints);
+                if self.config.theme_name.is_from_wallpaper() {
+                    self.wear(self.config.theme_name);
                 }
             }
             Event::Request(request, reply) => {
@@ -613,6 +676,9 @@ impl App {
             self.next_sweep = now + SWEEP;
             self.bar_due = true;
             self.poll_config();
+            if self.config.theme_name.is_from_wallpaper() {
+                self.look_at_wallpaper();
+            }
             self.sweep(now);
         }
         if self.displays_due.is_some_and(|when| now >= when) {
@@ -1028,6 +1094,11 @@ impl App {
                 Action::ShowPlayer => self.toggle_panel(Overlay::Player),
                 Action::ShowCalendar => self.toggle_panel(Overlay::Calendar),
                 Action::ShowPowerMenu => self.toggle_panel(Overlay::Power),
+                Action::ShowThemes => {
+                    self.look_at_wallpaper();
+                    self.toggle_panel(Overlay::Themes);
+                }
+                Action::SetTheme(theme) => self.set_theme(*theme),
                 Action::ToggleAwake => {
                     power::toggle_awake();
                     ui::wake();
@@ -1078,6 +1149,10 @@ impl App {
             Topic::Monitors => serde_json::to_value(snapshot.monitors),
             Topic::Bar => Ok(ui::view()),
             Topic::Panel => Ok(ui::panel_view()),
+            Topic::Theme => Ok(json!({
+                "name": self.config.theme_name.to_string(),
+                "colors": self.config.theme,
+            })),
             Topic::Workspaces => serde_json::to_value(snapshot.workspaces),
             Topic::Windows => snapshot
                 .windows

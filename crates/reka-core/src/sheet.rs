@@ -89,6 +89,11 @@ fn families(binds: &Binds) -> Vec<Family> {
         binds.values().filter_map(|a| if let Spawn(c) = a { Some(c) } else { None }).collect();
     commands.sort();
     commands.dedup();
+    list.extend(binds.values().filter_map(|action| {
+        let SetTheme(theme) = action else { return None };
+        let label = format!("Thème {}", theme.label());
+        Some(Family { section: REKA, actions: vec![action.clone()], label })
+    }));
     list.extend(commands.into_iter().map(|command| Family {
         section: PROGRAMS,
         actions: vec![Spawn(command.clone())],
@@ -147,6 +152,7 @@ fn families(binds: &Binds) -> Vec<Family> {
         one(REKA, ShowBinds),
         one(REKA, ShowPlayer),
         one(REKA, ShowCalendar),
+        one(REKA, ShowThemes),
         one(REKA, ToggleBar),
         one(REKA, ToggleTaskbar),
         one(REKA, OpenConfig),
@@ -353,7 +359,7 @@ mod tests {
         has("Win+Ctrl+Flèches", "Redimensionner");
         has("Win+1 … 0", "Aller au workspace");
         has("Win+Page préc. / Page suiv.", "Précédent, suivant");
-        assert!(rows.len() < 40, "{}", rows.len());
+        assert!(rows.len() < 44, "{}", rows.len());
     }
 
     #[test]
@@ -365,6 +371,7 @@ mod tests {
             None => usage.to_owned(),
             Some((name @ ("resize-width" | "resize-height"), _)) => format!("{name} +10%"),
             Some((name @ "set-layout", _)) => format!("{name} dwindle"),
+            Some((name @ "set-theme", _)) => format!("{name} nord"),
             Some((name @ "spawn", _)) => format!("{name} notepad.exe"),
             Some((name, _)) => format!("{name} 3"),
         });

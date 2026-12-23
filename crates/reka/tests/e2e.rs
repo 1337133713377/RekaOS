@@ -13,8 +13,10 @@ use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use reka::ipc::{self, Request, Response, Topic};
+use reka::wallpaper;
 use reka::window::{self, Class};
 use reka_core::config::DEFAULT_TOML;
+use reka_core::theme::{Palette, Theme};
 use reka_core::{Point, Rect, WindowId};
 use serde_json::{json, Value};
 use windows::core::{s, w, Interface, HSTRING, PCWSTR};
@@ -918,8 +920,10 @@ fn missed_events_are_caught_up() {
         assert!(!window::is_cloaked(w.id));
     }
     window::move_outer_to(a.id, Point { x: work.x + 50, y: work.y + 50 }).unwrap();
-    wait_until("the window to come back", || reka.on_screen(&a));
+    // Reka may hide it again before anyone sees it.
+    std::thread::sleep(Duration::from_millis(100));
     reka.wait_hidden(&a);
+    stays("the window stays hidden", || !reka.on_screen(&a));
     reka.run("focus-workspace 1");
     reka.wait_in_place(&a);
     reka.wait_in_place(&b);
@@ -1689,6 +1693,85 @@ fn calendar_and_power_menu() {
     reka.click_cell("power", 0);
     wait_until("no cup", || !awake());
     reka.wait_focus(&a);
+    reka.quit();
+}
+
+#[test]
+fn themes() {
+    // With something of the user after the theme.
+    let options = "theme = 'nord' # froid\n[bar]\nenabled = true\n# à moi";
+    let reka = Reka::start_with_config("themes", options);
+    let a = Window::tile(1);
+    reka.wait_focus(&a);
+    let worn = || {
+        let theme = reka.get("theme");
+        let palette: Vec<String> = ["base", "accent", "text"]
+            .map(|name| theme["colors"][name].as_str().unwrap().to_owned())
+            .to_vec();
+        (theme["name"].as_str().unwrap().to_owned(), palette)
+    };
+    let expected = |theme: Theme, palette: Palette| {
+        let colors = [palette.base, palette.accent, palette.text].map(|c| c.to_string());
+        (theme.to_string(), colors.to_vec())
+    };
+    let known = |theme: Theme| expected(theme, theme.palette());
+    let file = || std::fs::read_to_string(reka.dir.join("config.toml")).unwrap();
+    let before = file();
+    assert_eq!(worn(), known(Theme::Nord));
+
+    // Going through them changes everything, but not the file.
+    reka.run("show-themes");
+    let panel = reka.wait_panel("themes");
+    assert_eq!((&panel["kept"], &panel["chosen"]), (&json!("nord"), &json!("nord")));
+    assert!(reka.monitor().0.contains_rect(&rect(&panel)), "{panel}");
+    press(&[VK_RIGHT]);
+    wait_equal("the next theme", worn, known(Theme::Oled));
+    press(&[VK_D]);
+    wait_equal("the first one with this initial", worn, known(Theme::Dracula));
+    let place = |theme: Theme| {
+        let panel = reka.get("panel");
+        let all = panel["themes"].as_array().unwrap().clone();
+        rect(all.iter().find(|t| t["name"] == theme.to_string()).unwrap())
+    };
+    click(place(Theme::Gruvbox));
+    wait_equal("the clicked one", worn, known(Theme::Gruvbox));
+    press(&[VK_ESCAPE]);
+    reka.wait_no_panel();
+    wait_equal("the first theme", worn, known(Theme::Nord));
+    assert_eq!(file(), before);
+    reka.wait_focus(&a);
+
+    // Until one of them is kept.
+    reka.run("show-themes");
+    reka.wait_panel("themes");
+    click(place(Theme::Kanagawa));
+    wait_equal("the clicked one", worn, known(Theme::Kanagawa));
+    click(place(Theme::Kanagawa));
+    reka.wait_no_panel();
+    let written = |theme: Theme| before.replace("'nord'", &format!("\"{theme}\""));
+    wait_equal("the new file", file, written(Theme::Kanagawa));
+    // Also once the panel is gone.
+    stays("the theme that was kept", || worn() == known(Theme::Kanagawa));
+
+    // Closing it in any other way changes nothing.
+    reka.run("show-themes");
+    reka.wait_panel("themes");
+    press(&[VK_HOME]);
+    wait_equal("the first theme of the list", worn, known(Theme::ALL[0]));
+    reka.run("show-binds");
+    reka.wait_panel("binds");
+    wait_equal("the theme that was kept", worn, known(Theme::Kanagawa));
+    press(&[VK_ESCAPE]);
+    reka.wait_no_panel();
+
+    // From the wallpaper, whatever it is here.
+    let tints = wallpaper::look(wallpaper::current()).recv().unwrap();
+    reka.run("set-theme wallpaper");
+    let colors = expected(Theme::Wallpaper, tints.palette(false));
+    wait_equal("the colors of the wallpaper", worn, colors);
+    assert_eq!(file(), written(Theme::Wallpaper));
+    reka.run("set-theme nord");
+    wait_equal("the first theme", worn, known(Theme::Nord));
     reka.quit();
 }
 

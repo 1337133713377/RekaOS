@@ -33,6 +33,7 @@ pub fn main(config: &Config, has_bar: bool, has_taskbar: bool) -> Vec<Item> {
         run("\u{e7c4}", "Vue d'ensemble", Action::ShowOverview),
         run("\u{e8d6}", "Lecteur de musique", Action::ShowPlayer),
         run("\u{e765}", "Raccourcis clavier", Action::ShowBinds),
+        run("\u{e790}", "Thèmes", Action::ShowThemes),
         Item::Separator,
         run("\u{e713}", "Modifier la configuration", Action::OpenConfig),
         run("\u{e72c}", "Relire la configuration", Action::ReloadConfig),

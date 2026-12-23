@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, HashSet};
 use std::time::Duration;
 
 use regex::{Regex, RegexBuilder};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use crate::action::{Action, MAX_WORKSPACE};
 use crate::anim::Curve;
@@ -12,6 +12,7 @@ use crate::bar::BarOptions;
 use crate::keys::{is_mouse_button, Binds, KeyCombo, ModKey};
 use crate::layout::{CenterFocused, LayoutKind};
 use crate::theme::{Palette, Theme};
+use crate::tints::Tints;
 
 /// The commented file written on first run. Also the source of the default binds.
 pub const DEFAULT_TOML: &str = include_str!("../../../config/default.toml");
@@ -44,6 +45,7 @@ const NEW_BINDS: &[(u32, &[&str])] = &[
             "Mod+Tab",
             "Mod+S",
             "Mod+Ctrl+S",
+            "Mod+Ctrl+T",
         ],
     ),
 ];
@@ -64,8 +66,48 @@ fn digest(text: &str) -> u64 {
     })
 }
 
+/// The text of a configuration file, once another theme is chosen. Everything else stays
+/// as it was written.
+pub fn with_theme(text: &str, theme: Theme) -> Result<String, String> {
+    // Notepad may add a byte order mark, and it is not part of the first line.
+    let (mark, body) = match text.strip_prefix('\u{feff}') {
+        Some(body) => ("\u{feff}", body),
+        None => ("", text),
+    };
+    let newline = if body.contains("\r\n") { "\r\n" } else { "\n" };
+    let is_table = |line: &str| line.trim_start().starts_with('[');
+    let value = |line: &str| {
+        let rest = line.trim_start().strip_prefix("theme")?.trim_start().strip_prefix('=')?;
+        let quote = rest.trim_start().chars().next().filter(|c| matches!(c, '"' | '\''))?;
+        let start = line.len() - rest.trim_start().len();
+        let end = line[start + 1..].find(quote)? + start + 2;
+        Some(start..end)
+    };
+    // Keys that come after the name of a table belong to it.
+    let top = body.split_inclusive('\n').take_while(|line| !is_table(line));
+    let (mut position, mut found) = (0, None);
+    for line in top {
+        if let Some(range) = value(line) {
+            found = Some(position + range.start..position + range.end);
+        }
+        position += line.len();
+    }
+    let new = match found {
+        Some(range) => format!("{}\"{theme}\"{}", &body[..range.start], &body[range.end..]),
+        None => format!("theme = \"{theme}\"{newline}{body}"),
+    };
+    // Files can be written in more ways than the ones above.
+    match Config::parse(&new) {
+        Ok(config) if config.theme_name == theme => Ok(format!("{mark}{new}")),
+        Ok(_) => Err("the line of the theme was not found".into()),
+        Err(e) => Err(e),
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Config {
+    pub theme_name: Theme,
+    /// Its colors. Until [`Config::wear`], they are only close for the ones of the wallpaper.
     pub theme: Palette,
     pub layout: LayoutOptions,
     pub animations: Animations,
@@ -197,6 +239,19 @@ impl Color {
     /// The same color, see-through: 0 is invisible, 255 opaque.
     pub const fn alpha(self, alpha: u8) -> Rgba {
         Rgba { color: self, alpha }
+    }
+}
+
+impl std::fmt::Display for Color {
+    /// As it is written in the configuration.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "#{:02x}{:02x}{:02x}", self.r, self.g, self.b)
+    }
+}
+
+impl Serialize for Color {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        s.collect_str(self)
     }
 }
 
@@ -431,6 +486,14 @@ impl Config {
         raw.validate()
     }
 
+    /// Changes the theme. Colors that are written in the file stay.
+    pub fn wear(&mut self, theme: Theme, wallpaper: Option<&Tints>) {
+        self.theme_name = theme;
+        self.theme = theme.colors(wallpaper);
+        self.bar.apply(&self.theme);
+        self.border.apply(&self.theme);
+    }
+
     /// Options of the layouts, that leave room for the borders: gaps are between them.
     pub fn tiling(&self) -> LayoutOptions {
         let width = self.border.drawn_width();
@@ -571,14 +634,11 @@ impl RawConfig {
         self.bar.validate()?;
         self.border.validate()?;
         self.launcher.validate()?;
-        let theme = self.theme.palette();
         if self.version < VERSION {
             // They came with every color written down, which would hide the theme.
             self.bar.forget_default_colors();
             self.border.forget_default_colors();
         }
-        self.bar.apply(&theme);
-        self.border.apply(&theme);
 
         let rules = self
             .rules
@@ -587,8 +647,9 @@ impl RawConfig {
             .map(|(i, rule)| rule.validate().map_err(|e| format!("rules[{i}]: {e}")))
             .collect::<Result<_, _>>()?;
 
-        Ok(Config {
-            theme,
+        let mut config = Config {
+            theme_name: self.theme,
+            theme: Palette::default(),
             layout,
             animations: self.animations,
             border: self.border,
@@ -600,7 +661,9 @@ impl RawConfig {
             startup: self.startup,
             tray_icon: self.tray_icon,
             hide_taskbar: self.hide_taskbar,
-        })
+        };
+        config.wear(self.theme, None);
+        Ok(config)
     }
 
     fn binds(&mut self) -> Result<Binds, String> {
@@ -745,6 +808,59 @@ mod tests {
         let color = Color { r: 1, g: 2, b: 3 };
         assert_eq!(bar.background, Rgba { color, alpha: 0x7f });
         assert_eq!(bar.module_background, Rgba { color, alpha: 0xff });
+    }
+
+    #[test]
+    fn the_theme_changes_and_nothing_else() {
+        let change = |text: &str| with_theme(text, Theme::Nord);
+        // The one of the default file, among its comments.
+        let new = change(DEFAULT_TOML).unwrap();
+        let line = |theme: &str| format!("\ntheme = \"{theme}\"\n");
+        assert_eq!(new, DEFAULT_TOML.replace(&line("catppuccin-mocha"), &line("nord")));
+        assert_eq!(with_theme(&new, Theme::CatppuccinMocha).unwrap(), DEFAULT_TOML);
+
+        for (before, after) in [
+            ("", "theme = \"nord\"\n"),
+            ("[bar]\nenabled = true", "theme = \"nord\"\n[bar]\nenabled = true"),
+            ("mod = 'alt'\r\n", "theme = \"nord\"\r\nmod = 'alt'\r\n"),
+            ("\u{feff}theme='oled'", "\u{feff}theme=\"nord\""),
+            ("  theme  =  'oled' # 'dark'\r\n", "  theme  =  \"nord\" # 'dark'\r\n"),
+            // In a comment, it is not the one.
+            ("# theme = 'oled'\n", "theme = \"nord\"\n# theme = 'oled'\n"),
+            // With accents before it.
+            ("# é\ntheme = \"oled\"\n[layout]", "# é\ntheme = \"nord\"\n[layout]"),
+        ] {
+            assert_eq!(change(before).as_deref(), Ok(after), "{before:?}");
+        }
+        // Written in a way that is not expected, or with an error.
+        assert!(change("\"theme\" = 'oled'").is_err());
+        assert!(change("theme = '''oled'''").is_err());
+        assert!(change("theme = 'nothing'\n[bar]\nheight = -1").is_err());
+        // An error of the theme itself goes away.
+        assert_eq!(change("theme = 'nothing'").as_deref(), Ok("theme = \"nord\""));
+    }
+
+    #[test]
+    fn themes_can_be_tried() {
+        let text = "theme = 'nord'\n[bar]\naccent = '#010203'";
+        let mut c = Config::parse(text).unwrap();
+        c.wear(Theme::Dracula, None);
+        let dracula = Theme::Dracula.palette();
+        assert_eq!((c.theme_name, c.theme), (Theme::Dracula, dracula));
+        assert_eq!(c.bar.colors.warning, dracula.warning);
+        assert_eq!(c.bar.colors.accent, Color { r: 1, g: 2, b: 3 });
+        assert_eq!(c.border.colors.active.from, dracula.accent.into());
+
+        // Without its colors, the wallpaper gives those of the default theme.
+        let mut c = Config::parse("theme = 'wallpaper'").unwrap();
+        assert_eq!(c.theme, Palette::default());
+        let tints = Tints::plain(Color { r: 200, g: 40, b: 40 });
+        c.wear(Theme::Wallpaper, Some(&tints));
+        assert_eq!(c.theme, tints.palette(false));
+        c.wear(Theme::WallpaperLight, Some(&tints));
+        assert_eq!(c.theme, tints.palette(true));
+        c.wear(Theme::Nord, Some(&tints));
+        assert_eq!(c.theme, Theme::Nord.palette());
     }
 
     #[test]

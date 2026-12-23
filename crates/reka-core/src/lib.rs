@@ -20,6 +20,7 @@ pub mod overview;
 pub mod ring;
 pub mod sheet;
 pub mod theme;
+pub mod tints;
 pub mod wm;
 
 pub use action::Action;

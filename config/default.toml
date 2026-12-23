@@ -14,7 +14,8 @@ mod = "super"
 # Couleurs de tout ce que Reka dessine : "catppuccin-mocha", "catppuccin-macchiato",
 # "catppuccin-frappe", "catppuccin-latte" (clair), "dracula", "everforest", "gruvbox",
 # "gruvbox-light" (clair), "kanagawa", "nord", "oled", "one-dark", "rose-pine",
-# "rose-pine-dawn" (clair), "solarized" ou "tokyo-night".
+# "rose-pine-dawn" (clair), "solarized", "tokyo-night", ou d'après les couleurs du fond
+# d'écran : "wallpaper", "wallpaper-light" (clair). Mod+Ctrl+T permet de les essayer.
 theme = "catppuccin-mocha"
 
 # Commandes lancées au démarrage de Reka.
@@ -256,6 +257,7 @@ mode = "ignore"
 "Mod+B" = "toggle-bar"
 "Mod+Shift+B" = "toggle-taskbar"
 "Mod+Shift+P" = "show-power-menu"
+"Mod+Ctrl+T" = "show-themes"
 "Mod+Shift+R" = "reload-config"
 # Suspend tous les raccourcis de Reka, par exemple pour un jeu. Refaire pour revenir.
 "Mod+Escape" = "toggle-binds"

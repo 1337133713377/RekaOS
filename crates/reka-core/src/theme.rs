@@ -1,13 +1,16 @@
 //! Color themes, for everything that Reka draws.
 
 use std::fmt;
+use std::str::FromStr;
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use crate::config::Color;
+use crate::geometry::Direction;
+use crate::tints::Tints;
 
 /// The colors that everything else derives from.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 pub struct Palette {
     /// Behind the boxes: the background of the bar, and of the panels.
     pub base: Color,
@@ -43,10 +46,13 @@ pub enum Theme {
     RosePineDawn,
     Solarized,
     TokyoNight,
+    /// From the colors of the wallpaper.
+    Wallpaper,
+    WallpaperLight,
 }
 
 impl Theme {
-    pub const ALL: [Self; 16] = [
+    pub const ALL: [Self; 18] = [
         Self::CatppuccinMocha,
         Self::CatppuccinMacchiato,
         Self::CatppuccinFrappe,
@@ -63,12 +69,65 @@ impl Theme {
         Self::RosePineDawn,
         Self::Solarized,
         Self::TokyoNight,
+        Self::Wallpaper,
+        Self::WallpaperLight,
     ];
 
+    pub const fn is_from_wallpaper(self) -> bool {
+        matches!(self, Self::Wallpaper | Self::WallpaperLight)
+    }
+
+    fn index(self) -> usize {
+        Self::ALL.iter().position(|theme| *theme == self).unwrap_or(0)
+    }
+
+    /// The one that comes so many places later, in a circle.
+    pub fn plus(self, by: isize) -> Self {
+        let place = self.index() as isize + by;
+        Self::ALL[place.rem_euclid(Self::ALL.len() as isize) as usize]
+    }
+
+    /// The next one in a direction, once they are all arranged in lines.
+    pub fn towards(self, dir: Direction, columns: usize) -> Self {
+        let index = self.index();
+        let next = match dir {
+            Direction::Left => return self.plus(-1),
+            Direction::Right => return self.plus(1),
+            Direction::Up => index.checked_sub(columns),
+            Direction::Down => Some(index + columns),
+        };
+        next.and_then(|index| Self::ALL.get(index)).copied().unwrap_or(self)
+    }
+
+    /// How to call it, for people.
+    pub fn label(self) -> String {
+        match self {
+            Self::Wallpaper => "Fond d’écran".into(),
+            Self::WallpaperLight => "Fond d’écran clair".into(),
+            _ => {
+                let name = self.to_string();
+                let words = name.split('-').map(|word| {
+                    let (first, rest) = word.split_at(1);
+                    first.to_uppercase() + rest
+                });
+                words.collect::<Vec<_>>().join(" ")
+            }
+        }
+    }
+
+    /// Its colors, given those of the wallpaper, if they are known.
+    pub fn colors(self, wallpaper: Option<&Tints>) -> Palette {
+        match wallpaper {
+            Some(tints) if self.is_from_wallpaper() => tints.palette(self == Self::WallpaperLight),
+            _ => self.palette(),
+        }
+    }
+
+    /// Themes made from the wallpaper look like others until it is known.
     pub const fn palette(self) -> Palette {
         // In the order of the fields.
         let colors = match self {
-            Self::CatppuccinMocha => {
+            Self::CatppuccinMocha | Self::Wallpaper => {
                 [0x11111b, 0x1e1e2e, 0x45475a, 0xcdd6f4, 0x9399b2, 0x89b4fa, 0xcba6f7, 0xf38ba8]
             }
             Self::CatppuccinMacchiato => {
@@ -77,7 +136,7 @@ impl Theme {
             Self::CatppuccinFrappe => {
                 [0x232634, 0x303446, 0x51576d, 0xc6d0f5, 0x949cbb, 0x8caaee, 0xca9ee6, 0xe78284]
             }
-            Self::CatppuccinLatte => {
+            Self::CatppuccinLatte | Self::WallpaperLight => {
                 [0xdce0e8, 0xeff1f5, 0xbcc0cc, 0x4c4f69, 0x6c6f85, 0x1e66f5, 0x8839ef, 0xd20f39]
             }
             Self::Dracula => {
@@ -144,6 +203,18 @@ impl fmt::Display for Theme {
     }
 }
 
+impl FromStr for Theme {
+    type Err = String;
+
+    fn from_str(name: &str) -> Result<Self, String> {
+        let found = Self::ALL.into_iter().find(|theme| theme.to_string() == name);
+        found.ok_or_else(|| {
+            let names = Self::ALL.map(|theme| theme.to_string()).join(", ");
+            format!("unknown theme `{name}`, expected one of: {names}")
+        })
+    }
+}
+
 impl Default for Palette {
     fn default() -> Self {
         Theme::default().palette()
@@ -195,9 +266,24 @@ pub fn legible(color: Color, on: Color, least: f64) -> Color {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::config::{Config, DEFAULT_TOML};
+
+    pub fn check_readable(name: &str, p: &Palette) {
+        let check = |what: &str, a, b, least: f64| {
+            let ratio = contrast(a, b);
+            assert!(ratio >= least, "{name}: {what} has a contrast of {ratio:.2} in {p:?}");
+        };
+        check("text", p.text, p.surface, 4.5);
+        check("text on the base", p.text, p.base, 4.5);
+        check("text on a selection", p.text, p.overlay, 3.0);
+        check("muted text", p.muted, p.surface, 4.0);
+        check("warning", p.warning, p.surface, 4.0);
+        check("accent", p.accent, p.surface, 3.0);
+        let on_accent = readable(p.accent, p.surface, p.text);
+        check("text on the accent", on_accent, p.accent, 3.5);
+    }
 
     #[test]
     fn known_contrasts() {
@@ -223,20 +309,9 @@ mod tests {
     #[test]
     fn every_theme_is_readable() {
         for theme in Theme::ALL {
-            let p = theme.palette();
-            let check = |what: &str, a, b, least: f64| {
-                let ratio = contrast(a, b);
-                assert!(ratio >= least, "{theme:?}: {what} has a contrast of {ratio:.2}");
-            };
-            check("text", p.text, p.surface, 4.5);
-            check("text on the base", p.text, p.base, 4.5);
-            check("text on a selection", p.text, p.overlay, 3.0);
-            check("muted text", p.muted, p.surface, 4.0);
-            check("warning", p.warning, p.surface, 4.0);
-            check("accent", p.accent, p.surface, 3.0);
-            let on_accent = readable(p.accent, p.surface, p.text);
-            check("text on the accent", on_accent, p.accent, 3.5);
+            check_readable(&theme.label(), &theme.palette());
         }
+        assert_eq!(Theme::RosePineDawn.label(), "Rose Pine Dawn");
     }
 
     #[test]
@@ -247,6 +322,20 @@ mod tests {
             let config = Config::parse(&format!("theme = '{theme}'")).unwrap();
             assert_eq!(config.theme, theme.palette());
             assert!(DEFAULT_TOML.contains(&format!("\"{theme}\"")), "{theme}");
+            assert_eq!(theme.to_string().parse(), Ok(*theme));
         }
+    }
+
+    #[test]
+    fn going_from_one_to_the_next() {
+        let (first, last) = (Theme::ALL[0], Theme::ALL[Theme::ALL.len() - 1]);
+        assert_eq!((first.plus(-1), last.plus(1)), (last, first));
+        assert_eq!(first.plus(7), Theme::ALL[7]);
+        let go = |from: usize, dir| Theme::ALL[from].towards(dir, 5).index();
+        use Direction::*;
+        assert_eq!([Left, Right, Up, Down].map(|dir| go(6, dir)), [5, 7, 1, 11]);
+        // The last line is shorter.
+        assert_eq!([Up, Down].map(|dir| go(3, dir)), [3, 8]);
+        assert_eq!([Down, Right].map(|dir| go(17, dir)), [17, 0]);
     }
 }

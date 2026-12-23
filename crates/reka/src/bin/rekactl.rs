@@ -71,7 +71,7 @@ Contrôle le gestionnaire de fenêtres Reka.
             ["get", topic] => {
                 let topic: Topic = serde_json::from_value((*topic).into()).map_err(|_| {
                     format!(
-                        "sujet inconnu « {topic} » : windows, workspaces, monitors, bar, panel ou version"
+                        "sujet inconnu « {topic} » : windows, workspaces, monitors, bar, panel, theme ou version"
                     )
                 })?;
                 let value = ask(&Request::Get(topic))?;

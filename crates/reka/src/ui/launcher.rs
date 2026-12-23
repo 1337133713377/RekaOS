@@ -10,6 +10,7 @@ use reka_core::field::{Edit, Field};
 use reka_core::keys::Mods;
 use reka_core::launcher::{guesses, Entry, Launch, Target};
 use reka_core::sheet::shortcut;
+use reka_core::theme::Theme;
 use reka_core::{Action, Config, Point, Rect, Size, WindowId};
 use serde_json::{json, Value};
 use windows::core::Result;
@@ -503,7 +504,13 @@ fn actions(config: &Config) -> Vec<(Entry, Option<String>)> {
         };
         Some((entry, keys))
     };
-    every_action().filter_map(entry).collect()
+    let theme = |theme: Theme| {
+        let action = Action::SetTheme(theme);
+        let keys = shortcut(&config.binds, &action, &character);
+        let name = format!("Thème {}", theme.label());
+        Some((Entry { name, aliases: Vec::new(), target: Target::Action(action) }, keys))
+    };
+    every_action().filter_map(entry).chain(Theme::ALL.into_iter().filter_map(theme)).collect()
 }
 
 fn hint(row: &Row) -> &'static str {

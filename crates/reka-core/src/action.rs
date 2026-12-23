@@ -5,6 +5,7 @@ use std::str::FromStr;
 
 use crate::geometry::Direction::{self, Down, Left, Right, Up};
 use crate::layout::LayoutKind;
+use crate::theme::Theme;
 use crate::wm::WindowId;
 
 /// Workspaces are numbered from 1 to this.
@@ -66,6 +67,8 @@ pub enum Action {
     ShowOverview,
     ShowPlayer,
     ShowPowerMenu,
+    ShowThemes,
+    SetTheme(Theme),
     ToggleAwake,
     Power(Power),
     Quit,
@@ -213,6 +216,7 @@ const SIMPLE: &[(&str, Action, &str)] = &[
         Action::ShowPowerMenu,
         "verrouiller, mettre en veille, redémarrer ou éteindre",
     ),
+    ("show-themes", Action::ShowThemes, "choisir un thème, en les essayant"),
     (
         "toggle-awake",
         Action::ToggleAwake,
@@ -235,6 +239,7 @@ const PARAMETRIC: &[(&str, &str)] = &[
     ("focus-workspace <1-99>", "aller à un workspace, créé au besoin"),
     ("move-to-workspace <1-99>", "envoyer la fenêtre dans un workspace et la suivre"),
     ("move-to-workspace-silent <1-99>", "envoyer la fenêtre dans un workspace sans la suivre"),
+    ("set-theme <nom>", "changer de thème, y compris dans la configuration"),
     ("spawn <commande...>", "ouvrir un programme, un document ou une adresse"),
 ];
 
@@ -305,6 +310,7 @@ impl fmt::Display for Action {
             Self::FocusWorkspace(n) => write!(f, "focus-workspace {n}"),
             Self::MoveToWorkspace(n) => write!(f, "move-to-workspace {n}"),
             Self::MoveToWorkspaceSilent(n) => write!(f, "move-to-workspace-silent {n}"),
+            Self::SetTheme(theme) => write!(f, "set-theme {theme}"),
             Self::Spawn(command) => write!(f, "spawn {command}"),
             _ => {
                 let entry = SIMPLE.iter().find(|(_, action, _)| action == self);
@@ -342,6 +348,7 @@ impl FromStr for Action {
             "focus-workspace" => Ok(Self::FocusWorkspace(workspace(name, arg)?)),
             "move-to-workspace" => Ok(Self::MoveToWorkspace(workspace(name, arg)?)),
             "move-to-workspace-silent" => Ok(Self::MoveToWorkspaceSilent(workspace(name, arg)?)),
+            "set-theme" => Ok(Self::SetTheme(arg.parse()?)),
             "spawn" if arg.is_empty() => Err("`spawn` needs a command".into()),
             "spawn" => Ok(Self::Spawn(arg.to_owned())),
             "" => Err("empty action".into()),
@@ -393,6 +400,7 @@ mod tests {
             Action::FocusWorkspace(1),
             Action::MoveToWorkspace(99),
             Action::MoveToWorkspaceSilent(10),
+            Action::SetTheme(Theme::RosePineDawn),
             Action::Spawn("wt.exe -d \"C:\\My Dir\"".into()),
         ];
         for action in SIMPLE.iter().map(|(_, a, _)| a.clone()).chain(parametric) {
@@ -424,6 +432,8 @@ mod tests {
             "resize-width NaN%",
             "resize-width +0%",
             "set-layout grid",
+            "set-theme",
+            "set-theme red",
             "spawn   ",
         ] {
             assert!(bad.parse::<Action>().is_err(), "{bad:?} should be rejected");

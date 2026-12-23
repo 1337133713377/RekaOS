@@ -1098,6 +1098,8 @@ impl Wm {
             | Action::ToggleTaskbar
             | Action::ShowBinds
             | Action::ShowCalendar
+            | Action::ShowThemes
+            | Action::SetTheme(_)
             | Action::ShowLauncher
             | Action::ShowOverview
             | Action::ShowPlayer
