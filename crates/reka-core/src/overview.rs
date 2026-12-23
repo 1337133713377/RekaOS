@@ -73,8 +73,8 @@ pub struct Overview {
     camera: Choice,
 }
 
-/// Sizes in logical pixels, except the zooms.
-const MIN_ZOOM: f64 = 0.27;
+/// Sizes in logical pixels, except the zooms. Three workspaces fit, even on a small screen.
+const MIN_ZOOM: f64 = 0.25;
 const MAX_ZOOM: f64 = 0.6;
 /// Above each workspace, for its title.
 pub const TITLE: f64 = 38.0;

@@ -130,11 +130,13 @@ pub struct Animations {
     pub enabled: bool,
     pub duration_ms: u16,
     pub curve: Curve,
+    /// Whether windows slide when the workspace changes.
+    pub workspaces: bool,
 }
 
 impl Default for Animations {
     fn default() -> Self {
-        Self { enabled: true, duration_ms: 180, curve: Curve::default() }
+        Self { enabled: true, duration_ms: 180, curve: Curve::default(), workspaces: true }
     }
 }
 

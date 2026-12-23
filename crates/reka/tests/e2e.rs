@@ -459,6 +459,49 @@ fn workspaces_hide_and_show() {
 }
 
 #[test]
+fn workspaces_slide() {
+    let reka = Reka::start("slide");
+    reka.configure(&CONFIG.replace("duration-ms = 100", "duration-ms = 400"));
+    let (bounds, _) = reka.monitor();
+    let a = Window::tile(1);
+    let home = reka.wait_in_place(&a);
+    reka.wait_focus(&a);
+    reka.run("focus-workspace 5");
+    let b = Window::open("F2", Rect::new(200, 150, 300, 200), &[]);
+    let floating = reka.wait_in_place(&b);
+    reka.wait_hidden(&a);
+
+    // Everything goes in the same direction, and only in this one.
+    let is_between = |w: &Window, home: Rect, away: i32| {
+        let now = w.frame();
+        let moved = now.y - home.y;
+        now.x == home.x && moved.signum() == away.signum() && moved.abs() < away.abs()
+    };
+    reka.run("focus-workspace 1");
+    wait_until("the first workspace to come from above", || is_between(&a, home, -bounds.h));
+    wait_until("the other one to leave below", || is_between(&b, floating, bounds.h));
+    assert_eq!(reka.wait_in_place(&a), home);
+    reka.wait_hidden(&b);
+    reka.wait_focus(&a);
+
+    // Changing one's mind on the way.
+    reka.run("focus-workspace 5");
+    wait_until("the first workspace to leave", || is_between(&a, home, -bounds.h));
+    reka.run("focus-workspace 1");
+    assert_eq!(reka.wait_in_place(&a), home);
+    reka.wait_hidden(&b);
+    stays("the same workspace", || a.frame() == home && !reka.on_screen(&b));
+
+    // Quitting on the way.
+    reka.run("focus-workspace 5");
+    wait_until("the first workspace to leave", || is_between(&a, home, -bounds.h));
+    reka.quit();
+    wait_until("everything to be back", || {
+        [&a, &b].iter().all(|w| bounds.contains_rect(&w.frame()) && !window::is_cloaked(w.id))
+    });
+}
+
+#[test]
 fn keyboard() {
     let reka = Reka::start("keyboard");
     let a = Window::tile(1);
@@ -1236,7 +1279,9 @@ fn overview() {
     };
 
     // Every workspace, and an empty one, with pictures of the windows.
-    let shown = open();
+    let mut shown = open();
+    // Other monitors have their own workspaces.
+    assert_eq!(shown.split_off(3).len(), reka.monitors().len() - 1);
     let numbers: Vec<_> = shown.iter().map(|ws| ws["id"].as_i64().unwrap()).collect();
     assert_eq!(numbers, [1, 5, 6]);
     let work = reka.monitor().1;

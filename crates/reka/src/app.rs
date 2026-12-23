@@ -1122,6 +1122,7 @@ impl App {
         }
         let others = self.other_monitors(p.id);
         let resizing = self.grab.as_ref().is_some_and(Grab::is_resizing);
+        let workspaces_slide = self.workspaces_slide();
         let Some(m) = self.managed.get_mut(&p.id) else { return };
         let previous = m.last.replace(*p);
         m.leaving = false;
@@ -1152,10 +1153,16 @@ impl App {
                 window::unmaximize(p.id);
             }
             // Tiles slide from wherever they are, including from out of view.
+            let current = self.animator.current(p.id, now);
             let from = match (hidden, previous, m.target) {
-                _ if p.floating || fullscreen || resizing => None,
+                _ if fullscreen || resizing => None,
+                // With the rest of its workspace.
+                (Some(_), Some(old), _) if old.visibility == Visibility::Inactive => {
+                    old.away.filter(|_| workspaces_slide).map(|dy| p.rect.offset(0, dy))
+                }
+                _ if p.floating => current,
                 (Some(_), Some(old), _) if old.visibility == Visibility::Scrolled => Some(old.rect),
-                (None, _, Some(target)) => Some(self.animator.current(p.id, now).unwrap_or(target)),
+                (None, _, Some(target)) => Some(current.unwrap_or(target)),
                 _ => None,
             };
             let from = from.filter(|from| path_is_clear(from, &p.rect, &others));
@@ -1206,28 +1213,44 @@ impl App {
         }
         let others = self.other_monitors(p.id);
         let resizing = self.grab.as_ref().is_some_and(Grab::is_resizing);
+        let workspaces_slide = self.workspaces_slide();
         let Some(m) = self.managed.get_mut(&p.id) else { return };
         m.last = Some(*p);
         if m.hidden.is_some() {
             return;
         }
-        // Columns scrolled out of view slide there before being hidden.
-        if p.visibility == Visibility::Scrolled && !p.self_placed() && !resizing {
-            if m.leaving && m.target == Some(p.rect) {
-                return;
+        // Slides out of view before being hidden.
+        let goal = match p.visibility {
+            _ if p.self_placed() || resizing => None,
+            Visibility::Scrolled => Some(p.rect),
+            // Already on its way.
+            _ if m.leaving => return,
+            // With the rest of its workspace, from where it is.
+            _ => {
+                let away = p.away.filter(|_| workspaces_slide);
+                away.and_then(|dy| Some(m.target?.offset(0, dy)))
             }
-            let from = self.animator.current(p.id, now).or(m.target);
-            if let Some(from) = from.filter(|from| path_is_clear(from, &p.rect, &others)) {
-                if self.animator.start(p.id, from, p.rect, now) {
-                    let start = Rect { x: from.x, y: from.y, ..p.rect };
-                    let _ = window::place(p.id, start, &m.margins);
-                    (m.target, m.ring) = (Some(p.rect), Some(start));
-                    m.leaving = true;
-                    return;
-                }
+        };
+        if m.leaving && m.target == goal {
+            return;
+        }
+        let from = self.animator.current(p.id, now).or(m.target);
+        if let (Some(from), Some(goal)) = (from, goal) {
+            if path_is_clear(&from, &goal, &others) && self.animator.start(p.id, from, goal, now) {
+                let start = Rect { x: from.x, y: from.y, ..goal };
+                let _ = window::place(p.id, start, &m.margins);
+                (m.target, m.ring) = (Some(goal), Some(start));
+                m.leaving = true;
+                return;
             }
         }
         self.hide(p.id);
+    }
+
+    /// Whether windows slide with their workspace. Not behind the overview, which has its
+    /// own way to go there.
+    fn workspaces_slide(&self) -> bool {
+        self.config.animations.workspaces && !ui::is_staged()
     }
 
     fn hide(&mut self, id: WindowId) {
@@ -1235,7 +1258,8 @@ impl App {
         let left = self.wm.bounds_for(id).map_or(0, |b| b.x);
         let bottom = self.wm.monitor_bounds().map(|b| b.bottom()).max().unwrap_or(0);
         let Some(m) = self.managed.get_mut(&id) else { return };
-        m.leaving = false;
+        // Where it was before leaving.
+        let home = std::mem::take(&mut m.leaving).then_some(m.last).flatten();
         (m.target, m.ring) = (None, None);
         m.changed = Instant::now();
 
@@ -1247,8 +1271,9 @@ impl App {
             m.check_at(m.changed + CLOAK_DELAY);
             return;
         }
-        let from = match m.hidden {
-            Some(Hidden::Offscreen(rect)) => rect,
+        let from = match (m.hidden, home) {
+            (Some(Hidden::Offscreen(rect)), _) => rect,
+            (_, Some(home)) => m.margins.outer(home.rect),
             _ => window::outer_rect(id).unwrap_or(m.original.rect),
         };
         m.hidden = Some(Hidden::Offscreen(from));

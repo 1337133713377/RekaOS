@@ -18,8 +18,9 @@ Un gestionnaire de fenêtres en tuiles pour Windows 10 et 11, dans l'esprit de
 - **Barre d'état** en haut de chaque écran, comme Waybar : workspaces, titre, musique avec
   ses boutons, processeur, mémoire, réseau, volume, batterie, heure.
 - **Bordures** de l'épaisseur voulue, arrondies et en dégradé, y compris sur Windows 10.
-- **Animations**, seize thèmes, règles par application, configuration rechargée à chaque
-  sauvegarde, pilotage en ligne de commande avec sortie JSON.
+- **Animations**, y compris au changement de workspace, seize thèmes, règles par
+  application, configuration rechargée à chaque sauvegarde, pilotage en ligne de commande
+  avec sortie JSON.
 - **Aucune fenêtre perdue** : en quittant, tout reprend sa place d'origine. Même si Reka
   plante ou est tué, un processus de garde s'en charge.
 

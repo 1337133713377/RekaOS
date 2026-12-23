@@ -294,6 +294,11 @@ pub fn choice() -> Option<Choice> {
     shared().choice
 }
 
+/// Whether the overview covers the windows, even if it is going away.
+pub fn is_staged() -> bool {
+    shared().staged
+}
+
 /// Gives an action to the overview, if it is open and if the action is about what it shows.
 /// Returns whether it is.
 pub fn steer(action: &Action) -> bool {

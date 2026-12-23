@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::action::{Action, MAX_WORKSPACE};
 use crate::config::LayoutOptions;
-use crate::geometry::{neighbor, Candidate, Direction, Point, Rect, Size};
+use crate::geometry::{gap_sq, neighbor, Candidate, Direction, Point, Rect, Size};
 use crate::layout::{LayoutCtx, LayoutKind, Tiling};
 use crate::overview::{Actor, Scene, Stage};
 
@@ -60,6 +60,9 @@ pub struct Placement {
     pub visibility: Visibility,
     pub floating: bool,
     pub fullscreen: Option<Fullscreen>,
+    /// Workspaces are one above the other: how much lower it is, seen from the one that its
+    /// monitor shows. `None` if it cannot slide there.
+    pub away: Option<i32>,
 }
 
 impl Placement {
@@ -1072,6 +1075,9 @@ impl Wm {
                         && !self.monitors.iter().any(|m| {
                             m.info.id != monitor.info.id && m.info.bounds.intersects(&rect)
                         }));
+                let away = if n < monitor.active { -bounds.h } else { bounds.h };
+                let slides = !shown && w.fullscreen.is_none();
+                let away = (slides && self.can_slide(monitor, rect, away)).then_some(away);
                 out.push(Placement {
                     id,
                     rect,
@@ -1082,10 +1088,24 @@ impl Wm {
                     },
                     floating: w.floating,
                     fullscreen: w.fullscreen,
+                    away,
                 });
             }
         }
         out
+    }
+
+    /// Whether a window can slide vertically out of its monitor.
+    fn can_slide(&self, monitor: &Monitor, rect: Rect, dy: i32) -> bool {
+        let end = rect.offset(0, dy);
+        let path = rect.union(&end);
+        let own = gap_sq(&end, &monitor.info.bounds);
+        let others = self.monitors.iter().filter(|m| m.info.id != monitor.info.id);
+        // Out of sight, a window belongs to the closest monitor, and takes its scale.
+        others.into_iter().all(|m| {
+            !m.info.bounds.intersects(&path)
+                && (m.info.scale == monitor.info.scale || own < gap_sq(&end, &m.info.bounds))
+        })
     }
 
     /// What the overview shows. The focused monitor also has an empty workspace after the

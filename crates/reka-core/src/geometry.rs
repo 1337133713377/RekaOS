@@ -127,6 +127,13 @@ impl Rect {
     }
 }
 
+/// Squared distance between two rectangles, 0 if they touch.
+pub fn gap_sq(a: &Rect, b: &Rect) -> i64 {
+    let dx = i64::from((b.x - a.right()).max(a.x - b.right()).max(0));
+    let dy = i64::from((b.y - a.bottom()).max(a.y - b.bottom()).max(0));
+    dx * dx + dy * dy
+}
+
 /// The edges of a rectangle that follow the mouse. Never two opposite ones.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Edges {

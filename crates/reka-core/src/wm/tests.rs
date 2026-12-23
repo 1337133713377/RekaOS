@@ -149,6 +149,15 @@ fn check(wm: &mut Wm) {
             assert!(bounds.iter().all(|b| *b == home || !b.intersects(&p.rect)));
         }
     }
+    // Windows slide out of sight with their workspace, without crossing other monitors.
+    for p in &placements {
+        let home = wm.bounds_for(p.id).unwrap();
+        let Some(dy) = p.away else { continue };
+        assert!(p.visibility == Visibility::Inactive && p.fullscreen.is_none());
+        assert_eq!(dy.abs(), home.h);
+        let path = p.rect.union(&p.rect.offset(0, dy));
+        assert!(bounds.iter().all(|b| *b == home || !b.intersects(&path)));
+    }
     // The focused window can always be seen, entirely when it is a tile.
     if let Some(f) = wm.focused_window() {
         let p = placements.iter().find(|p| p.id == f).unwrap();
@@ -838,5 +847,50 @@ proptest! {
             }
             check(&mut wm);
         }
+    }
+}
+
+#[test]
+fn workspaces_are_above_each_other() {
+    let mut wm = single();
+    open(&mut wm, 1);
+    run(&mut wm, "focus-workspace 3");
+    open(&mut wm, 3);
+    run(&mut wm, "focus-workspace 2");
+    open(&mut wm, 2);
+    let away = |wm: &mut Wm| [1, 2, 3].map(|n| place(wm, n).away);
+    assert_eq!(away(&mut wm), [Some(-600), None, Some(600)]);
+    run(&mut wm, "focus-workspace 1");
+    assert_eq!(away(&mut wm), [None, Some(600), Some(600)]);
+    // What covers the monitor does not move.
+    run(&mut wm, "toggle-fullscreen, focus-workspace 3");
+    assert_eq!(away(&mut wm), [None, Some(-600), None]);
+}
+
+#[test]
+fn windows_do_not_slide_over_another_monitor() {
+    let above = Rect::new(0, -600, 1000, 600);
+    let mut wm = wm(vec![monitor("A", LEFT), monitor("B", above)]);
+    open(&mut wm, 1);
+    run(&mut wm, "focus-workspace 3");
+    open(&mut wm, 3);
+    // Upwards, there is a monitor.
+    assert_eq!(place(&mut wm, 1).away, None);
+    run(&mut wm, "focus-workspace 1");
+    assert_eq!(place(&mut wm, 3).away, Some(600));
+}
+
+#[test]
+fn windows_do_not_slide_next_to_a_monitor_with_another_scale() {
+    // Out of sight above A, a window would be closer to B.
+    let mut b = monitor("B", Rect::new(1000, -500, 1000, 600));
+    let mut wm1 = wm(vec![monitor("A", LEFT), b.clone()]);
+    b.scale = 1.5;
+    let mut wm2 = wm(vec![monitor("A", LEFT), b]);
+    for (wm, away) in [(&mut wm1, Some(-600)), (&mut wm2, None)] {
+        open(wm, 1);
+        open(wm, 2);
+        run(wm, "focus-workspace 3");
+        assert_eq!(place(wm, 2).away, away);
     }
 }

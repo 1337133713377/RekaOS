@@ -271,7 +271,8 @@ impl Margins {
         }
     }
 
-    fn outer(&self, frame: Rect) -> Rect {
+    /// The whole window, from its visible frame.
+    pub fn outer(&self, frame: Rect) -> Rect {
         Rect::new(
             frame.x - self.left,
             frame.y - self.top,
