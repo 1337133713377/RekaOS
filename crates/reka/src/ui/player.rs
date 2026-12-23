@@ -172,7 +172,7 @@ impl View for Player {
                 None
             }
             Input::Click(at) => self.click(at),
-            Input::Key(vk) => match key(vk) {
+            Input::Key(vk, _) => match key(vk) {
                 VK_ESCAPE => return Reaction::CLOSE,
                 VK_SPACE | VK_RETURN => Some(Command::PlayPause),
                 VK_LEFT => Some(Command::PreviousSong),

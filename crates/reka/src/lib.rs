@@ -8,10 +8,12 @@ pub mod autostart;
 pub mod files;
 pub mod ipc;
 pub mod keyboard;
+pub mod launch;
 pub mod listener;
 pub mod logger;
 pub mod monitors;
 pub mod mouse;
+pub mod programs;
 pub mod session;
 pub mod shell;
 pub mod ui;
@@ -20,6 +22,7 @@ pub mod window;
 use std::sync::mpsc::Sender;
 use std::sync::OnceLock;
 
+use reka_core::launcher::Launch;
 use reka_core::{Action, Point, WindowId};
 
 /// Everything the window manager thread reacts to.
@@ -31,6 +34,8 @@ pub enum Event {
     /// The taskbar was recreated, so Explorer restarted.
     ExplorerRestarted,
     Action(Action),
+    /// Something was chosen in the launcher.
+    Launch(Launch),
     /// The same with a button or the wheel of the mouse, there.
     Mouse {
         action: Action,

@@ -60,8 +60,8 @@ impl View for Sheet {
     fn handle(&mut self, input: Input) -> Reaction {
         match input {
             // Time to try what is written there.
-            Input::Key(vk) if is_modifier(vk) => Reaction::default(),
-            Input::Key(_) | Input::Click(_) | Input::RightClick(_) => Reaction::CLOSE,
+            Input::Key(vk, _) if is_modifier(vk) => Reaction::default(),
+            Input::Key(..) | Input::Click(_) | Input::RightClick(_) => Reaction::CLOSE,
             _ => Reaction::default(),
         }
     }

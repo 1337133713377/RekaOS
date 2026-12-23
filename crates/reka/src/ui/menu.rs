@@ -161,7 +161,7 @@ impl View for Menu {
             Input::Hover(at) => self.select(self.at(at)),
             Input::Leave => self.select(None),
             Input::Click(at) | Input::RightClick(at) => return self.activate(self.at(at)),
-            Input::Key(vk) => match key(vk) {
+            Input::Key(vk, _) => match key(vk) {
                 VK_ESCAPE => return Reaction::CLOSE,
                 VK_RETURN | VK_SPACE => return self.activate(self.selected),
                 VK_DOWN => self.step(true),

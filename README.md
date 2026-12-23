@@ -12,6 +12,7 @@ Un gestionnaire de fenêtres en tuiles pour Windows 10 et 11, dans l'esprit de
 - **Clavier d'abord**, avec la touche Windows. Fonctionne en AZERTY.
 - **Souris** : `Win` + clic déplace ou redimensionne une fenêtre depuis n'importe où, en
   montrant où elle ira. `Win` + molette change de workspace. Focus au survol en option.
+- **Lanceur** (`Win+D`) d'applications, de fenêtres et d'actions, qui calcule aussi.
 - **Barre d'état** en haut de chaque écran, comme Waybar : workspaces, titre, musique avec
   ses boutons, processeur, mémoire, réseau, volume, batterie, heure.
 - **Bordures** de l'épaisseur voulue, arrondies et en dégradé, y compris sur Windows 10.
@@ -45,6 +46,7 @@ modifier la configuration, de suspendre les raccourcis et de lancer Reka avec Wi
 | Touches | Action |
 | --- | --- |
 | `Win+F1` | aide-mémoire des raccourcis |
+| `Win+D` | lanceur |
 | `Win+Entrée` | ouvrir Windows Terminal |
 | `Win+Q` | fermer la fenêtre |
 | `Win+flèches` | changer de fenêtre, ou d'écran au bord |
@@ -76,8 +78,22 @@ Et à la souris, le pointeur n'importe où sur une fenêtre :
 | `Win` + molette | changer de workspace |
 | `Win+Maj` + molette | changer de colonne |
 
-Les raccourcis Windows les plus utiles sont laissés libres : `Win+E`, `R`, `V`, `D`, `I`,
+Les raccourcis Windows les plus utiles sont laissés libres : `Win+E`, `R`, `V`, `I`,
 `S`, `X`, `L`, `Tab`, `Espace`, `Maj+S`…
+
+## Lanceur
+
+`Win+D`, puis quelques lettres de ce que vous cherchez, dans le désordre et sans accents :
+`vsc` trouve Visual Studio Code. Ce que vous ouvrez le plus souvent remonte en tête.
+
+| Tapez | Entrée |
+| --- | --- |
+| le nom d'une application | l'ouvre, en administrateur avec `Ctrl+Maj+Entrée` |
+| le titre d'une fenêtre ouverte | y va, où qu'elle soit |
+| ce que Reka sait faire (« plein écran ») | le fait ; le raccourci est rappelé à droite |
+| un calcul (`1920/3`, `15% * 80`) | copie le résultat |
+| une adresse (`github.com`) | l'ouvre dans le navigateur |
+| n'importe quoi d'autre | l'exécute, ou le cherche sur le web |
 
 ## Barre d'état
 

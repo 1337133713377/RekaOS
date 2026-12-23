@@ -8,7 +8,9 @@
 pub mod bar;
 pub mod borders;
 pub mod canvas;
+pub mod catalog;
 pub mod decode;
+pub mod launcher;
 pub mod media;
 pub mod menu;
 pub mod panel;
@@ -25,7 +27,8 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
 use reka_core::bar::{content, Command, Module, Screen, Status};
-use reka_core::{Config, MonitorInfo, Point, Rect, WindowId};
+use reka_core::keys::Mods;
+use reka_core::{Action, Config, MonitorInfo, Point, Rect, WindowId};
 use serde_json::{json, Value};
 use windows::core::{w, Error, Result};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
@@ -34,13 +37,16 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::{GetCurrentThreadId, INFINITE};
 use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT, VIRTUAL_KEY,
+    GetKeyState, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT, VIRTUAL_KEY, VK_CONTROL, VK_LWIN,
+    VK_MENU, VK_RWIN, VK_SHIFT,
 };
 use windows::Win32::UI::Shell::{ABN_POSCHANGED, NINF_KEY, NIN_SELECT};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 use self::bar::{collect, Bar};
 use self::canvas::Canvas;
+use self::catalog::Catalog;
+use self::launcher::Launcher;
 use self::media::Playing;
 use self::menu::Menu;
 use self::panel::Panel;
@@ -48,7 +54,7 @@ use self::player::Player;
 use self::sheet::Sheet;
 use self::tray::Tray;
 use crate::keyboard::VK_NOTHING;
-use crate::{keyboard, monitors, send, session, window, Event};
+use crate::{keyboard, launch, monitors, send, session, window, Event};
 
 /// One monitor, for [`publish`].
 #[derive(Clone, Debug, PartialEq)]
@@ -62,10 +68,12 @@ pub struct Place {
 }
 
 /// What can be displayed over everything else.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Overlay {
     Sheet,
     Player,
+    /// With the open windows and their workspaces.
+    Launcher(Vec<(WindowId, u8)>),
 }
 
 /// Where a panel appears.
@@ -260,7 +268,9 @@ enum Input {
     RightClick(Point),
     Wheel(i32, Point),
     /// Virtual key code.
-    Key(u8),
+    Key(u8, Mods),
+    /// A character that was typed, or half of it, in UTF-16.
+    Unit(u16),
     /// Another window got the keyboard.
     Deactivated,
     /// Asked to close, by Alt+F4 or another program.
@@ -300,7 +310,10 @@ unsafe extern "system" fn on_message(h: HWND, message: u32, w: WPARAM, l: LPARAM
         }
         // Includes the key that the bindings press to hide the others.
         WM_KEYDOWN | WM_SYSKEYDOWN if w.0 == usize::from(VK_NOTHING.0) => {}
-        WM_KEYDOWN => note(Input::Key(w.0 as u8)),
+        WM_KEYDOWN => note(Input::Key(w.0 as u8, held())),
+        WM_CHAR => note(Input::Unit(w.0 as u16)),
+        // Nothing to choose with Alt here: the system would beep.
+        WM_SYSCHAR => {}
         WM_ACTIVATE if w.0 as u16 == WA_INACTIVE as u16 => note(Input::Deactivated),
         // Clicking on a bar must not take the focus away.
         WM_MOUSEACTIVATE => return LRESULT(MA_NOACTIVATE as isize),
@@ -318,6 +331,18 @@ unsafe extern "system" fn on_message(h: HWND, message: u32, w: WPARAM, l: LPARAM
         _ => return unsafe { DefWindowProcW(h, message, w, l) },
     }
     LRESULT(0)
+}
+
+/// The modifiers that went with the message being handled.
+fn held() -> Mods {
+    // SAFETY: no preconditions. The sign bit says that the key is down.
+    let is_down = |vk: VIRTUAL_KEY| unsafe { GetKeyState(vk.0.into()) } < 0;
+    Mods {
+        logo: is_down(VK_LWIN) || is_down(VK_RWIN),
+        ctrl: is_down(VK_CONTROL),
+        alt: is_down(VK_MENU),
+        shift: is_down(VK_SHIFT),
+    }
 }
 
 /// Shows the right cursor, and asks to be told when the mouse leaves the window.
@@ -360,10 +385,13 @@ fn run() {
     }
     let status = status::start(|status| change(|s| &mut s.status, status));
     let media = media::start(|playing| change(|s| &mut s.playing, playing));
+    let programs = catalog::start(wake);
     let complain = |e: &std::io::Error| log::error!("could not start a thread: {e}");
     let mut ui = Ui {
         status: status.inspect_err(complain).ok(),
         media: media.inspect_err(complain).ok(),
+        programs: programs.inspect_err(complain).ok(),
+        prepared: false,
         watching: None,
         listening: false,
         tray: Tray::new().inspect_err(|e| log::error!("no notification icon: {e}")).ok(),
@@ -380,6 +408,7 @@ fn run() {
         // SAFETY: `message` is writable.
         unsafe {
             while PeekMessageW(&mut message, None, 0, 0, PM_REMOVE).as_bool() {
+                let _ = TranslateMessage(&message);
                 DispatchMessageW(&message);
             }
         }
@@ -424,7 +453,10 @@ struct Open {
 struct Ui {
     status: Option<Sender<status::Message>>,
     media: Option<Sender<media::Message>>,
-    /// What the two other threads were told about.
+    programs: Option<(Arc<Catalog>, Sender<catalog::Message>)>,
+    /// Whether the list of programs is known, or will be soon.
+    prepared: bool,
+    /// What the first two threads were told about.
     watching: Option<Arc<Config>>,
     listening: bool,
     tray: Option<Tray>,
@@ -598,6 +630,13 @@ impl Ui {
                     .and_then(|canvas| Player::open(canvas, spot, anchor, live, config));
                 self.show(player, config);
             }
+            Overlay::Launcher(windows) => {
+                let Some((catalog, messages)) = self.programs.clone() else { return };
+                let launcher = self.canvas().and_then(|canvas| {
+                    Launcher::open(canvas, spot, windows, &catalog, &messages, config)
+                });
+                self.show(launcher, config);
+            }
         }
     }
 
@@ -661,9 +700,22 @@ impl Ui {
             self.tell_media(media::Message::Watch(music));
             self.listening = music;
         }
+        if !self.prepared {
+            self.prepare(config);
+        }
         if !same {
             self.tell_status(status::Message::Watch(wanted.clone()));
             self.watching = wanted;
+        }
+    }
+
+    /// Lists the programs in advance, if the launcher is likely to be used.
+    fn prepare(&mut self, config: &Config) {
+        let is_bound = config.binds.values().any(|action| *action == Action::ShowLauncher);
+        if let Some((_, messages)) = self.programs.as_ref().filter(|_| is_bound) {
+            let scale = monitors::list().iter().map(|m| m.scale).fold(1.0, f64::max);
+            let _ = messages.send(catalog::Message::Prepare(launcher::icon_side(scale)));
+            self.prepared = true;
         }
     }
 
@@ -755,6 +807,8 @@ impl Ui {
             }
             Some(Command::SetAutostart(on)) => tray::set_autostart(on),
             Some(Command::ShowMenu) => self.open_menu(anchor),
+            Some(Command::Launch(launch)) => send(Event::Launch(launch)),
+            Some(Command::Copy(text)) => launch::copy(text),
         }
     }
 }

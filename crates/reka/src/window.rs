@@ -81,6 +81,11 @@ pub fn is_shell(id: WindowId) -> bool {
     SHELL_CLASSES.contains(&class_name(id).as_str())
 }
 
+/// Whether it is what appears when there is no window.
+pub fn is_desktop(id: WindowId) -> bool {
+    ["Progman", "WorkerW", "#32769"].contains(&class_name(id).as_str())
+}
+
 /// Whether Reka itself created the window.
 pub fn is_ours(id: WindowId) -> bool {
     pid(id) == own_pid()
@@ -315,6 +320,11 @@ fn with_process<T>(id: WindowId, query: impl FnOnce(HANDLE) -> Result<T>) -> Res
 
 /// File name of the executable owning the window, or an empty string.
 pub fn exe_name(id: WindowId) -> String {
+    exe_path(id).rsplit(['\\', '/']).next().unwrap_or_default().to_owned()
+}
+
+/// Of the program that owns the window. Empty if it cannot be known.
+pub fn exe_path(id: WindowId) -> String {
     let path = with_process(id, |process| {
         let mut buffer = [0u16; 1024];
         let mut len = buffer.len() as u32;
@@ -323,7 +333,7 @@ pub fn exe_name(id: WindowId) -> String {
         unsafe { QueryFullProcessImageNameW(process, PROCESS_NAME_WIN32, text, &mut len) }?;
         Ok(String::from_utf16_lossy(&buffer[..len as usize]))
     });
-    path.unwrap_or_default().rsplit(['\\', '/']).next().unwrap_or_default().to_owned()
+    path.unwrap_or_default()
 }
 
 /// When the process owning the window started. Together with its identifier, which
@@ -410,6 +420,12 @@ pub fn normal_rect(id: WindowId) -> Option<Rect> {
     // SAFETY: `placement` is writable and its length is set.
     unsafe { GetWindowPlacement(hwnd(id), &mut placement) }.ok()?;
     Some(from_win32(placement.rcNormalPosition))
+}
+
+/// Brings a minimized window back.
+pub fn restore(id: WindowId) {
+    // SAFETY: no pointers involved, and does not wait for the application.
+    let _ = unsafe { ShowWindowAsync(hwnd(id), SW_RESTORE) };
 }
 
 /// Leaves the maximized state without activating the window.

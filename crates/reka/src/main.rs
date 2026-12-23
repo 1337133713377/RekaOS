@@ -20,7 +20,7 @@ mod windows_main {
 
     use reka::app::{show_error, App};
     use reka::shell::Shell;
-    use reka::{files, ipc, keyboard, listener, logger, mouse, session, ui};
+    use reka::{files, ipc, keyboard, listener, logger, mouse, programs, session, ui};
     use windows::core::w;
     use windows::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS};
     use windows::Win32::System::Threading::CreateMutexW;
@@ -42,6 +42,10 @@ mod windows_main {
                     session::watch(pid);
                 }
                 return ExitCode::SUCCESS;
+            }
+            [programs::ARGUMENT] => {
+                // Fails when the one that asks is gone.
+                return programs::serve().map_or(ExitCode::FAILURE, |()| ExitCode::SUCCESS);
             }
             _ => {
                 show_error("reka.exe ne prend pas d'argument. Utilisez rekactl.exe.");

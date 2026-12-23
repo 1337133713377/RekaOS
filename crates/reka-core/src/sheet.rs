@@ -106,6 +106,7 @@ fn families(binds: &Binds) -> Vec<Family> {
         kind_a.cmp(&kind_b).then(by_a.total_cmp(&by_b))
     });
     let resizes = resizes.into_iter().cloned().collect();
+    let windows = binds.values().filter(|a| matches!(a, FocusWindow(_))).cloned().collect();
 
     list.extend([
         one(WINDOWS, CloseWindow),
@@ -118,6 +119,7 @@ fn families(binds: &Binds) -> Vec<Family> {
         many(WINDOWS, directions(MoveToMonitor), "Envoyer sur un autre écran"),
         many(FOCUS, directions(Focus), "Changer de fenêtre"),
         many(FOCUS, vec![FocusColumnFirst, FocusColumnLast], "Première, dernière colonne"),
+        many(FOCUS, windows, "Aller à une fenêtre précise"),
         one(FOCUS, SwitchFocusFloating),
         many(FOCUS, directions(FocusMonitor), "Changer d'écran"),
         many(SIZES, resizes, "Redimensionner"),
@@ -133,6 +135,7 @@ fn families(binds: &Binds) -> Vec<Family> {
         many(WORKSPACES, vec![FocusWorkspacePrev, FocusWorkspaceNext], "Précédent, suivant"),
         one(WORKSPACES, FocusWorkspaceLast),
         many(WORKSPACES, directions(MoveWorkspaceToMonitor), "Envoyer sur un autre écran"),
+        one(PROGRAMS, ShowLauncher),
         one(REKA, ShowBinds),
         one(REKA, ShowPlayer),
         one(REKA, ToggleBar),
@@ -172,7 +175,7 @@ pub fn shortcut(
     character: &dyn Fn(u8) -> Option<char>,
 ) -> Option<String> {
     let combos = binds.iter().filter(|(_, a)| *a == action).map(|(combo, _)| combo);
-    let combo = combos.min_by_key(|combo| (combo.mods, combo.vk))?;
+    let combo = combos.min_by_key(|combo| (combo.is_mouse(), combo.mods, combo.vk))?;
     let mut keys = names(combo.mods);
     keys.push(key_name(combo.vk, character));
     Some(keys.join("+"))

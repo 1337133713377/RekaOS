@@ -13,10 +13,10 @@ use std::sync::mpsc::Receiver;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use reka_core::action::split_command;
 use reka_core::anim::{path_is_clear, Animator};
 use reka_core::bar::{BarOptions, Screen};
 use reka_core::config::{Color, HideMethod, Rgba, RuleMode};
+use reka_core::launcher::Launch;
 use reka_core::ring::Ring;
 use reka_core::wm::Target;
 use reka_core::{
@@ -24,17 +24,14 @@ use reka_core::{
     WindowId, Wm,
 };
 use serde_json::{json, Value};
-use windows::core::{HSTRING, PCWSTR};
+use windows::core::HSTRING;
 use windows::Win32::Foundation::E_INVALIDARG;
 use windows::Win32::Graphics::Dwm::DwmFlush;
-use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
 use windows::Win32::UI::Shell::{
-    AssocQueryStringW, ShellExecuteExW, ASSOCF_INIT_IGNOREUNKNOWN, ASSOCSTR_EXECUTABLE,
-    SEE_MASK_FLAG_NO_UI, SEE_MASK_NOASYNC, SHELLEXECUTEINFOW,
+    AssocQueryStringW, ASSOCF_INIT_IGNOREUNKNOWN, ASSOCSTR_EXECUTABLE,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    AllowSetForegroundWindow, MessageBoxW, ASFW_ANY, MB_ICONERROR, MB_OK, MB_SETFOREGROUND,
-    MB_TOPMOST, SW_SHOWNORMAL,
+    MessageBoxW, MB_ICONERROR, MB_OK, MB_SETFOREGROUND, MB_TOPMOST,
 };
 
 use crate::files::{self, Stamp};
@@ -44,7 +41,7 @@ use crate::shell::Shell;
 use crate::ui::borders::{self, Border};
 use crate::ui::{Overlay, Spot};
 use crate::window::{self, Class, Margins};
-use crate::{keyboard, monitors, mouse, ui, Event, WindowEvent};
+use crate::{keyboard, launch, monitors, mouse, ui, Event, WindowEvent};
 
 mod grab;
 
@@ -58,6 +55,8 @@ const CLOAK_DELAY: Duration = Duration::from_millis(500);
 const JUMP_DELAY: Duration = Duration::from_millis(30);
 /// The foreground window is about to change: when to look again, the first time.
 const FOREGROUND_DELAY: Duration = Duration::from_millis(10);
+/// The focus was given to a window: when to check that it stays there, the first time.
+const FOCUS_DELAY: Duration = Duration::from_millis(40);
 /// Windows sends several notifications for one display change.
 const DISPLAY_DELAY: Duration = Duration::from_millis(300);
 /// Interval between two checks of everything, including the configuration file.
@@ -142,7 +141,13 @@ pub struct App {
     displays_due: Option<Instant>,
     /// The foreground window was changing: when to look again, after how long.
     foreground_due: Option<(Instant, Duration)>,
+    /// The same after giving the focus.
+    focus_due: Option<(Instant, Duration)>,
+    /// Checks in a row that found no foreground window.
+    unfocused: u8,
     spawned: Option<Instant>,
+    /// A minimized window that the user wants to see.
+    restoring: Option<WindowId>,
     borders_supported: bool,
     /// Something with a border moved without us.
     rings_due: bool,
@@ -195,7 +200,10 @@ impl App {
             jump: None,
             displays_due: None,
             foreground_due: None,
+            focus_due: None,
+            unfocused: 0,
             spawned: None,
+            restoring: None,
             borders_supported: true,
             rings_due: false,
             bar_shown: true,
@@ -206,7 +214,7 @@ impl App {
         app.configure();
         app.adopt_open_windows();
         for command in app.config.startup.clone() {
-            app.spawn(&command);
+            app.launch(Launch::command(&command));
         }
         Ok(app)
     }
@@ -313,6 +321,7 @@ impl App {
             Event::Mouse { action, at, wheel } => self.on_mouse(&action, at, wheel),
             Event::Release { canceled } => self.release(canceled),
             Event::MouseOver(id) => self.on_mouse_over(id),
+            Event::Launch(launch) => self.launch(launch),
             Event::PanelClosed => {
                 // Unless the user already went somewhere else, including another panel.
                 if !ui::has_panel() && window::foreground().is_none_or(window::is_ours) {
@@ -437,6 +446,10 @@ impl App {
     fn on_restored(&mut self, id: WindowId) {
         if self.wm.is_minimized(id) && !window::is_minimized(id) {
             self.wm.unminimize(id);
+            if self.restoring.take_if(|wanted| *wanted == id).is_some() {
+                self.wm.focus(id);
+                self.refocus = true;
+            }
             if let Some(m) = self.managed.get_mut(&id) {
                 m.target = None;
             }
@@ -517,6 +530,7 @@ impl App {
             .chain(self.jump.map(|(_, when)| when))
             .chain(self.displays_due)
             .chain(self.foreground_due.map(|(when, _)| when))
+            .chain(self.focus_due.map(|(when, _)| when))
             .fold(self.next_sweep, Instant::min);
         next.saturating_duration_since(Instant::now())
     }
@@ -539,6 +553,9 @@ impl App {
                 self.foreground_due = Some((now + delay * 2, delay * 2));
             }
             self.check_foreground(now);
+        }
+        if let Some((_, delay)) = self.focus_due.take_if(|(when, _)| now >= *when) {
+            self.check_focus(now, delay);
         }
         if let Some((id, _)) = self.jump.take_if(|(_, when)| now >= *when) {
             self.on_jump(id);
@@ -569,6 +586,14 @@ impl App {
             m.check_at(now);
         }
         self.check_foreground(now);
+        // The window that had the keyboard may have closed while getting it. This is tried
+        // once: there is no foreground window either while the session is locked.
+        self.unfocused =
+            if window::foreground().is_some() { 0 } else { self.unfocused.saturating_add(1) };
+        if self.unfocused == 2 && self.wm.focused_window().is_some() && !ui::has_panel() {
+            log::info!("nobody had the focus");
+            (self.refocus, self.dirty) = (true, true);
+        }
         borders::restack();
     }
 
@@ -577,6 +602,22 @@ impl App {
         if let Some(id) = foreground.filter(|_| foreground != self.os_focus) {
             log::trace!("{id:?} has the foreground");
             self.on_foreground(id, now);
+        }
+    }
+
+    /// A window that closes can still drag the focus away, just after it was given to
+    /// another one: then nobody has it, or the desktop.
+    fn check_focus(&mut self, now: Instant, delay: Duration) {
+        let Some(want) = self.wm.focused_window().filter(|id| self.os_focus == Some(*id)) else {
+            return;
+        };
+        let is_lost = window::foreground().is_none_or(window::is_desktop);
+        if is_lost && !ui::has_panel() {
+            log::debug!("{want:?} lost the focus");
+            window::focus(want);
+        }
+        if delay < SWEEP / 4 {
+            self.focus_due = Some((now + delay * 2, delay * 2));
         }
     }
 
@@ -842,6 +883,12 @@ impl App {
 
     fn act(&mut self, action: &Action) {
         log::debug!("action: {action}");
+        if let Action::FocusWindow(id) = action {
+            if self.wm.is_minimized(*id) {
+                self.restoring = Some(*id);
+                window::restore(*id);
+            }
+        }
         if self.wm.run(action) {
             self.refocus = true;
         } else {
@@ -853,12 +900,12 @@ impl App {
                         }
                     }
                 }
-                Action::Spawn(command) => self.spawn(command),
+                Action::Spawn(command) => self.launch(Launch::command(command)),
                 Action::OpenConfig => {
                     // Files of this kind may have no editor.
                     let path = self.config_path.display();
                     let editor = if has_program_for("toml") { "" } else { "notepad.exe " };
-                    self.spawn(&format!("{editor}\"{path}\""));
+                    self.launch(Launch::command(&format!("{editor}\"{path}\"")));
                 }
                 Action::ReloadConfig => self.reload(),
                 Action::ToggleBinds => keyboard::toggle_suspended(),
@@ -867,6 +914,10 @@ impl App {
                     self.on_displays_changed();
                 }
                 Action::ShowBinds => self.toggle_panel(Overlay::Sheet),
+                Action::ShowLauncher => {
+                    let windows = self.wm.recent_windows();
+                    self.toggle_panel(Overlay::Launcher(windows));
+                }
                 Action::ShowPlayer => self.toggle_panel(Overlay::Player),
                 Action::Quit => self.quit = true,
                 other => log::error!("unhandled action: {other}"),
@@ -882,18 +933,9 @@ impl App {
         ui::toggle(overlay, Spot { work, scale });
     }
 
-    fn spawn(&mut self, command: &str) {
+    fn launch(&mut self, launch: Launch) {
         self.spawned = Some(Instant::now());
-        let command = command.to_owned();
-        // On its own thread, because it can take a while.
-        let run = move || {
-            if let Err(e) = execute(&command) {
-                log::error!("could not run `{command}`: {e}");
-            }
-        };
-        if let Err(e) = std::thread::Builder::new().name("spawn".into()).spawn(run) {
-            log::error!("could not start a thread: {e}");
-        }
+        launch::start(launch);
     }
 
     fn answer(&mut self, request: Request) -> Response {
@@ -1155,6 +1197,7 @@ impl App {
                 log::debug!("the system refused to focus {want:?}");
             }
             self.os_focus = want;
+            self.focus_due = want.map(|_| (Instant::now() + FOCUS_DELAY, FOCUS_DELAY));
         }
 
         // Focusing a tile brings it to the front: keep floating windows above.
@@ -1294,29 +1337,6 @@ fn has_program_for(extension: &str) -> bool {
         )
     };
     result.is_ok() && length > 0
-}
-
-/// Launches a program, a document or a URL, like the Run dialog.
-fn execute(command: &str) -> windows::core::Result<()> {
-    let (program, args) = split_command(command);
-    let (program, args) = (HSTRING::from(program), HSTRING::from(args));
-    let home = std::env::var_os("USERPROFILE").map(HSTRING::from).unwrap_or_default();
-    let mut info = SHELLEXECUTEINFOW {
-        cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
-        fMask: SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI,
-        lpFile: PCWSTR(program.as_ptr()),
-        lpParameters: PCWSTR(args.as_ptr()),
-        lpDirectory: PCWSTR(home.as_ptr()),
-        nShow: SW_SHOWNORMAL.0,
-        ..Default::default()
-    };
-    // SAFETY: the strings outlive the call, which SEE_MASK_NOASYNC makes synchronous.
-    // Shell extensions need COM on this thread, which ends right after.
-    unsafe {
-        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
-        let _ = AllowSetForegroundWindow(ASFW_ANY);
-        ShellExecuteExW(&mut info)
-    }
 }
 
 /// Shows an error without blocking the caller. Skipped if one is already on screen.

@@ -80,6 +80,14 @@ Ctl get panel | Out-File "$Output\player.json"
 Keys '{ESC}'
 Start-Sleep 0.5
 
+Ctl show-launcher
+Shot 'launcher' 4
+Ctl get panel | Out-File "$Output\launcher.json"
+Keys 'pa'
+Shot 'launcher-text' 1.5
+Keys '{ESC}'
+Start-Sleep 0.5
+
 if (Test-Path "$PSScriptRoot\scenes.ps1") { . "$PSScriptRoot\scenes.ps1" }
 
 Ctl quit

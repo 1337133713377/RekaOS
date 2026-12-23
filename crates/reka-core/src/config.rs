@@ -26,6 +26,7 @@ const NEW_BINDS: &[(u32, &[&str])] = &[
     (
         3,
         &[
+            "Mod+D",
             "Mod+F1",
             "Mod+M",
             "Mod+MouseLeft",
@@ -62,6 +63,7 @@ pub struct Config {
     pub animations: Animations,
     pub border: Border,
     pub bar: BarOptions,
+    pub launcher: LauncherOptions,
     pub behavior: Behavior,
     pub rules: Vec<Rule>,
     pub binds: Binds,
@@ -91,6 +93,32 @@ impl Default for LayoutOptions {
             preset_column_widths: vec![1.0 / 3.0, 0.5, 2.0 / 3.0],
             center_focused_column: CenterFocused::Never,
             center_single_column: false,
+        }
+    }
+}
+
+/// The search box.
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
+pub struct LauncherOptions {
+    /// Address that searches the web for what takes the place of `{}`. Empty for none.
+    pub web_search: String,
+}
+
+impl Default for LauncherOptions {
+    fn default() -> Self {
+        Self { web_search: "https://www.google.com/search?q={}".into() }
+    }
+}
+
+impl LauncherOptions {
+    fn validate(&self) -> Result<(), String> {
+        let address = &self.web_search;
+        let is_web = address.starts_with("https://") || address.starts_with("http://");
+        if address.is_empty() || is_web && address.contains("{}") {
+            Ok(())
+        } else {
+            Err(format!("launcher.web-search: `{address}` is not like `https://...{{}}`"))
         }
     }
 }
@@ -416,6 +444,8 @@ struct RawConfig {
     #[serde(default)]
     bar: BarOptions,
     #[serde(default)]
+    launcher: LauncherOptions,
+    #[serde(default)]
     behavior: Behavior,
     #[serde(default)]
     rules: Vec<RawRule>,
@@ -468,6 +498,7 @@ impl RawConfig {
         }
         self.bar.validate()?;
         self.border.validate()?;
+        self.launcher.validate()?;
         let theme = self.theme.palette();
         if self.version < VERSION {
             // They came with every color written down, which would hide the theme.
@@ -490,6 +521,7 @@ impl RawConfig {
             animations: self.animations,
             border: self.border,
             bar: self.bar,
+            launcher: self.launcher,
             behavior: self.behavior,
             rules,
             binds,
@@ -617,8 +649,20 @@ mod tests {
         assert_eq!(file.border.radius, empty.border.radius);
         assert_eq!(file.border.angle, empty.border.angle);
         assert_eq!(file.bar, empty.bar);
+        assert_eq!(file.launcher, empty.launcher);
         assert_eq!(file.behavior.focus_follows_mouse, empty.behavior.focus_follows_mouse);
         assert_eq!(file.behavior.hide_method, empty.behavior.hide_method);
+    }
+
+    #[test]
+    fn launcher() {
+        let web = |address: &str| {
+            Config::parse(&format!("[launcher]\nweb-search = '{address}'")).map(|c| c.launcher)
+        };
+        assert_eq!(web("").unwrap().web_search, "");
+        assert!(web("https://duckduckgo.com/?q={}").is_ok());
+        assert!(web("https://duckduckgo.com").is_err());
+        assert!(web("calc.exe {}").is_err());
     }
 
     #[test]

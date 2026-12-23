@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::action::Action;
 use crate::config::{Color, Rgba};
+use crate::launcher::Launch;
 use crate::theme::Palette;
 use crate::wm::MonitorInfo;
 
@@ -332,6 +333,9 @@ pub enum Command {
     SetAutostart(bool),
     /// Opens the menu of Reka.
     ShowMenu,
+    Launch(Launch),
+    /// Puts a text in the clipboard.
+    Copy(String),
 }
 
 /// The smallest part of the bar that can be clicked.

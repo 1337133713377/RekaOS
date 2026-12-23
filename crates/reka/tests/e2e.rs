@@ -17,13 +17,17 @@ use reka::window::{self, Class};
 use reka_core::config::DEFAULT_TOML;
 use reka_core::{Point, Rect, WindowId};
 use serde_json::{json, Value};
-use windows::core::{s, w, HSTRING, PCWSTR};
+use windows::core::{s, w, Interface, HSTRING, PCWSTR};
 use windows::Win32::Foundation::{HANDLE, LPARAM, RECT, WAIT_OBJECT_0, WPARAM};
 use windows::Win32::Security::*;
+use windows::Win32::System::Com::{
+    CoCreateInstance, CoInitializeEx, IPersistFile, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED,
+};
 use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 use windows::Win32::System::Threading::*;
 use windows::Win32::UI::Accessibility::NotifyWinEvent;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
+use windows::Win32::UI::Shell::{IShellLinkW, ShellLink};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
@@ -60,6 +64,7 @@ mode = "float"
 "Mod+Right" = "focus-right"
 "Mod+Shift+5" = "move-to-workspace 5"
 "Mod+F1" = "show-binds"
+"Mod+D" = "show-launcher"
 "Mod+MouseLeft" = "mouse-move"
 "Mod+MouseRight" = "mouse-resize"
 "Mod+MouseMiddle" = "toggle-floating"
@@ -288,7 +293,7 @@ impl Reka {
             if Instant::now() > deadline {
                 panic!(
                     "{:?} has the focus instead of {:?} (for Reka: {})\n{}",
-                    window::foreground().map(window::title),
+                    window::foreground().map(|id| (window::title(id), window::class_name(id))),
                     window::title(w.id),
                     known(),
                     self.log()
@@ -329,6 +334,19 @@ impl Drop for Reka {
 fn show(w: &Window, command: SHOW_WINDOW_CMD) {
     // SAFETY: no pointers involved.
     let _ = unsafe { ShowWindow(window::hwnd(w.id), command) };
+}
+
+/// Types on the keyboard, whatever its layout.
+fn type_text(text: &str) {
+    for unit in text.encode_utf16() {
+        for flags in [KEYEVENTF_UNICODE, KEYEVENTF_UNICODE | KEYEVENTF_KEYUP] {
+            let ki = KEYBDINPUT { wScan: unit, dwFlags: flags, ..Default::default() };
+            let input = INPUT { r#type: INPUT_KEYBOARD, Anonymous: INPUT_0 { ki } };
+            // SAFETY: the input is fully initialized and its size is given.
+            assert_eq!(unsafe { SendInput(&[input], size_of::<INPUT>() as i32) }, 1);
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
 }
 
 /// Presses keys together, then releases them.
@@ -525,6 +543,136 @@ fn cheat_sheet() {
     reka.quit();
 }
 
+/// Something in the Start menu, removed on drop.
+struct Shortcut(PathBuf);
+
+impl Shortcut {
+    fn new(name: &str, program: &Path, arguments: &str) -> Self {
+        let menu = Path::new(&std::env::var("APPDATA").unwrap())
+            .join(r"Microsoft\Windows\Start Menu\Programs\Reka tests");
+        std::fs::create_dir_all(&menu).unwrap();
+        let path = menu.join(format!("{name}.lnk"));
+        // SAFETY: COM is initialized first, and texts are null-terminated.
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+            let link: IShellLinkW =
+                CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER).unwrap();
+            link.SetPath(&HSTRING::from(program)).unwrap();
+            link.SetArguments(&HSTRING::from(arguments)).unwrap();
+            let file: IPersistFile = link.cast().unwrap();
+            file.Save(&HSTRING::from(path.as_path()), true).unwrap();
+        }
+        Self(path)
+    }
+}
+
+impl Drop for Shortcut {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+        let _ = self.0.parent().map(std::fs::remove_dir);
+    }
+}
+
+#[test]
+fn launcher() {
+    let _shortcut = Shortcut::new("Rêve de Reka", &testwin(), "T9 50 60 400 300");
+    let reka = Reka::start("launcher");
+    let (a, b) = (Window::tile(1), Window::tile(2));
+    reka.wait_focus(&b);
+    let open = || {
+        // Wine forgets the keys that are down when the focus changes.
+        std::thread::sleep(Duration::from_millis(200));
+        press(&[VK_LWIN, VK_D]);
+        let panel = reka.wait_panel("launcher");
+        let has_keyboard =
+            || window::foreground().is_some_and(|id| window::exe_name(id) == "reka.exe");
+        wait_until("it to have the keyboard", has_keyboard);
+        panel
+    };
+    let first = || reka.get("panel")["rows"][0].clone();
+    let wait_first = |name: &str| {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let row = first();
+            if row["name"] == name && row["selected"] == true {
+                return row;
+            }
+            assert!(Instant::now() < deadline, "no {name}: {}", reka.get("panel"));
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    };
+
+    // A program of the Start menu, without its accent. Its window gets the focus.
+    let panel = open();
+    let rect: Rect = serde_json::from_value(panel["rect"].clone()).unwrap();
+    assert!(reka.monitor().1.contains_rect(&rect), "{rect:?}");
+    type_text("reve reka");
+    assert_eq!(wait_first("Rêve de Reka")["kind"], "program");
+    wait_until("its icon", || first()["icon"] == true);
+    press(&[VK_RETURN]);
+    reka.wait_no_panel();
+    let launched = wait("the program to start", || {
+        window::all().into_iter().find(|id| window::title(*id) == "T9" && window::is_visible(*id))
+    });
+    wait_until("its window to have the focus", || window::foreground() == Some(launched));
+    window::close(launched).unwrap();
+    reka.wait_focus(&b);
+    // It is remembered.
+    let history = reka.dir.join("reka").join("launcher.json");
+    let remembered = || std::fs::read_to_string(&history).unwrap_or_default().contains(".lnk");
+    wait_until("the history", remembered);
+    open();
+    wait_first("Rêve de Reka");
+
+    // An open window, even minimized.
+    show(&a, SW_MINIMIZE);
+    wait_until("the window to be minimized", || reka.rect(&a).is_none());
+    type_text("T1");
+    let window = |rows: Value| {
+        let rows = rows["rows"].as_array().cloned().unwrap_or_default();
+        rows.into_iter().position(|row| row["kind"] == "window" && row["name"] == "T1")
+    };
+    for _ in 0..wait("the window", || window(reka.get("panel"))) {
+        press(&[VK_DOWN]);
+    }
+    press(&[VK_RETURN]);
+    reka.wait_no_panel();
+    reka.wait_focus(&a);
+    reka.wait_in_place(&a);
+
+    // An action, with its shortcut.
+    open();
+    type_text("move to workspace");
+    press(&[VK_CONTROL, VK_BACK]);
+    press(&[VK_CONTROL, VK_U]);
+    wait_until("no text", || reka.get("panel")["text"] == "");
+    type_text("changer la disposition");
+    assert_eq!(wait_first("Changer la disposition du workspace")["kind"], "action");
+    press(&[VK_RETURN]);
+    reka.wait_no_panel();
+    let layout = || reka.get("workspaces")[0]["layout"].clone();
+    wait_until("the other layout", || layout() == "dwindle");
+    reka.wait_focus(&a);
+
+    // A calculation, that goes to the clipboard.
+    open();
+    type_text("6*7,5");
+    assert_eq!(wait_first("= 45")["kind"], "copy");
+    press(&[VK_RETURN]);
+    reka.wait_no_panel();
+    wait_until("the result", || reka::launch::paste().as_deref() == Some("45"));
+
+    // Anything else is a command. Leaving changes nothing.
+    open();
+    press(&[VK_CONTROL, VK_V]);
+    type_text(" fois rien");
+    wait_first("Exécuter « 45 fois rien »");
+    press(&[VK_ESCAPE]);
+    reka.wait_no_panel();
+    reka.wait_focus(&a);
+    reka.quit();
+}
+
 #[test]
 fn window_states() {
     let reka = Reka::start("states");
@@ -676,6 +824,20 @@ fn missed_events_are_caught_up() {
     reka.wait_in_place(&c);
     c.close();
     reka.wait_in_place(&a);
+
+    // The desktop takes the focus just after it was given to a window, as it may when
+    // another one closes. Later, it is what the user wants.
+    reka.run("focus-column-first");
+    reka.wait_focus(&b);
+    reka.run("focus-column-last");
+    window::focus_desktop();
+    reka.wait_focus(&a);
+    std::thread::sleep(Duration::from_secs(1));
+    window::focus_desktop();
+    let on_desktop = || window::foreground().is_none_or(window::is_desktop);
+    stays("the desktop keeps the focus", on_desktop);
+    reka.run("focus-column-first");
+    reka.wait_focus(&b);
 
     // A hidden window brought back by the system, when a monitor is unplugged for
     // example. Cloaked windows are immune.

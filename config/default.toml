@@ -104,6 +104,12 @@ date-format = "ddd d MMM"
 # accent = "#89b4fa"
 # warning = "#f38ba8"
 
+# Lanceur (Mod+D) : cherche les applications, les fenêtres ouvertes et les actions de Reka.
+# Il calcule aussi, ouvre les adresses et exécute les commandes.
+[launcher]
+# Moteur de recherche proposé en dernier, {} étant ce qui est tapé. "" pour aucun.
+web-search = "https://www.google.com/search?q={}"
+
 [behavior]
 # Donne le focus à la fenêtre sous la souris.
 focus-follows-mouse = false
@@ -131,6 +137,7 @@ mode = "ignore"
 
 # Pour rendre des touches à Windows : "Mod+B" = "none".
 [binds]
+"Mod+D" = "show-launcher"
 "Mod+Return" = "spawn wt.exe"
 "Mod+Q" = "close-window"
 

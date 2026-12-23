@@ -172,6 +172,13 @@ impl Wm {
         self.workspaces.get(&self.focused_workspace())?.focus
     }
 
+    /// Every window with its workspace, the last ones that had the focus first.
+    pub fn recent_windows(&self) -> Vec<(WindowId, u8)> {
+        let mut windows: Vec<_> = self.windows.iter().collect();
+        windows.sort_by_key(|(id, w)| (std::cmp::Reverse(w.last_focus), **id));
+        windows.into_iter().map(|(id, w)| (*id, w.workspace)).collect()
+    }
+
     pub fn is_floating(&self, id: WindowId) -> bool {
         self.windows.get(&id).is_some_and(|w| w.floating)
     }
@@ -833,6 +840,7 @@ impl Wm {
                     };
                 }
             }
+            Action::FocusWindow(id) => self.focus(id),
             Action::FocusWorkspace(n) => self.focus_workspace(n),
             Action::FocusWorkspaceNext => self.step_workspace(true),
             Action::FocusWorkspacePrev => self.step_workspace(false),
@@ -851,6 +859,7 @@ impl Wm {
             | Action::ToggleBinds
             | Action::ToggleBar
             | Action::ShowBinds
+            | Action::ShowLauncher
             | Action::ShowPlayer
             | Action::MouseMove
             | Action::MouseResize

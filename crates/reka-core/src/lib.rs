@@ -7,10 +7,13 @@
 pub mod action;
 pub mod anim;
 pub mod bar;
+pub mod calc;
 pub mod config;
+pub mod field;
 pub mod geometry;
 pub mod image;
 pub mod keys;
+pub mod launcher;
 pub mod layout;
 pub mod ring;
 pub mod sheet;

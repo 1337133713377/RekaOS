@@ -5,6 +5,7 @@ use std::str::FromStr;
 
 use crate::geometry::Direction::{self, Down, Left, Right, Up};
 use crate::layout::LayoutKind;
+use crate::wm::WindowId;
 
 /// Workspaces are numbered from 1 to this.
 pub const MAX_WORKSPACE: u8 = 99;
@@ -16,6 +17,7 @@ pub enum Action {
     FocusColumnFirst,
     FocusColumnLast,
     FocusMonitor(Direction),
+    FocusWindow(WindowId),
     SwitchFocusFloating,
     // Moving windows
     Move(Direction),
@@ -52,6 +54,7 @@ pub enum Action {
     ToggleBar,
     ToggleBinds,
     ShowBinds,
+    ShowLauncher,
     ShowPlayer,
     Quit,
 }
@@ -156,6 +159,7 @@ const SIMPLE: &[(&str, Action, &str)] = &[
     ("toggle-bar", Action::ToggleBar, "afficher ou masquer la barre"),
     ("toggle-binds", Action::ToggleBinds, "suspendre ou reprendre tous les autres raccourcis"),
     ("show-binds", Action::ShowBinds, "afficher ou fermer l'aide-mémoire des raccourcis"),
+    ("show-launcher", Action::ShowLauncher, "chercher une application, une fenêtre ou une action"),
     ("show-player", Action::ShowPlayer, "afficher ou fermer le lecteur de musique"),
     ("quit", Action::Quit, "quitter Reka et remettre les fenêtres en place"),
 ];
@@ -165,6 +169,7 @@ const PARAMETRIC: &[(&str, &str)] = &[
     ("resize-width <±N%>", "élargir ou rétrécir la fenêtre"),
     ("resize-height <±N%>", "agrandir ou réduire la hauteur de la fenêtre"),
     ("set-layout <scrolling|dwindle>", "choisir la disposition du workspace"),
+    ("focus-window <id>", "aller à une fenêtre, d'après `rekactl get windows`"),
     ("focus-workspace <1-99>", "aller à un workspace, créé au besoin"),
     ("move-to-workspace <1-99>", "envoyer la fenêtre dans un workspace et la suivre"),
     ("move-to-workspace-silent <1-99>", "envoyer la fenêtre dans un workspace sans la suivre"),
@@ -231,6 +236,7 @@ impl fmt::Display for Action {
             Self::ResizeWidth(d) => write!(f, "resize-width {:+}%", d * 100.0),
             Self::ResizeHeight(d) => write!(f, "resize-height {:+}%", d * 100.0),
             Self::SetLayout(kind) => write!(f, "set-layout {kind}"),
+            Self::FocusWindow(id) => write!(f, "focus-window {}", id.0),
             Self::FocusWorkspace(n) => write!(f, "focus-workspace {n}"),
             Self::MoveToWorkspace(n) => write!(f, "move-to-workspace {n}"),
             Self::MoveToWorkspaceSilent(n) => write!(f, "move-to-workspace-silent {n}"),
@@ -264,6 +270,10 @@ impl FromStr for Action {
             "resize-width" => Ok(Self::ResizeWidth(percent(name, arg)?)),
             "resize-height" => Ok(Self::ResizeHeight(percent(name, arg)?)),
             "set-layout" => Ok(Self::SetLayout(arg.parse()?)),
+            "focus-window" => match arg.parse() {
+                Ok(id) => Ok(Self::FocusWindow(WindowId(id))),
+                Err(_) => Err(format!("`focus-window` needs the id of a window, got `{arg}`")),
+            },
             "focus-workspace" => Ok(Self::FocusWorkspace(workspace(name, arg)?)),
             "move-to-workspace" => Ok(Self::MoveToWorkspace(workspace(name, arg)?)),
             "move-to-workspace-silent" => Ok(Self::MoveToWorkspaceSilent(workspace(name, arg)?)),
@@ -314,6 +324,7 @@ mod tests {
             Action::ResizeWidth(0.1),
             Action::ResizeHeight(-0.05),
             Action::SetLayout(LayoutKind::Dwindle),
+            Action::FocusWindow(WindowId(65_552)),
             Action::FocusWorkspace(1),
             Action::MoveToWorkspace(99),
             Action::MoveToWorkspaceSilent(10),
