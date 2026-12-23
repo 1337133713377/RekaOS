@@ -531,3 +531,38 @@ impl Drop for Bar {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use reka_core::bar::{content, Screen, Song, Status};
+    use reka_core::Size;
+
+    use super::super::canvas::Surface;
+    use super::*;
+
+    #[test]
+    fn covers_are_displayed() {
+        const RED: [u8; 4] = [0, 0, 255, 255];
+        let side = 50;
+        let cover = Image::new(Size { w: side, h: side }, RED.repeat(2500)).unwrap();
+        let options = BarOptions::default();
+        let canvas = Canvas::new().unwrap();
+        let reds = |cover: Option<&Image>| {
+            let song = Song { title: "T".into(), cover: cover.map(Image::id), ..Song::default() };
+            let show = |m| content(m, &Screen::default(), &Status::default(), Some(&song), 0);
+            let content = collect(&options, show);
+            let (w, h) = (1000, options.thickness(1.0));
+            let surface = Surface::new(Size { w, h }).unwrap();
+            let size = (w as f32, h as f32);
+            let paint = |canvas: &Canvas| {
+                draw(canvas, size, 1.0, &content, cover, Mouse::default(), &options)
+            };
+            canvas.draw(&surface, 1.0, options.colors.background, paint).unwrap();
+            surface.pixels().chunks_exact(4).filter(|pixel| **pixel == RED).count()
+        };
+        assert_eq!(reds(None), 0);
+        // Most of its square: the corners are round.
+        let square = cover_side(options.height.into()).powi(2);
+        assert!(reds(Some(&cover)) as f32 > 0.8 * square, "{}", reds(Some(&cover)));
+    }
+}

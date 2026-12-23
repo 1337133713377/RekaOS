@@ -267,6 +267,9 @@ impl Canvas {
 
     /// A character of the icon font of Windows.
     pub fn icon(&self, glyph: &str, size: f32) -> Option<Text> {
+        if glyph.is_empty() {
+            return None;
+        }
         // An empty family stands for the icon font.
         let format = self.format("", size, Weight::Normal).ok()?;
         self.layout(glyph, &format).ok()

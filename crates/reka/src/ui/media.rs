@@ -3,7 +3,7 @@
 
 use std::sync::mpsc::{self, RecvTimeoutError, Sender};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use reka_core::bar::{Song, Timeline};
 use reka_core::image::Image;
@@ -24,9 +24,10 @@ use super::decode::decode;
 
 /// Applications announce their changes, but not all of them do it well.
 const SWEEP: Duration = Duration::from_secs(2);
-/// Pictures often come after the title, and not always with an announcement: how many
-/// times to look for them after a change.
-const COVER_READS: u8 = 5;
+/// Pictures often come after the title, and not always with an announcement. So after a
+/// change, everything is read again for some time, and more often.
+const SETTLING: Duration = Duration::from_secs(5);
+const SETTLING_SWEEP: Duration = Duration::from_millis(400);
 /// Larger files are not covers.
 const LARGEST_COVER: u64 = 20 << 20;
 /// Of the side of the picture, in pixels.
@@ -76,13 +77,13 @@ pub fn start(
             session: None,
             listened: None,
             cover: None,
-            reads: COVER_READS,
+            changed: Instant::now(),
             failing: false,
         };
         let mut watching = false;
         loop {
             let message = if watching {
-                messages.recv_timeout(SWEEP)
+                messages.recv_timeout(if player.is_settling() { SETTLING_SWEEP } else { SWEEP })
             } else {
                 messages.recv().map_err(|_| RecvTimeoutError::Disconnected)
             };
@@ -94,7 +95,7 @@ pub fn start(
                 match message {
                     Message::Watch(on) => watching = on,
                     Message::Changed => {}
-                    Message::Described => player.reads = COVER_READS,
+                    Message::Described => player.changed = Instant::now(),
                     command => player.control(command),
                 }
             }
@@ -111,14 +112,20 @@ struct Player {
     session: Option<Session>,
     /// The one that tells us about its changes, and its application.
     listened: Option<(String, Session)>,
-    /// The latest picture, and how many times it can still be read again.
+    /// The latest picture.
     cover: Option<Arc<Image>>,
-    reads: u8,
+    /// Last time that the song was not the same anymore.
+    changed: Instant,
     /// To log errors once and not every two seconds.
     failing: bool,
 }
 
 impl Player {
+    /// Whether the description of the song may still be incomplete.
+    fn is_settling(&self) -> bool {
+        self.changed.elapsed() < SETTLING
+    }
+
     fn playing(&mut self) -> Option<Playing> {
         match self.read() {
             Ok(playing) => {
@@ -159,7 +166,7 @@ impl Player {
         if self.listened.as_ref().is_none_or(|(known, _)| *known != app) {
             self.listen(&session)?;
             self.listened = Some((app, session.clone()));
-            self.reads = COVER_READS;
+            self.changed = Instant::now();
         }
 
         let properties = match session.TryGetMediaPropertiesAsync().and_then(|p| p.join()) {
@@ -170,8 +177,7 @@ impl Player {
                 return Ok(None);
             }
         };
-        if self.reads > 0 {
-            self.reads -= 1;
+        if self.is_settling() || self.cover.is_none() {
             // No picture is reported as an error.
             let cover = properties.Thumbnail().and_then(|file| read_cover(&file));
             if let Err(e) = &cover {
