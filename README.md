@@ -19,20 +19,20 @@ Un gestionnaire de fenêtres en tuiles pour Windows 10 et 11, dans l'esprit de
 
 ## Installation
 
-Avec [Rust](https://rustup.rs) installé :
+Téléchargez [`reka.exe`](https://github.com/1337133713377/RekaOS/releases/latest/download/reka.exe)
+et double-cliquez dessus. Il n'y a rien d'autre à installer. Le programme n'est pas signé :
+Windows peut afficher un avertissement au premier lancement, ou le bloquer si Smart App
+Control est activé.
+
+[`rekactl.exe`](https://github.com/1337133713377/RekaOS/releases/latest/download/rekactl.exe)
+est facultatif : c'est la ligne de commande. Gardez-le dans le même dossier.
 
 ```powershell
-cargo build --release
+.\rekactl.exe autostart on   # lance Reka à chaque ouverture de session
 ```
 
-`reka.exe` et `rekactl.exe` se trouvent dans `target\release`. Gardez-les dans le même
-dossier. La CI produit aussi les deux exécutables à chaque commit (artefact
-`reka-windows-x64`).
-
-```powershell
-rekactl start          # lance Reka
-rekactl autostart on   # le lance à chaque ouverture de session
-```
+Pour compiler soi-même, avec [Rust](https://rustup.rs) : `cargo build --release`. Les deux
+exécutables arrivent dans `target\release`.
 
 **Pour quitter : `Win+Maj+E`**, ou `rekactl quit`.
 
@@ -111,3 +111,6 @@ cargo test -p reka-core                              # logique et fuzzing, sur t
 cargo build -p reka --example testwin                # fenêtre utilisée par la suite :
 cargo test -p reka --test e2e -- --test-threads=1    # pilote le vrai Reka ; ne touchez à rien
 ```
+
+Pour publier une version : changer `version` dans `Cargo.toml`, puis pousser le tag
+correspondant (`v0.1.0`). La CI ne publie que si tous les tests passent.
