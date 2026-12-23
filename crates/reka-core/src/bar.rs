@@ -221,9 +221,58 @@ pub struct Battery {
 pub struct Song {
     pub title: String,
     pub artist: String,
+    pub album: String,
     pub playing: bool,
     pub can_previous: bool,
     pub can_next: bool,
+    pub can_seek: bool,
+    pub timeline: Option<Timeline>,
+    /// Identifies the picture, if there is one.
+    pub cover: Option<u64>,
+}
+
+/// How far a song was when its player last said it. Durations and dates are in ticks of
+/// the system clock.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Timeline {
+    pub position: i64,
+    pub length: i64,
+    /// When that was.
+    pub at: i64,
+    /// Twice as fast is 2.
+    pub rate: f64,
+}
+
+pub const TICKS_PER_SECOND: i64 = 10_000_000;
+
+impl Song {
+    /// How far the song is by now.
+    pub fn position(&self, now: i64) -> Option<i64> {
+        let Timeline { position, length, at, rate } =
+            self.timeline.filter(|timeline| timeline.length > 0)?;
+        let elapsed = (now.saturating_sub(at) as f64 * rate) as i64;
+        // Some players do not say when, and others stop saying anything.
+        let is_plausible = (0..=length).contains(&elapsed);
+        let since = if self.playing && is_plausible { elapsed } else { 0 };
+        Some(position.saturating_add(since).clamp(0, length))
+    }
+
+    /// The same, from 0 to 1.
+    pub fn progress(&self, now: i64) -> Option<f32> {
+        let length = self.timeline?.length;
+        Some((self.position(now)? as f64 / length as f64) as f32)
+    }
+}
+
+/// A duration in ticks, like `1:05` or `1:02:03`.
+pub fn duration(ticks: i64) -> String {
+    let seconds = ticks.max(0) / TICKS_PER_SECOND;
+    let (hours, minutes, seconds) = (seconds / 3600, seconds / 60 % 60, seconds % 60);
+    if hours > 0 {
+        format!("{hours}:{minutes:02}:{seconds:02}")
+    } else {
+        format!("{minutes}:{seconds:02}")
+    }
 }
 
 // ----- Content -----
@@ -237,6 +286,8 @@ pub enum Tone {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Icon {
+    /// The picture of the song, with its identifier.
+    Cover(u64),
     Previous,
     Play,
     Pause,
@@ -270,6 +321,8 @@ pub enum Command {
     PlayPause,
     PreviousSong,
     NextSong,
+    /// To a position in the song, in ticks.
+    Seek(i64),
     ToggleMute,
     /// In percentage points.
     ChangeVolume(i8),
@@ -295,6 +348,8 @@ pub struct Group {
     pub cells: Vec<Cell>,
     /// The text of the last cell may be cut when room is scarce.
     pub elastic: bool,
+    /// How far something is, in thousandths.
+    pub progress: Option<u16>,
     pub right_click: Option<Command>,
     pub wheel_up: Option<Command>,
     pub wheel_down: Option<Command>,
@@ -317,18 +372,21 @@ impl Cell {
 const VOLUME_STEP: i8 = 5;
 const LOW_BATTERY: u8 = 15;
 
-/// What a module shows, or `None` when it has nothing to say.
+/// What a module shows, or `None` when it has nothing to say. `now` is the time of the
+/// system clock.
 pub fn content(
     module: Module,
     screen: &Screen,
     status: &Status,
     song: Option<&Song>,
+    now: i64,
 ) -> Option<Group> {
     let open = |target: &str| Command::Run(Action::Spawn(target.into()));
     let mut group = Group {
         module,
         cells: Vec::new(),
         elastic: false,
+        progress: None,
         right_click: None,
         wheel_up: None,
         wheel_down: None,
@@ -399,9 +457,18 @@ pub fn content(
                 button(Icon::Previous, Command::PreviousSong, song.can_previous),
                 button(toggle, Command::PlayPause, true),
                 button(Icon::Next, Command::NextSong, song.can_next),
-                Cell { text, click: Some(Command::PlayPause), ..Cell::default() },
+                Cell {
+                    icon: song.cover.map(|id| (Icon::Cover(id), Tone::Normal)),
+                    text,
+                    click: Some(Command::Run(Action::ShowPlayer)),
+                    ..Cell::default()
+                },
             ];
             group.elastic = true;
+            // In steps, not to draw the bar all the time.
+            const STEP: f32 = 5.0;
+            let steps = song.progress(now).map(|p| (p * 1000.0 / STEP).round());
+            group.progress = steps.map(|steps| (steps * STEP) as u16);
         }
         Module::Cpu => group.cells.push(usage("CPU", status.cpu?)),
         Module::Memory => group.cells.push(usage("RAM", status.memory?)),
@@ -458,7 +525,7 @@ pub fn content(
 }
 
 /// Titles come from applications and web pages: anything can be in there.
-fn one_line(text: &str) -> String {
+pub fn one_line(text: &str) -> String {
     const LONGEST: usize = 200;
     // These reorder the text around them, including the rest of the bar's.
     let harmful = |c: char| matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}');
@@ -558,7 +625,7 @@ mod tests {
     }
 
     fn show(module: Module, status: &Status, song: Option<&Song>) -> Option<Group> {
-        content(module, &screen(), status, song)
+        content(module, &screen(), status, song, 0)
     }
 
     fn text(group: &Group) -> String {
@@ -579,7 +646,7 @@ mod tests {
         ] {
             assert_eq!(show(module, &status, None), None, "{module:?}");
         }
-        assert_eq!(content(Module::Window, &Screen::default(), &status, None), None);
+        assert_eq!(content(Module::Window, &Screen::default(), &status, None, 0), None);
         assert_eq!(show(Module::Music, &status, Some(&Song::default())), None);
     }
 
@@ -597,13 +664,13 @@ mod tests {
 
         // The wheel stops at the ends.
         let last = Screen { active: 5, focused: false, ..screen() };
-        let group = content(Module::Workspaces, &last, &Status::default(), None).unwrap();
+        let group = content(Module::Workspaces, &last, &Status::default(), None, 0).unwrap();
         assert_eq!((group.wheel_up, group.wheel_down), (go(2), None));
         assert_eq!(group.cells[2].highlight, Highlight::Soft);
 
         // Bindings that do nothing would be puzzling otherwise.
         let suspended = Screen { suspended: true, ..screen() };
-        let group = content(Module::Workspaces, &suspended, &Status::default(), None).unwrap();
+        let group = content(Module::Workspaces, &suspended, &Status::default(), None, 0).unwrap();
         assert_eq!(group.cells.len(), 4);
         assert_eq!(group.cells[0].click, Some(Command::Run(Action::ToggleBinds)));
     }
@@ -614,20 +681,65 @@ mod tests {
             title: "  Around\nthe World ".into(),
             artist: "Daft Punk".into(),
             playing: true,
-            can_previous: false,
             can_next: true,
+            cover: Some(7),
+            ..Song::default()
         };
         let group = show(Module::Music, &Status::default(), Some(&song)).unwrap();
         assert_eq!(text(&group), "Around the World  Daft Punk");
         let clicks: Vec<_> = group.cells.iter().map(|c| c.click.clone()).collect();
-        let toggle = Some(Command::PlayPause);
-        assert_eq!(clicks, [None, toggle.clone(), Some(Command::NextSong), toggle]);
+        let open = Some(Command::Run(Action::ShowPlayer));
+        assert_eq!(clicks, [None, Some(Command::PlayPause), Some(Command::NextSong), open]);
         assert_eq!(group.cells[1].icon, Some((Icon::Pause, Tone::Normal)));
+        assert_eq!(group.cells[3].icon, Some((Icon::Cover(7), Tone::Normal)));
+        assert_eq!(group.progress, None);
 
         let paused = Song { playing: false, artist: String::new(), ..song };
         let group = show(Module::Music, &Status::default(), Some(&paused)).unwrap();
         assert_eq!(text(&group), "Around the World");
         assert_eq!(group.cells[1].icon, Some((Icon::Play, Tone::Normal)));
+    }
+
+    #[test]
+    fn songs_move_on() {
+        let seconds = |n: i64| n * TICKS_PER_SECOND;
+        let timeline =
+            Timeline { position: seconds(30), length: seconds(200), at: seconds(1000), rate: 1.0 };
+        let song = Song {
+            title: "Voyager".into(),
+            playing: true,
+            timeline: Some(timeline),
+            ..Song::default()
+        };
+        assert_eq!(song.position(seconds(1000)), Some(seconds(30)));
+        assert_eq!(song.position(seconds(1070)), Some(seconds(100)));
+        assert_eq!(song.progress(seconds(1070)), Some(0.5));
+        // Until the end.
+        assert_eq!(song.position(seconds(1190)), Some(seconds(200)));
+        // A clock that makes no sense is ignored.
+        assert_eq!(song.position(seconds(5000)), Some(seconds(30)));
+        assert_eq!(song.position(seconds(10)), Some(seconds(30)));
+        let with = |timeline| Song { timeline: Some(timeline), ..song.clone() };
+        let fast = with(Timeline { rate: 2.0, ..timeline });
+        assert_eq!(fast.position(seconds(1010)), Some(seconds(50)));
+        assert_eq!(with(Timeline { length: 0, ..timeline }).position(seconds(1000)), None);
+        assert_eq!(with(Timeline { rate: f64::NAN, ..timeline }).position(0), Some(seconds(30)));
+        let paused = Song { playing: false, ..song.clone() };
+        assert_eq!(paused.position(seconds(1070)), Some(seconds(30)));
+
+        let status = Status::default();
+        let progress = |now: i64| {
+            let group = content(Module::Music, &screen(), &status, Some(&song), seconds(now));
+            group.unwrap().progress
+        };
+        assert_eq!((progress(1000), progress(1070)), (Some(150), Some(500)));
+    }
+
+    #[test]
+    fn durations() {
+        let show = |seconds: i64| duration(seconds * TICKS_PER_SECOND + 9_999_999);
+        assert_eq!([show(0), show(65), show(3723)], ["0:00", "1:05", "1:02:03"]);
+        assert_eq!(duration(-5), "0:00");
     }
 
     #[test]

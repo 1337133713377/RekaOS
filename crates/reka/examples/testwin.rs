@@ -17,11 +17,16 @@ mod imp {
     use std::sync::atomic::{AtomicI32, Ordering};
 
     use windows::core::{factory, h, w, Result, HSTRING};
-    use windows::Foundation::TypedEventHandler;
+    use windows::Foundation::{TimeSpan, TypedEventHandler};
     use windows::Media::{
-        MediaPlaybackStatus, MediaPlaybackType, SystemMediaTransportControls,
-        SystemMediaTransportControlsButton as Button,
+        MediaPlaybackStatus, MediaPlaybackType,
+        PlaybackPositionChangeRequestedEventArgs as PositionRequested,
+        SystemMediaTransportControls, SystemMediaTransportControlsButton as Button,
         SystemMediaTransportControlsButtonPressedEventArgs as ButtonPressed,
+        SystemMediaTransportControlsTimelineProperties as Timeline,
+    };
+    use windows::Storage::Streams::{
+        DataWriter, InMemoryRandomAccessStream, RandomAccessStreamReference,
     };
     use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -30,6 +35,8 @@ mod imp {
         SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
     };
     use windows::Win32::UI::WindowsAndMessaging::*;
+
+    const SECOND: i64 = 10_000_000;
 
     static MIN_WIDTH: AtomicI32 = AtomicI32::new(0);
 
@@ -110,8 +117,16 @@ mod imp {
                 }
             },
         ))?;
+        controls.PlaybackPositionChangeRequested(&TypedEventHandler::new(
+            |controls: windows::core::Ref<SystemMediaTransportControls>,
+             requested: windows::core::Ref<PositionRequested>| {
+                let to = requested.ok()?.RequestedPlaybackPosition()?;
+                set_position(controls.ok()?, to.duration)
+            },
+        ))?;
         controls.SetIsEnabled(true)?;
         announce(&controls, h!("One More Time"))?;
+        set_position(&controls, 30 * SECOND)?;
         controls.SetPlaybackStatus(MediaPlaybackStatus::Playing)?;
         Ok(controls)
     }
@@ -122,7 +137,38 @@ mod imp {
         let song = display.MusicProperties()?;
         song.SetTitle(title)?;
         song.SetArtist(h!("Daft Punk"))?;
+        song.SetAlbumTitle(h!("Discovery"))?;
+        let picture = InMemoryRandomAccessStream::new()?;
+        let writer = DataWriter::CreateDataWriter(&picture)?;
+        writer.WriteBytes(&bitmap(32, 16, [200, 40, 160]))?;
+        writer.StoreAsync()?.join()?;
+        display.SetThumbnail(&RandomAccessStreamReference::CreateFromStream(&picture)?)?;
         display.Update()
+    }
+
+    /// In ticks.
+    fn set_position(controls: &SystemMediaTransportControls, position: i64) -> Result<()> {
+        let length = TimeSpan { duration: 200 * SECOND };
+        let timeline = Timeline::new()?;
+        timeline.SetEndTime(length)?;
+        timeline.SetMaxSeekTime(length)?;
+        timeline.SetPosition(TimeSpan { duration: position })?;
+        controls.UpdateTimelineProperties(&timeline)
+    }
+
+    /// A picture file of a single color, in BGR.
+    fn bitmap(width: u32, height: u32, color: [u8; 3]) -> Vec<u8> {
+        const HEADERS: u32 = 54;
+        assert_eq!(width % 4, 0, "lines would need padding");
+        let mut file = b"BM".to_vec();
+        file.extend((HEADERS + width * height * 3).to_le_bytes());
+        file.extend([0; 4]);
+        for value in [HEADERS, 40, width, height, 24 << 16 | 1] {
+            file.extend(value.to_le_bytes());
+        }
+        file.extend([0; 24]);
+        (0..width * height).for_each(|_| file.extend(color));
+        file
     }
 
     unsafe extern "system" fn procedure(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {

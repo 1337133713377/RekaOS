@@ -9,6 +9,7 @@ pub mod anim;
 pub mod bar;
 pub mod config;
 pub mod geometry;
+pub mod image;
 pub mod keys;
 pub mod layout;
 pub mod sheet;

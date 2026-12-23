@@ -75,10 +75,13 @@ en dessous. Elle s'efface devant les jeux et les vidéos en plein écran.
 | Module | Souris |
 | --- | --- |
 | Workspaces | clic : y aller ; molette : précédent, suivant ; clic droit : menu de Reka |
-| Musique | précédent, lecture ou pause, suivant |
+| Musique | précédent, lecture ou pause, suivant ; clic sur le titre : ouvrir le lecteur |
 | Volume | clic : couper le son ; molette : régler ; clic droit : paramètres |
 | Processeur, mémoire | clic : gestionnaire des tâches |
 | Réseau | clic : paramètres réseau |
+
+Le lecteur (`Win+M`) montre la pochette et la position dans le morceau, où un clic permet de
+se déplacer. Au clavier : espace pour la pause, flèches pour changer de morceau.
 
 La musique vient de la même source que les contrôles multimédias de Windows. Spotify et
 les navigateurs s'y annoncent ; un lecteur qui ne le fait pas, comme VLC 3, n'apparaît pas.

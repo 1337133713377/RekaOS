@@ -7,6 +7,7 @@ use reka_core::bar::{
     arrange, BarOptions, Cell, Command, Edge, Group, Highlight, Icon, Module, Tone, Wish,
 };
 use reka_core::config::Color;
+use reka_core::image::Image;
 use reka_core::theme::readable;
 use reka_core::{Config, Point, Rect};
 use serde_json::{json, Value};
@@ -67,6 +68,8 @@ pub fn collect(options: &BarOptions, show: impl Fn(Module) -> Option<Group>) -> 
 /// A cell with its text measured.
 struct Measured {
     icon: Option<Text>,
+    /// Instead of an icon.
+    cover: bool,
     text: Option<Text>,
     width: f32,
 }
@@ -78,10 +81,11 @@ pub fn draw(
     (width, height): (f32, f32),
     scale: f32,
     content: &Content,
+    cover: Option<&Image>,
     hovered: Option<(usize, usize)>,
     options: &BarOptions,
 ) -> Result<Vec<Hit>> {
-    let measure = |g: &Group| g.cells.iter().map(|c| measure(canvas, c, options)).collect();
+    let measure = |g: &Group| g.cells.iter().map(|c| measure(canvas, c, height, options)).collect();
     let measured = content.groups.iter().map(measure).collect::<Result<Vec<Vec<Measured>>>>()?;
     let wishes: Vec<Wish> = content.groups.iter().zip(&measured).map(wish).collect();
     let (left, rest) = wishes.split_at(content.left_end);
@@ -103,8 +107,8 @@ pub fn draw(
         let Some(span) = span else { continue };
         let area = Area::new(snap(MARGIN + span.x), snap(top), snap(span.w), snap(box_height));
         let hovered = hovered.filter(|(group, _)| *group == index).map(|(_, cell)| cell);
-        let cells =
-            draw_group(canvas, &content.groups[index], &measured[index], area, hovered, options);
+        let group = &content.groups[index];
+        let cells = draw_group(canvas, group, &measured[index], area, cover, hovered, options);
         hits.extend(cells.into_iter().enumerate().map(|(cell, area)| Hit {
             group: index,
             cell,
@@ -114,8 +118,14 @@ pub fn draw(
     Ok(hits)
 }
 
-fn measure(canvas: &Canvas, cell: &Cell, options: &BarOptions) -> Result<Measured> {
+/// The side of a picture, in a bar of this height.
+fn cover_side(height: f32) -> f32 {
+    height * 0.58
+}
+
+fn measure(canvas: &Canvas, cell: &Cell, height: f32, options: &BarOptions) -> Result<Measured> {
     let size = options.font_size;
+    let cover = matches!(cell.icon, Some((Icon::Cover(_), _)));
     let icon = cell.icon.and_then(|(icon, _)| canvas.icon(glyph(icon), size * 1.1));
     let whole: String = cell.text.iter().map(|(text, _)| text.as_str()).collect();
     let text = canvas.text(&whole, Font { family: &options.font, size, weight: Weight::Bold });
@@ -128,9 +138,10 @@ fn measure(canvas: &Canvas, cell: &Cell, options: &BarOptions) -> Result<Measure
         }
     }
     let width = |part: &Option<Text>| part.as_ref().map_or(0.0, |t| t.width);
-    let gap = if icon.is_some() && text.is_some() { ICON_GAP } else { 0.0 };
-    let width = 2.0 * CELL_PADDING + width(&icon) + gap + width(&text);
-    Ok(Measured { icon, text, width })
+    let picture = if cover { cover_side(height) } else { width(&icon) };
+    let gap = if picture > 0.0 && text.is_some() { ICON_GAP } else { 0.0 };
+    let width = 2.0 * CELL_PADDING + picture + gap + width(&text);
+    Ok(Measured { icon, cover, text, width })
 }
 
 fn wish((group, cells): (&Group, &Vec<Measured>)) -> Wish {
@@ -149,11 +160,21 @@ fn draw_group(
     group: &Group,
     cells: &[Measured],
     area: Area,
+    cover: Option<&Image>,
     hovered: Option<usize>,
     options: &BarOptions,
 ) -> Vec<Area> {
     let colors = &options.colors;
     canvas.fill(area, RADIUS, colors.module_background);
+    if let Some(progress) = group.progress {
+        // Along the edge, between the round corners.
+        const THICKNESS: f32 = 2.0;
+        let y = area.bottom() - THICKNESS;
+        let line = Area { y, h: THICKNESS, ..area.inset(RADIUS) };
+        canvas.fill(line, THICKNESS / 2.0, colors.muted.alpha(70));
+        let w = line.w * f32::from(progress) / 1000.0;
+        canvas.fill(Area { w, ..line }, THICKNESS / 2.0, colors.accent);
+    }
 
     // Whatever is missing or left goes to the last cell.
     let mut x = area.x + BOX_PADDING;
@@ -174,7 +195,16 @@ fn draw_group(
 
         let content = measured.width - 2.0 * CELL_PADDING;
         let mut at = x + CELL_PADDING.max((w - content) / 2.0);
-        if let (Some(icon), Some((_, tone))) = (&measured.icon, cell.icon) {
+        if measured.cover {
+            let side = cover_side(options.height.into());
+            let middle = area.y + area.h / 2.0;
+            let picture = Area::new(at, middle - side / 2.0, side, side);
+            match cover {
+                Some(cover) => canvas.image(cover, picture, 4.0),
+                None => canvas.fill(picture, 4.0, colors.muted.alpha(80)),
+            }
+            at += side + ICON_GAP;
+        } else if let (Some(icon), Some((_, tone))) = (&measured.icon, cell.icon) {
             let tint = tone_color(tone, cell.highlight, options);
             canvas.write(icon, Area { x: at, w: icon.width, ..area }, Align::Left, tint);
             at += icon.width + ICON_GAP;
@@ -215,6 +245,8 @@ fn glyph(icon: Icon) -> &'static str {
     ];
     let level = |list: &'static [&'static str], n: u8| list[usize::from(n).min(list.len() - 1)];
     match icon {
+        // Drawn from the picture itself.
+        Icon::Cover(_) => "",
         Icon::Previous => "\u{e892}",
         Icon::Play => "\u{e768}",
         Icon::Pause => "\u{e769}",
@@ -344,7 +376,13 @@ impl Bar {
         (self.registered, self.docked, self.rect) = (false, None, Rect::default());
     }
 
-    pub fn draw(&mut self, canvas: &Canvas, content: Content, config: &Arc<Config>) -> Result<()> {
+    pub fn draw(
+        &mut self,
+        canvas: &Canvas,
+        content: Content,
+        cover: Option<&Image>,
+        config: &Arc<Config>,
+    ) -> Result<()> {
         if content != self.content {
             // What was under the mouse may have moved.
             self.content = content;
@@ -365,7 +403,7 @@ impl Bar {
         let options = &config.bar;
         let background = options.colors.background;
         self.hits = self.panel.paint(canvas, self.rect, self.scale, background, |canvas| {
-            draw(canvas, size, scale, content, hovered, options)
+            draw(canvas, size, scale, content, cover, hovered, options)
         })?;
         self.drawn = Some(look);
         Ok(())
@@ -381,6 +419,20 @@ impl Bar {
     pub fn area(&self, p: Point) -> Rect {
         let hit = self.at(p).map_or(Rect::new(p.x, p.y, 1, 1), |hit| hit.rect);
         Rect { x: self.rect.x + hit.x, y: self.rect.y, h: self.rect.h, ..hit }
+    }
+
+    /// Where a module is on the screen, if it is displayed.
+    pub fn module(&self, module: Module) -> Option<Rect> {
+        let group = self.content.groups.iter().position(|group| group.module == module)?;
+        let mut cells = self.hits.iter().filter(|hit| hit.group == group).map(|hit| hit.rect);
+        let first = cells.next().filter(|_| self.panel.is_visible())?;
+        let end = cells.next_back().unwrap_or(first).right();
+        Some(Rect::new(self.rect.x + first.x, self.rect.y, end - first.x, self.rect.h))
+    }
+
+    /// Whether something moves by itself.
+    pub fn is_moving(&self) -> bool {
+        self.panel.is_visible() && self.content.groups.iter().any(|g| g.progress.is_some())
     }
 
     pub fn hover(&mut self, at: Option<Point>) {

@@ -49,6 +49,7 @@ pub enum Action {
     ToggleBar,
     ToggleBinds,
     ShowBinds,
+    ShowPlayer,
     Quit,
 }
 
@@ -142,6 +143,7 @@ const SIMPLE: &[(&str, Action, &str)] = &[
     ("toggle-bar", Action::ToggleBar, "afficher ou masquer la barre"),
     ("toggle-binds", Action::ToggleBinds, "suspendre ou reprendre tous les autres raccourcis"),
     ("show-binds", Action::ShowBinds, "afficher ou fermer l'aide-mémoire des raccourcis"),
+    ("show-player", Action::ShowPlayer, "afficher ou fermer le lecteur de musique"),
     ("quit", Action::Quit, "quitter Reka et remettre les fenêtres en place"),
 ];
 

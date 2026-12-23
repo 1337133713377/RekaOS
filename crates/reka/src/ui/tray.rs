@@ -151,6 +151,12 @@ fn load_icon(dimmed: bool) -> Result<HICON> {
     unsafe { CreateIconFromResourceEx(&image, true, VERSION, size, size, LR_DEFAULTCOLOR) }
 }
 
+/// A picture file for tests.
+#[cfg(test)]
+pub fn largest_picture() -> &'static [u8] {
+    image(ICON, i32::MAX)
+}
+
 /// The smallest image of an icon file that is at least of this size, or the largest one.
 fn image(file: &[u8], size: i32) -> &[u8] {
     let u16_at = |at: usize| usize::from(u16::from_le_bytes([file[at], file[at + 1]]));
@@ -182,6 +188,7 @@ pub fn items(config: &Config, has_bar: bool) -> Vec<Item> {
     let starts = autostart::is_enabled();
     vec![
         run("\u{e765}", "Raccourcis clavier", Action::ShowBinds),
+        run("\u{e8d6}", "Lecteur de musique", Action::ShowPlayer),
         run("\u{e713}", "Modifier la configuration", Action::OpenConfig),
         run("\u{e72c}", "Relire la configuration", Action::ReloadConfig),
         run("\u{e774}", "Page du projet", Action::Spawn(PROJECT.into())),

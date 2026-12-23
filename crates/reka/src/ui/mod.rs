@@ -7,9 +7,11 @@
 
 pub mod bar;
 pub mod canvas;
+pub mod decode;
 pub mod media;
 pub mod menu;
 pub mod panel;
+pub mod player;
 pub mod sheet;
 pub mod status;
 pub mod tray;
@@ -21,7 +23,7 @@ use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
-use reka_core::bar::{content, Command, Module, Screen, Song, Status};
+use reka_core::bar::{content, Command, Module, Screen, Status};
 use reka_core::{Config, MonitorInfo, Point, Rect, WindowId};
 use serde_json::{json, Value};
 use windows::core::{w, Error, Result};
@@ -30,14 +32,18 @@ use windows::Win32::Graphics::Gdi::ScreenToClient;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::{GetCurrentThreadId, INFINITE};
 use windows::Win32::UI::Controls::WM_MOUSELEAVE;
-use windows::Win32::UI::Input::KeyboardAndMouse::{TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT, VIRTUAL_KEY,
+};
 use windows::Win32::UI::Shell::{ABN_POSCHANGED, NINF_KEY, NIN_SELECT};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 use self::bar::{collect, Bar};
 use self::canvas::Canvas;
+use self::media::Playing;
 use self::menu::Menu;
 use self::panel::Panel;
+use self::player::Player;
 use self::sheet::Sheet;
 use self::tray::Tray;
 use crate::keyboard::VK_NOTHING;
@@ -58,6 +64,7 @@ pub struct Place {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Overlay {
     Sheet,
+    Player,
 }
 
 /// Where a panel appears.
@@ -67,13 +74,25 @@ pub struct Spot {
     pub scale: f64,
 }
 
+/// What changes while a view is open.
+struct Live<'a> {
+    playing: Option<&'a Playing>,
+    /// Time of the system clock.
+    now: i64,
+}
+
 /// A window over the rest. It has the keyboard, and goes away when it loses it.
 trait View {
     fn panel(&self) -> &Panel;
+    fn panel_mut(&mut self) -> &mut Panel;
     fn handle(&mut self, input: Input) -> Reaction;
     /// Draws it again if something changed.
-    fn refresh(&mut self, _: &Canvas) -> Result<()> {
+    fn refresh(&mut self, _: &Canvas, _: &Live) -> Result<()> {
         Ok(())
+    }
+    /// Whether it changes with time only.
+    fn is_moving(&self) -> bool {
+        false
     }
     /// For the mouse cursor.
     fn is_clickable(&self, _: Point) -> bool {
@@ -94,13 +113,17 @@ impl Reaction {
     const CLOSE: Self = Self { close: true, run: None };
 }
 
+const fn key(code: u8) -> VIRTUAL_KEY {
+    VIRTUAL_KEY(code as u16)
+}
+
 /// What the other threads say, read by this one.
 struct Shared {
     config: Arc<Config>,
     /// Where the bars go. Empty when there are none.
     places: Vec<Place>,
     status: Status,
-    song: Option<Song>,
+    playing: Option<Playing>,
     /// Opens a panel, or closes it if it is already there.
     toggle: Option<(Overlay, Spot)>,
     /// A panel has, or will soon have, the keyboard.
@@ -122,7 +145,7 @@ fn shared() -> MutexGuard<'static, Shared> {
             config: Arc::default(),
             places: Vec::new(),
             status: Status::default(),
-            song: None,
+            playing: None,
             toggle: None,
             occupied: false,
             quit: None,
@@ -334,12 +357,13 @@ fn run() {
         THREAD.store(GetCurrentThreadId(), Ordering::Release);
     }
     let status = status::start(|status| change(|s| &mut s.status, status));
-    let media = media::start(|song| change(|s| &mut s.song, song));
+    let media = media::start(|playing| change(|s| &mut s.playing, playing));
     let complain = |e: &std::io::Error| log::error!("could not start a thread: {e}");
     let mut ui = Ui {
         status: status.inspect_err(complain).ok(),
         media: media.inspect_err(complain).ok(),
         watching: None,
+        listening: false,
         tray: Tray::new().inspect_err(|e| log::error!("no notification icon: {e}")).ok(),
         tray_due: None,
         canvas: None,
@@ -382,9 +406,15 @@ fn wait(deadline: Option<Instant>) {
 const CLOSE_DELAY: Duration = Duration::from_millis(200);
 /// Between two attempts at adding the notification icon.
 const TRAY_DELAY: Duration = Duration::from_secs(2);
+/// Between two drawings of what changes with time only.
+const TICK: Duration = Duration::from_millis(500);
+/// Between two steps of the appearance of a panel.
+const FRAME: Duration = Duration::from_millis(12);
 
 struct Open {
     view: Box<dyn View>,
+    /// Appearing since then, for this long.
+    fading: Option<(Instant, Duration)>,
     /// Invisible, and waiting for the focus to go elsewhere until then.
     closing: Option<Instant>,
 }
@@ -394,6 +424,7 @@ struct Ui {
     media: Option<Sender<media::Message>>,
     /// What the two other threads were told about.
     watching: Option<Arc<Config>>,
+    listening: bool,
     tray: Option<Tray>,
     /// When to try again to put the icon in the notification area.
     tray_due: Option<Instant>,
@@ -411,17 +442,17 @@ struct Ui {
 impl Ui {
     /// Makes the windows match the shared state. Returns false to stop.
     fn refresh(&mut self) -> bool {
-        let (config, places, status, song, toggle) = {
+        let (config, places, status, playing, toggle) = {
             let mut shared = shared();
             if shared.quit.is_some() {
                 return false;
             }
             let toggle = shared.toggle.take();
             shared.occupied |= toggle.is_some();
-            let Shared { config, places, status, song, .. } = &*shared;
-            (config.clone(), places.clone(), status.clone(), song.clone(), toggle)
+            let Shared { config, places, status, playing, .. } = &*shared;
+            (config.clone(), places.clone(), status.clone(), playing.clone(), toggle)
         };
-        self.watch(&config, !places.is_empty());
+        let live = Live { playing: playing.as_ref(), now: media::now() };
         let suspended = keyboard::is_suspended();
         if let Some(tray) = &mut self.tray {
             let again = tray.refresh(config.tray_icon, suspended);
@@ -430,19 +461,20 @@ impl Ui {
         self.bars.retain(|bar| places.iter().any(|p| p.monitor == bar.monitor));
         for place in &places {
             let screen = Screen { suspended, ..place.screen.clone() };
-            if let Err(e) = self.refresh_bar(place, &screen, &config, &status, song.as_ref()) {
+            if let Err(e) = self.refresh_bar(place, &screen, &config, &status, &live) {
                 self.fail(&e);
             }
         }
         self.save();
         if let Some((overlay, spot)) = toggle {
-            self.toggle(overlay, spot, &config);
+            self.toggle(overlay, spot, &live, &config);
         }
         let now = Instant::now();
         self.open.take_if(|open| open.closing.is_some_and(|when| now >= when));
-        if let Err(e) = self.refresh_panel() {
+        if let Err(e) = self.refresh_panel(&live) {
             self.fail(&e);
         }
+        self.watch(&config, !places.is_empty());
 
         let mut shared = shared();
         shared.view = self.bars.iter().map(Bar::describe).collect();
@@ -454,14 +486,30 @@ impl Ui {
 
     /// When to refresh even if nothing happens.
     fn deadline(&self) -> Option<Instant> {
-        let closing = self.open.as_ref().and_then(|open| open.closing);
-        closing.into_iter().chain(self.tray_due).min()
+        let now = Instant::now();
+        let open = self.open.as_ref();
+        let closing = open.and_then(|open| open.closing);
+        let frame = open.and_then(|open| open.fading).map(|_| now + FRAME);
+        let is_moving =
+            open.is_some_and(|open| open.view.is_moving()) || self.bars.iter().any(Bar::is_moving);
+        let tick = is_moving.then(|| now + TICK);
+        closing.into_iter().chain(self.tray_due).chain(frame).chain(tick).min()
     }
 
-    fn refresh_panel(&mut self) -> Result<()> {
+    fn refresh_panel(&mut self, live: &Live) -> Result<()> {
+        let Some(open) = self.open.as_mut().filter(|open| open.closing.is_none()) else {
+            return Ok(());
+        };
+        if let Some((start, length)) = open.fading {
+            let part = start.elapsed().as_secs_f64() / length.as_secs_f64();
+            if part >= 1.0 {
+                open.fading = None;
+            }
+            open.view.panel().set_opacity((part.min(1.0) * 255.0) as u8);
+        }
         self.canvas()?;
         match (&mut self.open, &self.canvas) {
-            (Some(open), Some(canvas)) if open.closing.is_none() => open.view.refresh(canvas),
+            (Some(open), Some(canvas)) => open.view.refresh(canvas, live),
             _ => Ok(()),
         }
     }
@@ -479,7 +527,7 @@ impl Ui {
         screen: &Screen,
         config: &Arc<Config>,
         status: &Status,
-        song: Option<&Song>,
+        live: &Live,
     ) -> Result<()> {
         self.canvas()?;
         let known = self.bars.iter().position(|bar| bar.monitor == place.monitor);
@@ -494,9 +542,11 @@ impl Ui {
         self.save();
         let (bar, options) = (&mut self.bars[index], &config.bar);
         bar.dock(place, options);
-        let content = collect(options, |module| content(module, screen, status, song));
+        let song = live.playing.map(|playing| &playing.song);
+        let content = collect(options, |module| content(module, screen, status, song, live.now));
+        let cover = live.playing.and_then(|playing| playing.cover.as_deref());
         let drawn = match &self.canvas {
-            Some(canvas) => bar.draw(canvas, content, config),
+            Some(canvas) => bar.draw(canvas, content, cover, config),
             None => Ok(()),
         };
         bar.panel.set_visible(!place.covered);
@@ -525,22 +575,44 @@ impl Ui {
 
     // ----- Panels -----
 
-    fn toggle(&mut self, overlay: Overlay, spot: Spot, config: &Arc<Config>) {
+    fn toggle(&mut self, overlay: Overlay, spot: Spot, live: &Live, config: &Arc<Config>) {
         if self.open.as_ref().is_some_and(|open| open.closing.is_none()) {
             return self.close_panel();
         }
-        let opened = self.canvas().and_then(|canvas| match overlay {
-            Overlay::Sheet => Sheet::open(canvas, spot, config),
-        });
-        self.show(opened);
+        match overlay {
+            Overlay::Sheet => {
+                let sheet = self.canvas().and_then(|canvas| Sheet::open(canvas, spot, config));
+                self.show(sheet, config);
+            }
+            Overlay::Player => {
+                // Under the title of the song, or in the middle.
+                let work = spot.work;
+                let shown = self.bars.iter().filter_map(|bar| bar.module(Module::Music));
+                let anchor = shown
+                    .min_by_key(|rect| work.distance_sq(rect.center()))
+                    .unwrap_or(Rect { h: 0, ..work });
+                let player = self
+                    .canvas()
+                    .and_then(|canvas| Player::open(canvas, spot, anchor, live, config));
+                self.show(player, config);
+            }
+        }
     }
 
-    fn show(&mut self, opened: Result<impl View + 'static>) {
+    fn show(&mut self, opened: Result<impl View + 'static>, config: &Config) {
         match opened {
-            Ok(view) => {
+            Ok(mut view) => {
+                let animations = &config.animations;
+                let length = Duration::from_millis(animations.duration_ms.min(150).into());
+                let fading =
+                    (animations.enabled && !length.is_zero()).then(|| (Instant::now(), length));
+                if fading.is_some() {
+                    view.panel().set_opacity(0);
+                }
+                view.panel_mut().set_visible(true);
                 self.mouse = window::cursor();
                 window::focus(window::id(view.panel().hwnd));
-                self.open = Some(Open { view: Box::new(view), closing: None });
+                self.open = Some(Open { view: Box::new(view), fading, closing: None });
             }
             Err(e) => self.fail(&e),
         }
@@ -558,7 +630,7 @@ impl Ui {
         };
         let items = tray::items(&config, has_bar);
         let menu = self.canvas().and_then(|c| Menu::open(c, spot, anchor, items, &config));
-        self.show(menu);
+        self.show(menu, &config);
     }
 
     /// Closing the active window would let the system choose the next one: the window
@@ -581,13 +653,16 @@ impl Ui {
             (Some(new), Some(old)) => Arc::ptr_eq(new, old),
             (new, old) => new.is_none() && old.is_none(),
         };
-        if same {
-            return;
+        // The player may be open without a bar.
+        let music = on && config.bar.modules().any(|m| m == Module::Music) || self.open.is_some();
+        if music != self.listening {
+            self.tell_media(media::Message::Watch(music));
+            self.listening = music;
         }
-        let music = wanted.as_ref().is_some_and(|c| c.bar.modules().any(|m| m == Module::Music));
-        self.tell_status(status::Message::Watch(wanted.clone()));
-        self.tell_media(media::Message::Watch(music));
-        self.watching = wanted;
+        if !same {
+            self.tell_status(status::Message::Watch(wanted.clone()));
+            self.watching = wanted;
+        }
     }
 
     fn tell_status(&self, message: status::Message) {
@@ -668,6 +743,7 @@ impl Ui {
             Some(Command::PlayPause) => self.tell_media(media::Message::PlayPause),
             Some(Command::NextSong) => self.tell_media(media::Message::Next),
             Some(Command::PreviousSong) => self.tell_media(media::Message::Previous),
+            Some(Command::Seek(to)) => self.tell_media(media::Message::Seek(to)),
             Some(Command::ToggleMute) => self.tell_status(status::Message::ToggleMute),
             Some(Command::ChangeVolume(by)) => {
                 self.tell_status(status::Message::ChangeVolume(by));

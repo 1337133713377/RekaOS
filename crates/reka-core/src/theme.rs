@@ -183,6 +183,17 @@ pub fn readable(on: Color, first: Color, second: Color) -> Color {
     }
 }
 
+/// The color, or the closest one that stands out enough from the background.
+pub fn legible(color: Color, on: Color, least: f64) -> Color {
+    let end = readable(on, rgb(0), rgb(0xffffff));
+    let mix = |step: u16| {
+        let part =
+            |from: u8, to: u8| ((u16::from(from) * (20 - step) + u16::from(to) * step) / 20) as u8;
+        Color { r: part(color.r, end.r), g: part(color.g, end.g), b: part(color.b, end.b) }
+    };
+    (0..=20).map(mix).find(|c| contrast(on, *c) >= least).unwrap_or(end)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -195,6 +206,18 @@ mod tests {
         assert_eq!(contrast(white, white), 1.0);
         assert!((contrast(rgb(0x777777), white) - 4.48).abs() < 0.01);
         assert_eq!(readable(rgb(0x89b4fa), white, black), black);
+    }
+
+    #[test]
+    fn legible_colors() {
+        for theme in Theme::ALL {
+            let on = theme.palette().surface;
+            for color in [0, 0xffffff, 0x808080, 0xff0000, 0x0000ff, 0xffff00].map(rgb) {
+                let fixed = legible(color, on, 3.0);
+                assert!(contrast(on, fixed) >= 3.0, "{theme:?}: {color:?}");
+                assert!(contrast(on, color) < 3.0 || fixed == color);
+            }
+        }
     }
 
     #[test]

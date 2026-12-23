@@ -132,6 +132,7 @@ fn families(binds: &Binds) -> Vec<Family> {
         one(WORKSPACES, FocusWorkspaceLast),
         many(WORKSPACES, directions(MoveWorkspaceToMonitor), "Envoyer sur un autre écran"),
         one(REKA, ShowBinds),
+        one(REKA, ShowPlayer),
         one(REKA, ToggleBar),
         one(REKA, OpenConfig),
         one(REKA, ReloadConfig),

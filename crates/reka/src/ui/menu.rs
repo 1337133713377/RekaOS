@@ -13,7 +13,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 
 use super::canvas::{Align, Area, Canvas, Font, Text, Weight};
 use super::panel::Panel;
-use super::{Input, Reaction, Spot, View};
+use super::{key, Input, Live, Reaction, Spot, View};
 
 const PADDING: f32 = 6.0;
 const ROW_HEIGHT: f32 = 32.0;
@@ -96,9 +96,20 @@ impl Menu {
             selected: None,
             stale: true,
         };
-        menu.refresh(canvas)?;
-        menu.panel.set_visible(true);
+        menu.draw(canvas)?;
         Ok(menu)
+    }
+
+    fn draw(&mut self, canvas: &Canvas) -> Result<()> {
+        if std::mem::take(&mut self.stale) {
+            let layout = Layout::new(canvas, &self.items, &self.config);
+            let background = Default::default();
+            self.panel.paint(canvas, self.rect, self.scale, background, |canvas| {
+                layout.draw(canvas, &self.items, self.selected, &self.config);
+                Ok(())
+            })?;
+        }
+        Ok(())
     }
 
     fn at(&self, p: Point) -> Option<usize> {
@@ -137,16 +148,12 @@ impl View for Menu {
         &self.panel
     }
 
-    fn refresh(&mut self, canvas: &Canvas) -> Result<()> {
-        if std::mem::take(&mut self.stale) {
-            let layout = Layout::new(canvas, &self.items, &self.config);
-            let background = Default::default();
-            self.panel.paint(canvas, self.rect, self.scale, background, |canvas| {
-                layout.draw(canvas, &self.items, self.selected, &self.config);
-                Ok(())
-            })?;
-        }
-        Ok(())
+    fn panel_mut(&mut self) -> &mut Panel {
+        &mut self.panel
+    }
+
+    fn refresh(&mut self, canvas: &Canvas, _: &Live) -> Result<()> {
+        self.draw(canvas)
     }
 
     fn handle(&mut self, input: Input) -> Reaction {
@@ -154,7 +161,7 @@ impl View for Menu {
             Input::Hover(at) => self.select(self.at(at)),
             Input::Leave => self.select(None),
             Input::Click(at) | Input::RightClick(at) => return self.activate(self.at(at)),
-            Input::Key(vk) => match windows_key(vk) {
+            Input::Key(vk) => match key(vk) {
                 VK_ESCAPE => return Reaction::CLOSE,
                 VK_RETURN | VK_SPACE => return self.activate(self.selected),
                 VK_DOWN => self.step(true),
@@ -192,10 +199,6 @@ impl View for Menu {
         });
         json!({ "panel": "menu", "rect": self.rect, "rows": rows.collect::<Vec<_>>() })
     }
-}
-
-const fn windows_key(vk: u8) -> windows::Win32::UI::Input::KeyboardAndMouse::VIRTUAL_KEY {
-    windows::Win32::UI::Input::KeyboardAndMouse::VIRTUAL_KEY(vk as u16)
 }
 
 // ----- Drawing -----

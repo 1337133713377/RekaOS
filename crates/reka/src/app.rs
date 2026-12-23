@@ -796,6 +796,7 @@ impl App {
                     self.on_displays_changed();
                 }
                 Action::ShowBinds => self.toggle_panel(Overlay::Sheet),
+                Action::ShowPlayer => self.toggle_panel(Overlay::Player),
                 Action::Quit => self.quit = true,
                 other => log::error!("unhandled action: {other}"),
             }

@@ -44,7 +44,6 @@ impl Sheet {
         let rect = spot.work.centered(layout.size());
         let mut panel = Panel::new(true)?;
         panel.paint(canvas, rect, layout.scale, Rgba::default(), |c| layout.draw(c, config))?;
-        panel.set_visible(true);
         Ok(Self { panel, rect, sections })
     }
 }
@@ -52,6 +51,10 @@ impl Sheet {
 impl View for Sheet {
     fn panel(&self) -> &Panel {
         &self.panel
+    }
+
+    fn panel_mut(&mut self) -> &mut Panel {
+        &mut self.panel
     }
 
     fn handle(&mut self, input: Input) -> Reaction {

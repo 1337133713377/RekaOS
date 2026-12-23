@@ -71,7 +71,8 @@ font-size = 13
 #   workspaces  clic : y aller ; molette : précédent, suivant ; clic droit : menu
 #   window      titre de la fenêtre active
 #   music       tout lecteur qui s'annonce à Windows : Spotify, navigateurs...
-#               (pas VLC 3) ; masqué quand il n'y en a aucun
+#               (pas VLC 3) ; masqué quand il n'y en a aucun ; clic sur le titre :
+#               pochette, position dans le morceau et boutons
 #   cpu, memory clic : gestionnaire des tâches
 #   network     clic : paramètres réseau
 #   volume      clic : couper le son ; molette : régler ; clic droit : paramètres
@@ -190,6 +191,7 @@ mode = "ignore"
 
 # Session
 "Mod+F1" = "show-binds"
+"Mod+M" = "show-player"
 "Mod+B" = "toggle-bar"
 "Mod+Shift+R" = "reload-config"
 # Suspend tous les raccourcis de Reka, par exemple pour un jeu. Refaire pour revenir.

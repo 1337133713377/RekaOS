@@ -21,6 +21,7 @@ windows = { version = "0.101", features = [
     "Foundation_Collections",
     "Media_Control",
     "Networking_Connectivity",
+    "Storage_Streams",
     "Win32_Foundation",
     "Win32_Globalization",
     "Win32_Graphics_Direct2D",
@@ -29,6 +30,7 @@ windows = { version = "0.101", features = [
     "Win32_Graphics_Dwm",
     "Win32_Graphics_Dxgi_Common",
     "Win32_Graphics_Gdi",
+    "Win32_Graphics_Imaging",
     "Win32_Media_Audio",
     "Win32_Media_Audio_Endpoints",
     "Win32_Security",
@@ -53,7 +55,7 @@ windows = { version = "0.101", features = [
 ] }
 
 [target.'cfg(windows)'.dev-dependencies]
-windows = { version = "0.101", features = ["Win32_System_WinRT"] }
+windows = { version = "0.101", features = ["Storage_Streams", "Win32_System_WinRT"] }
 
 [build-dependencies]
 winresource = { version = "0.1", default-features = false }

@@ -21,7 +21,7 @@ const VERSION: u32 = 3;
 
 /// Default bindings that appeared with each version. Older files get them too, as long
 /// as nothing in there uses the same keys or does the same thing.
-const NEW_BINDS: &[(u32, &[&str])] = &[(2, &["Mod+B"]), (3, &["Mod+F1"])];
+const NEW_BINDS: &[(u32, &[&str])] = &[(2, &["Mod+B"]), (3, &["Mod+F1", "Mod+M"])];
 
 /// Digests of the previous [`DEFAULT_TOML`]s, from [`digest`].
 const OLD_DEFAULTS: [u64; 2] = [0x8002_4732_a1eb_9a09, 0xda45_0ebc_2937_6726];

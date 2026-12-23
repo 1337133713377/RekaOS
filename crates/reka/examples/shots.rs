@@ -8,8 +8,10 @@ fn main() {}
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     use reka::ui::bar::{collect, draw};
     use reka::ui::canvas::{Canvas, Surface};
-    use reka::ui::{menu, sheet, tray, Spot};
-    use reka_core::bar::{content, Battery, Network, Screen, Song, Status, Volume};
+    use reka::ui::{menu, player, sheet, tray, Spot};
+    use reka_core::bar::{
+        content, Battery, Network, Screen, Song, Status, Timeline, Volume, TICKS_PER_SECOND,
+    };
     use reka_core::config::Rgba;
     use reka_core::theme::Theme;
     use reka_core::{Config, Rect, Size};
@@ -25,10 +27,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let song = Song {
         title: "Résumé — 夜に駆ける 🎵".into(),
         artist: "YOASOBI".into(),
+        album: "THE BOOK".into(),
         playing: true,
         can_previous: false,
         can_next: true,
+        can_seek: true,
+        timeline: Some(Timeline {
+            position: 83 * TICKS_PER_SECOND,
+            length: 258 * TICKS_PER_SECOND,
+            at: 0,
+            rate: 1.0,
+        }),
+        cover: Some(1),
     };
+    let cover = cover();
     let status = Status {
         cpu: Some(7),
         memory: Some(93),
@@ -54,13 +66,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     for (name, text, width, scale) in pictures {
         let options = Config::parse(&text)?.bar;
-        let show = |module| content(module, &screen, &status, Some(&song));
+        let show = |module| content(module, &screen, &status, Some(&song), 0);
         let content = collect(&options, show);
         let surface = Surface::new(Size { w: width, h: options.thickness(scale) })?;
         let size = (width as f32 / scale as f32, surface.size().h as f32 / scale as f32);
         canvas.draw(&surface, scale, options.colors.background, |canvas| {
             // As if the mouse was on the first workspace.
-            draw(canvas, size, scale as f32, &content, Some((0, 0)), &options)
+            draw(canvas, size, scale as f32, &content, Some(&cover), Some((0, 0)), &options)
         })?;
         save(&name, &surface)?;
     }
@@ -79,6 +91,24 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         save(name, &surface)?;
     }
 
+    let plain = Song { cover: None, can_seek: false, playing: false, ..song.clone() };
+    let players = [
+        ("player", "catppuccin-mocha", Some(&song), Some(&cover)),
+        ("player-light", "catppuccin-latte", Some(&song), Some(&cover)),
+        ("player-plain", "gruvbox", Some(&plain), None),
+        ("player-empty", "tokyo-night", None, None),
+    ];
+    for (name, theme, song, cover) in players {
+        let config = Config::parse(&format!("theme = '{theme}'"))?;
+        let surface = Surface::new(player::size(1.5))?;
+        let hovered = Some(player::Part::Next);
+        canvas.draw(&surface, 1.5, Rgba::default(), |canvas| {
+            player::draw(canvas, song, cover, 0, hovered, &config);
+            Ok(())
+        })?;
+        save(name, &surface)?;
+    }
+
     for theme in ["catppuccin-mocha", "rose-pine-dawn"] {
         let config = Config::parse(&format!("theme = '{theme}'"))?;
         let items = tray::items(&config, true);
@@ -91,6 +121,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         save(&format!("menu-{theme}"), &surface)?;
     }
     Ok(())
+}
+
+/// Circles on a gradient.
+#[cfg(windows)]
+fn cover() -> reka_core::image::Image {
+    const SIDE: i32 = 400;
+    let pixel = |x: i32, y: i32| {
+        let part = (x + y) as f32 / (2 * SIDE) as f32;
+        let ring = (f32::hypot((x - SIDE / 2) as f32, (y - SIDE) as f32) / 50.0) as i32;
+        let light = if ring % 2 == 0 && ring < 6 { 40.0 } else { 0.0 };
+        let mix = |from: f32, to: f32| (from + (to - from) * part + light).min(255.0) as u8;
+        [mix(190.0, 90.0), mix(80.0, 60.0), mix(240.0, 40.0), 255]
+    };
+    let pixels = (0..SIDE * SIDE).flat_map(|i| pixel(i % SIDE, i / SIDE)).collect();
+    reka_core::image::Image::new(reka_core::Size { w: SIDE, h: SIDE }, pixels).expect("a square")
 }
 
 /// A BMP file, over a plain wallpaper.

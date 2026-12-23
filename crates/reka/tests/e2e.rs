@@ -998,6 +998,12 @@ fn music() {
     let options = "[bar]\nenabled = true\nright = ['clock']";
     let reka = Reka::start_with_bar("music", options);
     assert!(reka.cells("music").is_empty());
+    reka.run("show-player");
+    let player = reka.wait_panel("player");
+    assert!(player["song"].is_null());
+    assert!(reka.monitor().1.contains_rect(&rect(&player)), "{player}");
+    press(&[VK_ESCAPE]);
+    reka.wait_no_panel();
     if is_wine() {
         eprintln!("skipped: needs Windows");
         return;
@@ -1013,6 +1019,34 @@ fn music() {
     wait_until("the pause button again", || icon() == "Pause");
     reka.click_cell("music", 2);
     wait_until("the next song", || song() == "Aerodynamic  Daft Punk");
+    let icon = || reka.cells("music")[3]["icon"].as_str().unwrap_or_default().to_owned();
+    wait_until("the picture", || icon().starts_with("Cover("));
+
+    // The title opens the player.
+    reka.click_cell("music", 3);
+    let player = reka.wait_panel("player");
+    let song = |field: &str| reka.get("panel")["song"][field].clone();
+    assert_eq!(song("title"), "Aerodynamic");
+    assert_eq!(song("album"), "Discovery");
+    assert_eq!(song("length"), "3:20");
+    assert_eq!(song("cover"), true);
+    let position = || {
+        let text = song("position").as_str().unwrap_or_default().to_owned();
+        let (minutes, seconds) = text.split_once(':').unwrap();
+        minutes.parse::<u32>().unwrap() * 60 + seconds.parse::<u32>().unwrap()
+    };
+    assert!((30..60).contains(&position()), "{}", position());
+    let before = position();
+    wait_until("the song to go on", || position() > before);
+    click(rect(&player["parts"]["progress"]));
+    wait_until("the middle of the song", || (98..120).contains(&position()));
+    press(&[VK_SPACE]);
+    wait_until("a pause from the keyboard", || song("playing") == false);
+    let before = position();
+    stays("the song is paused", || position() == before);
+    press(&[VK_ESCAPE]);
+    reka.wait_no_panel();
+
     drop(_player);
     wait_until("silence", || reka.cells("music").is_empty());
     reka.quit();

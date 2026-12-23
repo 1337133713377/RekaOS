@@ -759,6 +759,7 @@ impl Wm {
             | Action::ToggleBinds
             | Action::ToggleBar
             | Action::ShowBinds
+            | Action::ShowPlayer
             | Action::Quit => return false,
         }
         true

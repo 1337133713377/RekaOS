@@ -44,7 +44,7 @@ function Keys([string]$keys) { [System.Windows.Forms.SendKeys]::SendWait($keys) 
 function Tray-Click {
     $area = [System.Windows.Forms.SystemInformation]::VirtualScreen
     $at = ($area.Width - 180) -bor (($area.Height - 12) -shl 16)
-    $window = [Demo.Native]::FindWindowW('RekaTray', $null)
+    $window = [Demo.Native]::FindWindowW('RekaTray', 'Reka')
     [void][Demo.Native]::PostMessageW($window, 0x8002, [IntPtr]$at, [IntPtr]0x7B)
 }
 
@@ -73,6 +73,12 @@ Shot 'dwindle'
 Tray-Click
 Shot 'menu'
 Keys '{ESC}'
+Start-Sleep 0.5
+Ctl show-player
+Shot 'player'
+Ctl get panel | Out-File "$Output\player.json"
+Keys '{ESC}'
+Start-Sleep 0.5
 
 if (Test-Path "$PSScriptRoot\scenes.ps1") { . "$PSScriptRoot\scenes.ps1" }
 

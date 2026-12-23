@@ -9,15 +9,17 @@ use std::ffi::c_void;
 use std::mem::size_of;
 
 use reka_core::config::{Color, Rgba};
+use reka_core::image::Image;
 use reka_core::{Rect, Size};
 use windows::core::{w, Result, HSTRING, PCWSTR};
 use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Direct2D::Common::{
-    D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_PIXEL_FORMAT, D2D_RECT_F,
+    D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_PIXEL_FORMAT, D2D_RECT_F, D2D_SIZE_U,
 };
 use windows::Win32::Graphics::Direct2D::{
-    D2D1CreateFactory, ID2D1DCRenderTarget, ID2D1Factory, ID2D1SolidColorBrush,
-    D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
+    D2D1CreateFactory, ID2D1Bitmap, ID2D1DCRenderTarget, ID2D1Factory, ID2D1SolidColorBrush,
+    D2D1_BITMAP_BRUSH_PROPERTIES, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, D2D1_BITMAP_PROPERTIES,
+    D2D1_BRUSH_PROPERTIES, D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
     D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_RENDER_TARGET_PROPERTIES,
     D2D1_RENDER_TARGET_TYPE_SOFTWARE, D2D1_ROUNDED_RECT, D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE,
 };
@@ -33,7 +35,7 @@ use windows::Win32::Graphics::Gdi::{
     CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GdiFlush, SelectObject,
     BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HBITMAP, HDC, HGDIOBJ,
 };
-use windows_numerics::Vector2;
+use windows_numerics::{Matrix3x2, Vector2};
 
 use crate::window;
 
@@ -186,6 +188,8 @@ pub struct Canvas {
     icons: PCWSTR,
     /// By family, size in hundredths, and weight.
     formats: RefCell<HashMap<(String, u32, Weight), IDWriteTextFormat>>,
+    /// By picture and size.
+    images: RefCell<HashMap<(u64, Size), ID2D1Bitmap>>,
 }
 
 impl Canvas {
@@ -210,7 +214,14 @@ impl Canvas {
             // Windows 11, then Windows 10. The characters are the same.
             let fluent = w!("Segoe Fluent Icons");
             let icons = if has_font(&write, fluent) { fluent } else { w!("Segoe MDL2 Assets") };
-            Ok(Self { target, brush, write, icons, formats: RefCell::default() })
+            Ok(Self {
+                target,
+                brush,
+                write,
+                icons,
+                formats: RefCell::default(),
+                images: RefCell::default(),
+            })
         }
     }
 
@@ -358,6 +369,80 @@ impl Canvas {
             self.brush.SetColor(&color(tint.into()));
             self.target.DrawRoundedRectangle(&rounded, &self.brush, width, None);
         }
+    }
+
+    /// Draws a picture over the whole area, with rounded corners.
+    pub fn image(&self, image: &Image, area: Area, radius: f32) {
+        if let Err(e) = self.try_image(image, area, radius) {
+            log::debug!("could not draw a picture: {e}");
+        }
+    }
+
+    fn try_image(&self, image: &Image, area: Area, radius: f32) -> Result<()> {
+        let (mut dpi, mut unused) = (0.0, 0.0);
+        // SAFETY: both outputs are writable.
+        unsafe { self.target.GetDpi(&mut dpi, &mut unused) };
+        // On whole pixels, or it would be blurred.
+        let scale = dpi / 96.0;
+        let snap = |v: f32| (v * scale).round() / scale;
+        let area = Area { x: snap(area.x), y: snap(area.y), w: snap(area.w), h: snap(area.h) };
+        let pixels = area.to_pixels(scale);
+        if pixels.w <= 0 || pixels.h <= 0 {
+            return Ok(());
+        }
+
+        let bitmap = self.bitmap(image, Size { w: pixels.w, h: pixels.h })?;
+        let rounded = D2D1_ROUNDED_RECT { rect: area.into(), radiusX: radius, radiusY: radius };
+        // SAFETY: called between `BeginDraw` and `EndDraw`, with valid structures.
+        unsafe {
+            let size = bitmap.GetSize();
+            let place = Matrix3x2 {
+                m11: area.w / size.width,
+                m12: 0.0,
+                m21: 0.0,
+                m22: area.h / size.height,
+                m31: area.x,
+                m32: area.y,
+            };
+            let sampling = D2D1_BITMAP_BRUSH_PROPERTIES {
+                interpolationMode: D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+                ..Default::default()
+            };
+            let look = D2D1_BRUSH_PROPERTIES { opacity: 1.0, transform: place };
+            let brush = self.target.CreateBitmapBrush(&bitmap, Some(&sampling), Some(&look))?;
+            self.target.FillRoundedRectangle(&rounded, &brush);
+        }
+        Ok(())
+    }
+
+    /// The picture for this target, in the given size unless it is smaller.
+    fn bitmap(&self, image: &Image, size: Size) -> Result<ID2D1Bitmap> {
+        const MOST: usize = 200;
+        let key = (image.id(), size);
+        let mut images = self.images.borrow_mut();
+        if let Some(bitmap) = images.get(&key) {
+            return Ok(bitmap.clone());
+        }
+        let small = image.shrunk(size);
+        let Size { w, h } = small.size();
+        let properties = D2D1_BITMAP_PROPERTIES {
+            pixelFormat: D2D1_PIXEL_FORMAT {
+                format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+            },
+            dpiX: 96.0,
+            dpiY: 96.0,
+        };
+        let extent = D2D_SIZE_U { width: w as u32, height: h as u32 };
+        let pixels = small.pixels().as_ptr().cast();
+        // SAFETY: `small` has exactly this size, and its pixels are copied.
+        let bitmap =
+            unsafe { self.target.CreateBitmap(extent, Some(pixels), w as u32 * 4, &properties)? };
+        if images.len() >= MOST {
+            images.clear();
+        }
+        images.insert(key, bitmap.clone());
+        Ok(bitmap)
     }
 
     /// Writes a text in the middle of the height of the area, cut if it is too long.

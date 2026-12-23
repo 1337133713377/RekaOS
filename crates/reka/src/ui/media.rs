@@ -2,20 +2,42 @@
 //! application that supports it, browsers included.
 
 use std::sync::mpsc::{self, RecvTimeoutError, Sender};
+use std::sync::Arc;
 use std::time::Duration;
 
-use reka_core::bar::Song;
-use windows::core::{Result, HSTRING};
+use reka_core::bar::{Song, Timeline};
+use reka_core::image::Image;
+use windows::core::{Error, Result, HSTRING};
 use windows::Foundation::TypedEventHandler;
 use windows::Media::Control::{
     GlobalSystemMediaTransportControlsSession as Session,
     GlobalSystemMediaTransportControlsSessionManager as Manager,
+    GlobalSystemMediaTransportControlsSessionPlaybackInfo as PlaybackInfo,
     GlobalSystemMediaTransportControlsSessionPlaybackStatus as PlaybackStatus,
 };
+use windows::Storage::Streams::{DataReader, IRandomAccessStreamReference};
+use windows::Win32::Foundation::E_OUTOFMEMORY;
 use windows::Win32::System::Com::{CoInitializeEx, COINIT_MULTITHREADED};
+use windows::Win32::System::SystemInformation::GetSystemTimeAsFileTime;
+
+use super::decode::decode;
 
 /// Applications announce their changes, but not all of them do it well.
 const SWEEP: Duration = Duration::from_secs(2);
+/// Pictures often come after the title, and not always with an announcement: how many
+/// times to look for them after a change.
+const COVER_READS: u8 = 5;
+/// Larger files are not covers.
+const LARGEST_COVER: u64 = 20 << 20;
+/// Of the side of the picture, in pixels.
+const COVER_SIDE: u32 = 400;
+
+/// What is playing, with its picture.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Playing {
+    pub song: Song,
+    pub cover: Option<Arc<Image>>,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Message {
@@ -24,19 +46,39 @@ pub enum Message {
     PlayPause,
     Next,
     Previous,
+    /// In ticks.
+    Seek(i64),
     Changed,
+    /// Another song, or a more complete description of the same one.
+    Described,
+}
+
+/// The time of the system clock, in the units of the players.
+pub fn now() -> i64 {
+    // SAFETY: no preconditions.
+    let time = unsafe { GetSystemTimeAsFileTime() };
+    i64::from(time.dwHighDateTime) << 32 | i64::from(time.dwLowDateTime)
 }
 
 /// Starts the thread, which reports every change to `publish`.
-pub fn start(publish: impl Fn(Option<Song>) + Send + 'static) -> std::io::Result<Sender<Message>> {
+pub fn start(
+    publish: impl Fn(Option<Playing>) + Send + 'static,
+) -> std::io::Result<Sender<Message>> {
     let (sender, messages) = mpsc::channel();
     let notify = sender.clone();
     std::thread::Builder::new().name("media".into()).spawn(move || {
         // SAFETY: first COM call of this thread. Waiting for asynchronous operations
         // needs a multithreaded apartment.
         let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
-        let mut player =
-            Player { notify, manager: None, session: None, listened: None, failing: false };
+        let mut player = Player {
+            notify,
+            manager: None,
+            session: None,
+            listened: None,
+            cover: None,
+            reads: COVER_READS,
+            failing: false,
+        };
         let mut watching = false;
         loop {
             let message = if watching {
@@ -52,10 +94,11 @@ pub fn start(publish: impl Fn(Option<Song>) + Send + 'static) -> std::io::Result
                 match message {
                     Message::Watch(on) => watching = on,
                     Message::Changed => {}
+                    Message::Described => player.reads = COVER_READS,
                     command => player.control(command),
                 }
             }
-            publish(if watching { player.song() } else { None });
+            publish(if watching { player.playing() } else { None });
         }
     })?;
     Ok(sender)
@@ -68,16 +111,19 @@ struct Player {
     session: Option<Session>,
     /// The one that tells us about its changes, and its application.
     listened: Option<(String, Session)>,
+    /// The latest picture, and how many times it can still be read again.
+    cover: Option<Arc<Image>>,
+    reads: u8,
     /// To log errors once and not every two seconds.
     failing: bool,
 }
 
 impl Player {
-    fn song(&mut self) -> Option<Song> {
+    fn playing(&mut self) -> Option<Playing> {
         match self.read() {
-            Ok(song) => {
+            Ok(playing) => {
                 self.failing = false;
-                song
+                playing
             }
             Err(e) => {
                 // The service may have restarted: start over next time.
@@ -90,7 +136,7 @@ impl Player {
         }
     }
 
-    fn read(&mut self) -> Result<Option<Song>> {
+    fn read(&mut self) -> Result<Option<Playing>> {
         let manager = match &self.manager {
             Some(manager) => manager.clone(),
             None => {
@@ -113,6 +159,7 @@ impl Player {
         if self.listened.as_ref().is_none_or(|(known, _)| *known != app) {
             self.listen(&session)?;
             self.listened = Some((app, session.clone()));
+            self.reads = COVER_READS;
         }
 
         let properties = match session.TryGetMediaPropertiesAsync().and_then(|p| p.join()) {
@@ -123,20 +170,41 @@ impl Player {
                 return Ok(None);
             }
         };
+        if self.reads > 0 {
+            self.reads -= 1;
+            // No picture is reported as an error.
+            let cover = properties.Thumbnail().and_then(|file| read_cover(&file));
+            if let Err(e) = &cover {
+                if e.code().is_err() {
+                    log::debug!("no picture: {e}");
+                }
+            }
+            self.cover = cover.ok();
+        }
         let playback = session.GetPlaybackInfo()?;
         let controls = playback.Controls()?;
-        Ok(Some(Song {
+        let song = Song {
             title: text(properties.Title()?),
             artist: text(properties.Artist()?),
+            album: text(properties.AlbumTitle()?),
             playing: playback.PlaybackStatus()? == PlaybackStatus::Playing,
             can_previous: controls.IsPreviousEnabled()?,
             can_next: controls.IsNextEnabled()?,
-        }))
+            can_seek: controls.IsPlaybackPositionEnabled()?,
+            timeline: timeline(&session, &playback).ok(),
+            cover: self.cover.as_ref().map(|cover| cover.id()),
+        };
+        Ok(Some(Playing { song, cover: self.cover.clone() }))
     }
 
     fn listen(&self, session: &Session) -> Result<()> {
         let notify = self.notify.clone();
         session.MediaPropertiesChanged(&TypedEventHandler::new(move |_, _| {
+            let _ = notify.send(Message::Described);
+            Ok(())
+        }))?;
+        let notify = self.notify.clone();
+        session.TimelinePropertiesChanged(&TypedEventHandler::new(move |_, _| {
             let _ = notify.send(Message::Changed);
             Ok(())
         }))?;
@@ -155,12 +223,39 @@ impl Player {
             Message::PlayPause => session.TryTogglePlayPauseAsync(),
             Message::Next => session.TrySkipNextAsync(),
             Message::Previous => session.TrySkipPreviousAsync(),
-            Message::Watch(_) | Message::Changed => return,
+            Message::Seek(to) => session.TryChangePlaybackPositionAsync(to),
+            Message::Watch(_) | Message::Changed | Message::Described => return,
         };
         if let Err(e) = sent {
             log::warn!("the player refused {command:?}: {e}");
         }
     }
+}
+
+fn timeline(session: &Session, playback: &PlaybackInfo) -> Result<Timeline> {
+    let timeline = session.GetTimelineProperties()?;
+    let start = timeline.StartTime()?.duration;
+    Ok(Timeline {
+        position: timeline.Position()?.duration - start,
+        length: timeline.EndTime()?.duration - start,
+        at: timeline.LastUpdatedTime()?.universal_time,
+        rate: playback.PlaybackRate().and_then(|rate| rate.Value()).unwrap_or(1.0),
+    })
+}
+
+/// Reads the picture of a song. Those of videos have black bars or are wide: only the
+/// middle is kept.
+fn read_cover(file: &IRandomAccessStreamReference) -> Result<Arc<Image>> {
+    let stream = file.OpenReadAsync()?.join()?;
+    let size = stream.Size()?;
+    if size > LARGEST_COVER {
+        return Err(Error::from_hresult(E_OUTOFMEMORY));
+    }
+    let reader = DataReader::CreateDataReader(&stream.GetInputStreamAt(0)?)?;
+    let read = reader.LoadAsync(size as u32)?.join()?;
+    let mut bytes = vec![0; read as usize];
+    reader.ReadBytes(&mut bytes)?;
+    Ok(Arc::new(decode(&bytes, COVER_SIDE)?.square()))
 }
 
 fn text(s: HSTRING) -> String {
