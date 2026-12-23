@@ -9,7 +9,7 @@ use serde::Deserialize;
 use crate::action::{Action, MAX_WORKSPACE};
 use crate::anim::Curve;
 use crate::bar::BarOptions;
-use crate::keys::{Binds, KeyCombo, ModKey};
+use crate::keys::{is_mouse_button, Binds, KeyCombo, ModKey};
 use crate::layout::{CenterFocused, LayoutKind};
 use crate::theme::{Palette, Theme};
 
@@ -21,7 +21,23 @@ const VERSION: u32 = 3;
 
 /// Default bindings that appeared with each version. Older files get them too, as long
 /// as nothing in there uses the same keys or does the same thing.
-const NEW_BINDS: &[(u32, &[&str])] = &[(2, &["Mod+B"]), (3, &["Mod+F1", "Mod+M"])];
+const NEW_BINDS: &[(u32, &[&str])] = &[
+    (2, &["Mod+B"]),
+    (
+        3,
+        &[
+            "Mod+F1",
+            "Mod+M",
+            "Mod+MouseLeft",
+            "Mod+MouseRight",
+            "Mod+MouseMiddle",
+            "Mod+WheelUp",
+            "Mod+WheelDown",
+            "Mod+Shift+WheelUp",
+            "Mod+Shift+WheelDown",
+        ],
+    ),
+];
 
 /// Digests of the previous [`DEFAULT_TOML`]s, from [`digest`].
 const OLD_DEFAULTS: [u64; 2] = [0x8002_4732_a1eb_9a09, 0xda45_0ebc_2937_6726];
@@ -498,7 +514,9 @@ impl RawConfig {
                 let combo = KeyCombo::parse(keys, self.mod_key)?;
                 let Some(action) = new.remove(&combo) else { continue };
                 let taken = binds.contains_key(&combo) || freed.contains(&combo);
-                if !taken && !binds.values().any(|a| *a == action) {
+                // The mouse comes in addition to the keyboard.
+                let mut others = binds.iter().filter(|(c, _)| c.is_mouse() == combo.is_mouse());
+                if !taken && !others.any(|(_, a)| *a == action) {
                     binds.insert(combo, action);
                 }
             }
@@ -522,6 +540,12 @@ fn parse_binds(
             freed.insert(combo);
         } else {
             let action: Action = action.parse().map_err(|e| format!("binds.\"{keys}\": {e}"))?;
+            if action.needs_mouse() && !is_mouse_button(combo.vk) {
+                return Err(format!(
+                    "binds.\"{keys}\": `{action}` needs a button of the mouse, such as \
+                     Mod+MouseLeft"
+                ));
+            }
             binds.insert(combo, action);
         }
     }
@@ -660,6 +684,11 @@ mod tests {
             let c = Config::parse(&format!("[binds]\n{line}")).unwrap();
             assert_ne!(bind(&c, "Mod+B"), Some(Action::ToggleBar), "{line}");
         }
+        // The mouse does what keys already do.
+        let keyboard = Config::parse("[binds]\n'Mod+N' = 'focus-workspace-next'").unwrap();
+        assert_eq!(bind(&keyboard, "Mod+WheelDown"), Some(Action::FocusWorkspaceNext));
+        let mouse = Config::parse("[binds]\n'Alt+WheelUp' = 'focus-workspace-next'").unwrap();
+        assert_eq!(bind(&mouse, "Mod+WheelDown"), None);
         // A recent file means what it says.
         let recent = format!("version = {VERSION}\n[binds]\n'Mod+Q' = 'close-window'");
         assert_eq!(Config::parse(&recent).unwrap().binds.len(), 1);
@@ -721,6 +750,8 @@ mod tests {
             ("[layout]\ndefault = 'grid'", "grid"),
             ("[animations]\nduration-ms = 60000", "duration-ms"),
             ("theme = 'blue'", "catppuccin-mocha"),
+            ("[binds]\n'Mod+A' = 'mouse-move'", "MouseLeft"),
+            ("[binds]\n'Mod+WheelUp' = 'mouse-resize'", "MouseLeft"),
             ("[border]\nactive = 'red'", "red"),
             ("[border]\nactive = '#+12345'", "#+12345"),
             ("[border]\nactive = ['#123456', 'red']", "red"),

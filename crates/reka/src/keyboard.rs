@@ -8,7 +8,7 @@ use std::mem::size_of;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 
-use reka_core::keys::{Binds, Grabber, KeyEvent, Mods, Verdict};
+use reka_core::keys::{is_modifier, Binds, Grabber, KeyCombo, KeyEvent, Mods, Verdict};
 use reka_core::Action;
 use windows::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::Threading::{
@@ -16,11 +16,11 @@ use windows::Win32::System::Threading::{
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CallNextHookEx, SetWindowsHookExW, HC_ACTION, KBDLLHOOKSTRUCT, WH_KEYBOARD_LL, WM_KEYDOWN,
-    WM_SYSKEYDOWN,
+    CallNextHookEx, GetMessageW, SetWindowsHookExW, HC_ACTION, KBDLLHOOKSTRUCT, MSG,
+    WH_KEYBOARD_LL, WM_KEYDOWN, WM_SYSKEYDOWN,
 };
 
-use crate::{listener, send, ui, Event};
+use crate::{mouse, send, ui, Event};
 
 static BINDS: RwLock<Option<Arc<Binds>>> = RwLock::new(None);
 static SUSPENDED: AtomicBool = AtomicBool::new(false);
@@ -42,8 +42,27 @@ pub fn set_binds(binds: Binds) {
     }
 }
 
+/// Gives the current bindings, and whether they are suspended.
+pub fn with_binds<T>(f: impl FnOnce(&Binds, bool) -> T) -> Option<T> {
+    let binds = BINDS.read().ok().and_then(|b| b.clone())?;
+    Some(f(&binds, is_suspended()))
+}
+
+/// What a combination does right now.
+pub fn action_of(combo: &KeyCombo) -> Option<Action> {
+    with_binds(|binds, suspended| {
+        binds.get(combo).filter(|a| !suspended || **a == Action::ToggleBinds).cloned()
+    })?
+}
+
+/// Whether some binding of the mouse needs these modifiers, and maybe others.
+pub fn may_use_mouse(mods: Mods) -> bool {
+    let fits = |combo: &KeyCombo| combo.is_mouse() && mods.contains(combo.mods);
+    with_binds(|binds, _| binds.keys().any(fits)).unwrap_or(false)
+}
+
 /// Starts the hook on its own thread. Windows silently removes hooks that are too
-/// slow to answer, so this thread does nothing else.
+/// slow to answer, so this thread only has this one and the one of the mouse.
 pub fn start() -> std::io::Result<()> {
     let run = || {
         // SAFETY: `hook` stays valid for the whole program, and this thread pumps
@@ -55,7 +74,12 @@ pub fn start() -> std::io::Result<()> {
                 return;
             }
         }
-        listener::pump_messages();
+        let mut message = MSG::default();
+        // SAFETY: `message` is writable. Hooks are called from there. This thread has no
+        // window: messages are only there to wake it up.
+        while unsafe { GetMessageW(&mut message, None, 0, 0) }.0 > 0 {
+            mouse::refresh();
+        }
     };
     std::thread::Builder::new().name("keyboard".into()).spawn(run).map(drop)
 }
@@ -76,14 +100,12 @@ unsafe extern "system" fn hook(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRE
 /// Returns whether to hide the event.
 fn on_key(vk: u32, down: bool, time: u32) -> bool {
     let Ok(vk) = u8::try_from(vk) else { return false };
-    let Some(binds) = BINDS.read().ok().and_then(|b| b.clone()) else { return false };
-
-    let mods = Mods {
-        logo: is_down(VK_LWIN) || is_down(VK_RWIN),
-        alt: is_down(VK_MENU),
-        ctrl: is_down(VK_CONTROL),
-        shift: is_down(VK_SHIFT),
-    };
+    let mods = mods();
+    if is_modifier(vk) {
+        mouse::expect(may_use_mouse(mods.after(vk, down)));
+    } else if vk == VK_ESCAPE.0 as u8 && down && mouse::cancel() {
+        return true;
+    }
     let event = KeyEvent {
         vk,
         down,
@@ -92,17 +114,17 @@ fn on_key(vk: u32, down: bool, time: u32) -> bool {
         // AltGr is right Alt plus a left Ctrl that the keyboard layout makes up.
         alt_gr: is_down(VK_RMENU) && is_down(VK_LCONTROL),
     };
-    let suspended = SUSPENDED.load(Ordering::Relaxed);
-    match GRABBER.with_borrow_mut(|g| g.on_key(event, &binds, suspended)) {
-        Verdict::Pass => false,
-        Verdict::Swallow(action) => {
+    let verdict = with_binds(|binds, suspended| {
+        GRABBER.with_borrow_mut(|grabber| grabber.on_key(event, binds, suspended))
+    });
+    match verdict {
+        None | Some(Verdict::Pass) => false,
+        Some(Verdict::Swallow(action)) => {
             if down && (mods.logo || mods.alt) {
                 mask_modifiers();
             }
             match action {
-                Some(Action::ToggleBinds) => {
-                    toggle_suspended();
-                }
+                Some(Action::ToggleBinds) => toggle_suspended(),
                 Some(action) => send(Event::Action(action)),
                 None => {}
             }
@@ -122,6 +144,16 @@ pub fn is_suspended() -> bool {
     SUSPENDED.load(Ordering::Relaxed)
 }
 
+/// The modifiers held, not counting the event that a hook is about.
+pub fn mods() -> Mods {
+    Mods {
+        logo: is_down(VK_LWIN) || is_down(VK_RWIN),
+        alt: is_down(VK_MENU),
+        ctrl: is_down(VK_CONTROL),
+        shift: is_down(VK_SHIFT),
+    }
+}
+
 fn is_down(key: VIRTUAL_KEY) -> bool {
     // SAFETY: no preconditions. The sign bit tells whether the key is down.
     unsafe { GetAsyncKeyState(i32::from(key.0)) < 0 }
@@ -130,7 +162,7 @@ fn is_down(key: VIRTUAL_KEY) -> bool {
 /// Windows opens the Start menu, or activates the menu bar, when Super or Alt is
 /// pressed and released alone, which is how it looks once we hide the other key.
 /// Pressing a meaningless key in between prevents that.
-fn mask_modifiers() {
+pub fn mask_modifiers() {
     let key = |flags| INPUT {
         r#type: INPUT_KEYBOARD,
         Anonymous: INPUT_0 {

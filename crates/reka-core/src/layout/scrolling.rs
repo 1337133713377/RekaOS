@@ -39,8 +39,17 @@ impl Column {
         // Shares apply to the area plus one gap so that columns whose shares add up
         // to 1 exactly fill the view, gaps included.
         let share = (f64::from(ctx.area.w + ctx.gap) * self.share + 1e-6).floor() as i32 - ctx.gap;
-        let min = self.tiles.iter().map(|t| (ctx.min_size)(t.id).w).max().unwrap_or(1);
-        share.max(min).clamp(1, ctx.area.w)
+        share.max(self.min_width(ctx)).clamp(1, ctx.area.w)
+    }
+
+    fn min_width(&self, ctx: &LayoutCtx) -> i32 {
+        self.tiles.iter().map(|t| (ctx.min_size)(t.id).w).max().unwrap_or(1)
+    }
+
+    fn set_width(&mut self, width: i32, ctx: &LayoutCtx) {
+        let share = f64::from(width + ctx.gap) / f64::from(ctx.area.w + ctx.gap);
+        self.share = share.clamp(MIN_SHARE, 1.0);
+        self.maximized = false;
     }
 
     /// Adds a tile with an average weight at `index` and makes it active.
@@ -297,10 +306,26 @@ impl Scrolling {
     pub fn resize_to(&mut self, id: WindowId, old: Rect, new: Rect, ctx: &LayoutCtx) {
         let Some((c, t)) = self.find(id) else { return };
         if new.w != old.w {
-            let col = &mut self.columns[c];
-            col.share = (f64::from(new.w + ctx.gap) / f64::from(ctx.area.w + ctx.gap))
-                .clamp(MIN_SHARE, 1.0);
-            col.maximized = false;
+            match self.columns.split_at_mut(c) {
+                // By the edge between two columns: what one gets, the other one loses, and
+                // everything else stays in place.
+                ([.., other], [col, ..]) if new.x != old.x => {
+                    let total = other.width(ctx) + old.w;
+                    let least = |col: &Column| {
+                        let smallest = f64::from(ctx.area.w + ctx.gap) * MIN_SHARE;
+                        col.min_width(ctx).max(smallest.ceil() as i32 - ctx.gap).max(1)
+                    };
+                    let low = least(col).max(total - ctx.area.w);
+                    let high = (total - least(other)).min(ctx.area.w);
+                    if low <= high {
+                        let width = new.w.clamp(low, high);
+                        col.set_width(width, ctx);
+                        other.set_width(total - width, ctx);
+                    }
+                }
+                (_, [col, ..]) => col.set_width(new.w, ctx),
+                _ => {}
+            }
         }
         if new.h != old.h {
             let free = ctx.area.h - ctx.gap * (self.columns[c].tiles.len() as i32 - 1);

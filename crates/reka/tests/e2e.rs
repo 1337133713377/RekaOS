@@ -60,6 +60,12 @@ mode = "float"
 "Mod+Right" = "focus-right"
 "Mod+Shift+5" = "move-to-workspace 5"
 "Mod+F1" = "show-binds"
+"Mod+MouseLeft" = "mouse-move"
+"Mod+MouseRight" = "mouse-resize"
+"Mod+MouseMiddle" = "toggle-floating"
+"Mod+WheelUp" = "focus-workspace 1"
+"Mod+WheelDown" = "focus-workspace 5"
+"Mod+Shift+WheelUp" = "focus-left"
 "##;
 
 fn wait<T>(what: &str, mut attempt: impl FnMut() -> Option<T>) -> T {
@@ -862,6 +868,159 @@ impl Reka {
 }
 
 /// Where a part of the interface is on the screen.
+fn send_mouse(flags: MOUSE_EVENT_FLAGS, data: i32) {
+    let mi = MOUSEINPUT { dwFlags: flags, mouseData: data as u32, ..Default::default() };
+    let input = INPUT { r#type: INPUT_MOUSE, Anonymous: INPUT_0 { mi } };
+    // SAFETY: the input is fully initialized and its size is given.
+    assert_eq!(unsafe { SendInput(&[input], size_of::<INPUT>() as i32) }, 1);
+    std::thread::sleep(Duration::from_millis(20));
+}
+
+/// In several steps, like a hand.
+fn move_mouse(from: Point, to: Point) {
+    const STEPS: i32 = 10;
+    // SAFETY: no pointers involved.
+    let put = |x: i32, y: i32| unsafe { SetCursorPos(x, y) }.unwrap();
+    for step in 0..=STEPS {
+        let along = |a: i32, b: i32| a + (b - a) * step / STEPS;
+        put(along(from.x, to.x), along(from.y, to.y));
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    // Wine comes back to earlier positions, for a short time.
+    for _ in 0..3 {
+        std::thread::sleep(Duration::from_millis(50));
+        if window::cursor() != to {
+            put(to.x, to.y);
+        }
+    }
+}
+
+/// Holds keys while something else happens.
+fn holding<T>(keys: &[VIRTUAL_KEY], f: impl FnOnce() -> T) -> T {
+    let send = |key: VIRTUAL_KEY, flags| {
+        let ki = KEYBDINPUT { wVk: key, dwFlags: flags, ..Default::default() };
+        let input = INPUT { r#type: INPUT_KEYBOARD, Anonymous: INPUT_0 { ki } };
+        // SAFETY: the input is fully initialized and its size is given.
+        assert_eq!(unsafe { SendInput(&[input], size_of::<INPUT>() as i32) }, 1);
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    keys.iter().for_each(|key| send(*key, KEYBD_EVENT_FLAGS(0)));
+    let result = f();
+    keys.iter().rev().for_each(|key| send(*key, KEYEVENTF_KEYUP));
+    result
+}
+
+const LEFT_BUTTON: [MOUSE_EVENT_FLAGS; 2] = [MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP];
+const RIGHT_BUTTON: [MOUSE_EVENT_FLAGS; 2] = [MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP];
+const MIDDLE_BUTTON: [MOUSE_EVENT_FLAGS; 2] = [MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP];
+
+/// With the Windows key held, and something to check before releasing the button.
+fn drag([down, up]: [MOUSE_EVENT_FLAGS; 2], from: Point, to: Point, before_the_end: impl FnOnce()) {
+    // Before the key: Wine forgets about it when the mouse goes to another window.
+    move_mouse(from, from);
+    holding(&[VK_LWIN], || {
+        send_mouse(down, 0);
+        move_mouse(from, to);
+        before_the_end();
+        send_mouse(up, 0);
+    });
+}
+
+fn hint() -> Option<Rect> {
+    let is_hint = |id: &WindowId| window::class_name(*id) == "RekaHint" && window::is_visible(*id);
+    window::all().into_iter().find(is_hint).and_then(window::outer_rect)
+}
+
+#[test]
+fn mouse() {
+    let reka = Reka::start("mouse");
+    let a = Window::tile(1);
+    let b = Window::tile(2);
+    let (left, right) = (reka.wait_in_place(&a), reka.wait_in_place(&b));
+    reka.wait_focus(&b);
+
+    // From the middle of a tile to the right part of another one.
+    let end = Point { x: right.right() - 40, y: right.center().y };
+    drag(LEFT_BUTTON, left.center(), end, || {
+        wait_until("the place where it goes", || {
+            hint().is_some_and(|r| r.right() == right.right() && r.x == right.center().x)
+        });
+        // It is held by the same point.
+        let expected = end.x - (left.center().x - left.x);
+        wait_until("the window to follow", || (a.frame().x - expected).abs() <= 1);
+    });
+    wait_until("the tiles to swap", || reka.rect(&a) == Some(right) && reka.rect(&b) == Some(left));
+    reka.wait_in_place(&a);
+    reka.wait_in_place(&b);
+    reka.wait_focus(&a);
+    assert_eq!(hint(), None);
+
+    // By the edge between them: a is on the right now.
+    let near = Point { x: right.x + 30, y: right.center().y };
+    drag(RIGHT_BUTTON, near, Point { x: near.x + 80, y: near.y }, || {
+        wait_until("the new width", || {
+            let frame = a.frame();
+            (frame.w - (right.w - 80)).abs() <= 1 && frame.right() == right.right()
+        });
+    });
+    let (narrow, wide) = (reka.wait_in_place(&a), reka.wait_in_place(&b));
+    assert!((narrow.w - (right.w - 80)).abs() <= 1, "{narrow:?}");
+    assert!((wide.w - (left.w + 80)).abs() <= 1, "{wide:?}");
+    assert_eq!(wide.right() + GAP, narrow.x);
+
+    // Changing one's mind.
+    let before = reka.rect(&b).unwrap();
+    drag(LEFT_BUTTON, before.center(), narrow.center(), || press(&[VK_ESCAPE]));
+    reka.wait_in_place(&b);
+    assert_eq!((reka.rect(&b), reka.rect(&a)), (Some(before), Some(narrow)));
+
+    // A click does nothing by itself, except on the focus.
+    let click = |buttons: [MOUSE_EVENT_FLAGS; 2], at: Point| drag(buttons, at, at, || {});
+    click(RIGHT_BUTTON, narrow.center());
+    reka.wait_focus(&a);
+    stays("nothing moves", || reka.rect(&a) == Some(narrow));
+
+    // Out of the layout, then anywhere.
+    click(MIDDLE_BUTTON, before.center());
+    let is_floating = || reka.state(&b).unwrap()["floating"] == true;
+    wait_until("the window to float", is_floating);
+    let float = reka.wait_in_place(&b);
+    let from = Point { x: float.x + 40, y: float.y + 60 };
+    let to = Point { x: from.x + 90, y: from.y + 50 };
+    drag(LEFT_BUTTON, from, to, || {});
+    let moved = float.offset(90, 50);
+    wait_until("the window to move", || reka.rect(&b) == Some(moved));
+    reka.wait_in_place(&b);
+    // By its corner.
+    let from = Point { x: moved.right() - 20, y: moved.bottom() - 20 };
+    drag(RIGHT_BUTTON, from, Point { x: from.x + 60, y: from.y - 40 }, || {});
+    let resized = Rect { w: moved.w + 60, h: moved.h - 40, ..moved };
+    wait_until("the other size", || reka.rect(&b) == Some(resized));
+    reka.wait_in_place(&b);
+
+    // The wheel, and nothing but the wheel once the key is released.
+    let turn = |amount: i32| send_mouse(MOUSEEVENTF_WHEEL, amount);
+    holding(&[VK_LWIN], || turn(-120));
+    wait_until("the other workspace", || reka.workspace() == 5);
+    reka.wait_hidden(&a);
+    turn(120);
+    stays("the wheel is for applications", || reka.workspace() == 5);
+    // With a window in hand.
+    holding(&[VK_LWIN], || turn(120));
+    wait_until("the first workspace", || reka.workspace() == 1);
+    reka.wait_in_place(&b);
+    let from = resized.center();
+    drag(LEFT_BUTTON, from, Point { x: from.x + 30, y: from.y }, || {
+        holding(&[VK_LWIN], || turn(-120));
+        wait_until("the other workspace", || reka.workspace() == 5);
+        reka.wait_hidden(&a);
+    });
+    wait_until("the window to stay there", || reka.state(&b).unwrap()["workspace"] == 5);
+    reka.wait_in_place(&b);
+    reka.wait_focus(&b);
+    reka.quit();
+}
+
 fn rect(part: &Value) -> Rect {
     serde_json::from_value(part["rect"].clone()).unwrap()
 }
@@ -1218,6 +1377,25 @@ fn several_monitors() {
         reka.state(&f).is_some_and(|s| s["workspace"] == 2)
     });
     assert_eq!(reka.workspace(), 2);
+
+    // The mouse takes tiles there too, and the wheel acts on its own monitor.
+    let there = Point { x: other_work.center().x, y: other_work.bottom() - 60 };
+    drag(LEFT_BUTTON, d.frame().center(), there, || {});
+    wait_until("the tile to change workspace", || {
+        reka.state(&d).is_some_and(|s| s["workspace"] == 2)
+    });
+    assert!(other_work.contains_rect(&reka.wait_in_place(&d)));
+    let here = Point { x: main_work.center().x, y: main_work.center().y };
+    drag(LEFT_BUTTON, d.frame().center(), here, || {});
+    assert!(main_work.contains_rect(&reka.wait_in_place(&d)));
+    let home = reka.state(&d).unwrap()["workspace"].clone();
+    let free = Point { x: main_work.right() - 5, y: main_work.bottom() - 2 };
+    reka.run(&format!("focus-monitor-{toward}"));
+    move_mouse(free, free);
+    holding(&[VK_LWIN], || send_mouse(MOUSEEVENTF_WHEEL, -120));
+    wait_until("the wheel to act there", || reka.workspace() == 5);
+    reka.wait_hidden(&d);
+    reka.run(&format!("focus-workspace {home}"));
 
     // Fullscreen covers one monitor, and only its bar goes away.
     reka.run(&format!("focus-monitor-{back}"));

@@ -20,7 +20,7 @@ pub mod window;
 use std::sync::mpsc::Sender;
 use std::sync::OnceLock;
 
-use reka_core::{Action, WindowId};
+use reka_core::{Action, Point, WindowId};
 
 /// Everything the window manager thread reacts to.
 #[derive(Debug)]
@@ -31,6 +31,16 @@ pub enum Event {
     /// The taskbar was recreated, so Explorer restarted.
     ExplorerRestarted,
     Action(Action),
+    /// The same with a button or the wheel of the mouse, there.
+    Mouse {
+        action: Action,
+        at: Point,
+        wheel: bool,
+    },
+    /// The button that holds a window was released, or the user changed their mind.
+    Release {
+        canceled: bool,
+    },
     /// The mouse entered another window.
     MouseOver(WindowId),
     /// A panel of ours has no use for the focus anymore.

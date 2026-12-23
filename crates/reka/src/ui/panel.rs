@@ -30,6 +30,8 @@ pub enum Kind {
     Bar,
     /// Among normal windows, which get the clicks through it.
     Border,
+    /// Above everything, and clicks go through it.
+    Hint,
 }
 
 pub struct Panel {
@@ -46,6 +48,9 @@ impl Panel {
             Kind::Focusable => (WS_EX_TOPMOST, CLASS),
             Kind::Bar => (WS_EX_TOPMOST | WS_EX_NOACTIVATE, CLASS),
             Kind::Border => (WS_EX_TRANSPARENT | WS_EX_NOACTIVATE, borders::CLASS),
+            Kind::Hint => {
+                (WS_EX_TOPMOST | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE, borders::HINT_CLASS)
+            }
         };
         // SAFETY: the class is registered. The window is destroyed on drop.
         let hwnd = unsafe {

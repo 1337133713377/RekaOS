@@ -1,9 +1,11 @@
 use proptest::prelude::*;
 
 use super::*;
+use crate::geometry::Edges;
 
 const LEFT: Rect = Rect::new(0, 0, 1000, 600);
 const RIGHT: Rect = Rect::new(1000, 0, 1000, 600);
+const SMALL: Size = Size { w: 1, h: 1 };
 
 fn monitor(id: &str, bounds: Rect) -> MonitorInfo {
     MonitorInfo {
@@ -500,6 +502,107 @@ fn dragging() {
 }
 
 #[test]
+fn drop_hints_tell_where_tiles_go() {
+    let mut wm = wm(two_monitors());
+    for n in 1..=3 {
+        open(&mut wm, n);
+    }
+    run(&mut wm, "set-layout dwindle");
+    let target = place(&mut wm, 1).rect;
+    let edge = Point { x: target.x + 10, y: target.center().y };
+    let hint = wm.drop_hint(id(3), edge).unwrap();
+    assert_eq!(hint, target.half(Direction::Left));
+    let before = place(&mut wm, 3).rect;
+    wm.drag_end(id(3), before, before.offset(-300, 20), edge);
+    check(&mut wm);
+    // Up to the gap between the two.
+    let after = place(&mut wm, 3).rect;
+    assert!(hint.contains_rect(&after) && hint.w - after.w <= 10, "{hint:?} {after:?}");
+
+    // Nowhere to go: over itself, or between tiles.
+    assert_eq!(wm.drop_hint(id(3), after.center()), None);
+    assert_eq!(wm.drop_hint(id(3), Point { x: 2, y: 2 }), None);
+    // An empty monitor, entirely.
+    let hint = wm.drop_hint(id(3), RIGHT.center()).unwrap();
+    assert_eq!(hint, Rect::new(1010, 10, 980, 540));
+    run(&mut wm, "toggle-floating");
+    assert_eq!(wm.drop_hint(id(3), RIGHT.center()), None);
+}
+
+#[test]
+fn edges_follow_the_mouse() {
+    let mut wm = single();
+    for n in 1..=3 {
+        open(&mut wm, n);
+    }
+    run(&mut wm, "set-layout dwindle");
+    // 1 is on the left, 2 above 3 on the right. By the corner between the three.
+    let (before, start) = (place(&mut wm, 3).rect, wm.layout_of(id(3)).unwrap());
+    let edges = Edges::near(&before, Point { x: before.x + 5, y: before.y + 5 });
+    // Out of reach, then back: only the last position counts.
+    for (dx, dy) in [(-20, 10), (-2000, 900), (-100, -50)] {
+        let after = edges.pull(&before, dx, dy, wm.min_size(id(3)));
+        assert!(wm.resize_from(id(3), &start, before, after));
+        check(&mut wm);
+    }
+    let after = place(&mut wm, 3).rect;
+    assert!((after.x - (before.x - 100)).abs() <= 1, "{before:?} {after:?}");
+    assert!((after.y - (before.y - 50)).abs() <= 1, "{before:?} {after:?}");
+    assert_eq!((after.right(), after.bottom()), (before.right(), before.bottom()));
+
+    // Between two columns, what one gets the other one loses.
+    run(&mut wm, "set-layout scrolling, focus-column-last");
+    let other = place(&mut wm, 2).rect;
+    let (before, start) = (place(&mut wm, 3).rect, wm.layout_of(id(3)).unwrap());
+    for dx in [120, -2000] {
+        let after = Edges { left: true, ..Edges::default() }.pull(&before, dx, 0, SMALL);
+        assert!(wm.resize_from(id(3), &start, before, after));
+        check(&mut wm);
+        let (now, neighbor) = (place(&mut wm, 3).rect, place(&mut wm, 2).rect);
+        assert!((neighbor.right() + 10 - now.x).abs() <= 1, "{neighbor:?} {now:?}");
+        assert!((now.right() - before.right()).abs() <= 1, "{before:?} {now:?}");
+        assert!((neighbor.w + now.w - other.w - before.w).abs() <= 1);
+    }
+    assert!(wm.resize_from(
+        id(3),
+        &start,
+        before,
+        Rect::new(before.x - 80, 10, before.w + 80, before.h)
+    ));
+    check(&mut wm);
+    let after = place(&mut wm, 3).rect;
+    assert!((after.w - before.w - 80).abs() <= 1);
+    assert_eq!(after.right(), before.right());
+
+    // Something opened meanwhile: the layout is another one.
+    open(&mut wm, 4);
+    assert!(!wm.resize_from(id(3), &start, before, before));
+    run(&mut wm, "toggle-floating");
+    assert!(wm.layout_of(id(4)).is_none());
+}
+
+#[test]
+fn floating_windows_land_on_the_workspace_under_them() {
+    let mut wm = single();
+    open_floating(&mut wm, 1);
+    // The user went somewhere else while holding it.
+    run(&mut wm, "focus-workspace 5");
+    wm.float_dropped(id(1), Rect::new(100, 100, 300, 200));
+    check(&mut wm);
+    assert_eq!((workspace_of(&wm, 1), wm.focused_window()), (5, Some(id(1))));
+    assert_eq!(place(&mut wm, 1).rect, Rect::new(100, 100, 300, 200));
+}
+
+#[test]
+fn the_wheel_acts_on_the_monitor_under_the_mouse() {
+    let mut wm = wm(two_monitors());
+    wm.focus_monitor_at(RIGHT.center());
+    assert_eq!(wm.focused_workspace(), 2);
+    wm.focus_monitor_at(RIGHT.center());
+    assert_eq!(wm.focused_workspace(), 2);
+}
+
+#[test]
 fn work_area_changes_reflow() {
     let mut wm = single();
     open(&mut wm, 1);
@@ -526,13 +629,34 @@ fn snapshot_describes_the_state() {
 
 #[derive(Clone, Debug)]
 enum Op {
-    Open { id: i64, floating: bool, focus: bool, workspace: Option<u8>, min: i32 },
+    Open {
+        id: i64,
+        floating: bool,
+        focus: bool,
+        workspace: Option<u8>,
+        min: i32,
+    },
     Close(i64),
     Focus(i64),
     Minimize(i64),
     Unminimize(i64),
     SelfFullscreen(i64, Option<bool>),
-    Drag { id: i64, dx: i32, dy: i32, dw: i32, x: i32, y: i32 },
+    Drag {
+        id: i64,
+        dx: i32,
+        dy: i32,
+        dw: i32,
+        x: i32,
+        y: i32,
+    },
+    /// From the closest edges to a point, given in thousandths of the window.
+    Pull {
+        id: i64,
+        dx: i32,
+        dy: i32,
+        x: i32,
+        y: i32,
+    },
     Monitors(u8),
     Act(Action),
 }
@@ -560,6 +684,8 @@ fn op() -> impl Strategy<Value = Op> {
         1 => id.clone().prop_map(Op::Minimize),
         1 => id.clone().prop_map(Op::Unminimize),
         1 => (id.clone(), any::<Option<bool>>()).prop_map(|(id, s)| Op::SelfFullscreen(id, s)),
+        2 => (id.clone(), -900i32..900, -500i32..500, 0..1000i32, 0..1000i32)
+            .prop_map(|(id, dx, dy, x, y)| Op::Pull { id, dx, dy, x, y }),
         2 => (id, -900i32..900, -500i32..500, prop_oneof![Just(0), -300i32..300], -100i32..2200, -100i32..800)
             .prop_map(|(id, dx, dy, dw, x, y)| Op::Drag { id, dx, dy, dw, x, y }),
         1 => (0u8..8).prop_map(Op::Monitors),
@@ -613,6 +739,23 @@ proptest! {
                             } else {
                                 wm.drag_end(p.id, r, after, Point { x, y });
                             }
+                        }
+                    }
+                }
+                Op::Pull { id: n, dx, dy, x, y } => {
+                    if let Some(p) = wm.arrange().into_iter().find(|p| p.id == id(n)) {
+                        let r = p.rect;
+                        let from = Point { x: r.x + r.w * x / 1000, y: r.y + r.h * y / 1000 };
+                        let after = Edges::near(&r, from).pull(&r, dx, dy, wm.min_size(p.id));
+                        if let Some(start) = wm.layout_of(p.id) {
+                            prop_assert!(wm.resize_from(p.id, &start, r, after));
+                            check(&mut wm);
+                            // Always from the same place.
+                            let once = wm.arrange();
+                            prop_assert!(wm.resize_from(p.id, &start, r, after));
+                            prop_assert_eq!(once, wm.arrange());
+                        } else if p.floating {
+                            wm.float_dropped(p.id, after);
                         }
                     }
                 }

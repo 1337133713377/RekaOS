@@ -10,8 +10,8 @@ Un gestionnaire de fenêtres en tuiles pour Windows 10 et 11, dans l'esprit de
 - **Workspaces** numérotés et dynamiques, répartis sur les écrans. Débrancher un écran
   déplace les siens, le rebrancher les lui rend.
 - **Clavier d'abord**, avec la touche Windows. Fonctionne en AZERTY.
-- **Souris** : glisser une fenêtre la réinsère où on la lâche, tirer un bord
-  redimensionne la colonne ou la découpe. Focus au survol en option.
+- **Souris** : `Win` + clic déplace ou redimensionne une fenêtre depuis n'importe où, en
+  montrant où elle ira. `Win` + molette change de workspace. Focus au survol en option.
 - **Barre d'état** en haut de chaque écran, comme Waybar : workspaces, titre, musique avec
   ses boutons, processeur, mémoire, réseau, volume, batterie, heure.
 - **Bordures** de l'épaisseur voulue, arrondies et en dégradé, y compris sur Windows 10.
@@ -62,8 +62,19 @@ modifier la configuration, de suspendre les raccourcis et de lancer Reka avec Wi
 | `Win+Page suivante` / `précédente` | workspace suivant / précédent |
 | `Win+Retour arrière` | dernier workspace visité |
 | `Win+Ctrl+Maj+flèches` | envoyer la fenêtre sur un autre écran |
+| `Win+M` | lecteur de musique |
 | `Win+B` | masquer ou afficher la barre |
 | `Win+Échap` | suspendre les raccourcis (jeux), refaire pour les réactiver |
+
+Et à la souris, le pointeur n'importe où sur une fenêtre :
+
+| Souris | Action |
+| --- | --- |
+| `Win` + clic gauche | la déplacer, sur un autre écran ou, avec la molette, un autre workspace |
+| `Win` + clic droit | la redimensionner par les bords les plus proches ; `Échap` annule |
+| `Win` + clic molette | la rendre flottante, ou la remettre en tuile |
+| `Win` + molette | changer de workspace |
+| `Win+Maj` + molette | changer de colonne |
 
 Les raccourcis Windows les plus utiles sont laissés libres : `Win+E`, `R`, `V`, `D`, `I`,
 `S`, `X`, `L`, `Tab`, `Espace`, `Maj+S`…

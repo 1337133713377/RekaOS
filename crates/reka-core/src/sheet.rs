@@ -5,7 +5,7 @@ use std::ops::Range;
 
 use crate::action::{split_command, Action, MAX_WORKSPACE};
 use crate::geometry::Direction;
-use crate::keys::{Binds, KeyCombo, Mods};
+use crate::keys::{is_wheel, Binds, KeyCombo, Mods, WHEEL_DOWN, WHEEL_LEFT, WHEEL_RIGHT, WHEEL_UP};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Section {
@@ -113,6 +113,8 @@ fn families(binds: &Binds) -> Vec<Family> {
         many(WINDOWS, vec![ConsumeOrExpelLeft, ConsumeOrExpelRight], "Empiler, ou désempiler"),
         one(WINDOWS, ToggleFloating),
         one(WINDOWS, ToggleFullscreen),
+        many(WINDOWS, vec![MouseMove], "Déplacer la fenêtre sous la souris"),
+        many(WINDOWS, vec![MouseResize], "La redimensionner"),
         many(WINDOWS, directions(MoveToMonitor), "Envoyer sur un autre écran"),
         many(FOCUS, directions(Focus), "Changer de fenêtre"),
         many(FOCUS, vec![FocusColumnFirst, FocusColumnLast], "Première, dernière colonne"),
@@ -193,6 +195,9 @@ fn merge(combos: &[KeyCombo], character: &dyn Fn(u8) -> Option<char>) -> String 
     if combos.len() == 4 && combos.iter().all(|c| is_arrow(c.vk)) {
         return "Flèches".into();
     }
+    if combos.len() > 1 && combos.iter().all(|c| is_wheel(c.vk)) {
+        return "Molette".into();
+    }
     match combos {
         [] => String::new(),
         [first, .., last] if combos.len() > 4 => format!("{} … {}", name(first), name(last)),
@@ -203,6 +208,15 @@ fn merge(combos: &[KeyCombo], character: &dyn Fn(u8) -> Option<char>) -> String 
 /// What is written on the key.
 fn key_name(vk: u8, character: &dyn Fn(u8) -> Option<char>) -> String {
     let name = match vk {
+        0x01 => "Clic gauche",
+        0x02 => "Clic droit",
+        0x04 => "Clic molette",
+        0x05 => "Bouton précédent",
+        0x06 => "Bouton suivant",
+        WHEEL_UP => "Molette ↑",
+        WHEEL_DOWN => "Molette ↓",
+        WHEEL_LEFT => "Molette ←",
+        WHEEL_RIGHT => "Molette →",
         0x08 => "Retour arrière",
         0x09 => "Tab",
         0x0D => "Entrée",

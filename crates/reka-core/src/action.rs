@@ -34,6 +34,9 @@ pub enum Action {
     ToggleFloating,
     ToggleFullscreen,
     CloseWindow,
+    // For as long as a button of the mouse is held
+    MouseMove,
+    MouseResize,
     // Workspaces
     FocusWorkspace(u8),
     FocusWorkspaceNext,
@@ -115,6 +118,16 @@ const SIMPLE: &[(&str, Action, &str)] = &[
     ("toggle-floating", Action::ToggleFloating, "fenêtre flottante ou en tuile"),
     ("toggle-fullscreen", Action::ToggleFullscreen, "plein écran"),
     ("close-window", Action::CloseWindow, "fermer la fenêtre"),
+    (
+        "mouse-move",
+        Action::MouseMove,
+        "déplacer la fenêtre sous la souris (avec un bouton de souris)",
+    ),
+    (
+        "mouse-resize",
+        Action::MouseResize,
+        "redimensionner la fenêtre sous la souris (avec un bouton de souris)",
+    ),
     ("focus-workspace-next", Action::FocusWorkspaceNext, "workspace suivant de cet écran"),
     ("focus-workspace-prev", Action::FocusWorkspacePrev, "workspace précédent de cet écran"),
     ("focus-workspace-last", Action::FocusWorkspaceLast, "dernier workspace visité"),
@@ -168,6 +181,34 @@ impl Action {
     /// What it does, in a few words. Empty for the actions that take a parameter.
     pub fn description(&self) -> &'static str {
         SIMPLE.iter().find(|(_, action, _)| action == self).map_or("", |(.., help)| help)
+    }
+
+    /// Whether it lasts as long as a button of the mouse is held.
+    pub fn needs_mouse(&self) -> bool {
+        matches!(self, Self::MouseMove | Self::MouseResize)
+    }
+
+    /// Whether it is about the focused window.
+    pub fn needs_window(&self) -> bool {
+        matches!(
+            self,
+            Self::Move(_)
+                | Self::ConsumeOrExpelLeft
+                | Self::ConsumeOrExpelRight
+                | Self::MoveToMonitor(_)
+                | Self::CycleWidth
+                | Self::MaximizeColumn
+                | Self::ResizeWidth(_)
+                | Self::ResizeHeight(_)
+                | Self::ToggleSplit
+                | Self::ToggleFloating
+                | Self::ToggleFullscreen
+                | Self::CloseWindow
+                | Self::MouseMove
+                | Self::MouseResize
+                | Self::MoveToWorkspace(_)
+                | Self::MoveToWorkspaceSilent(_)
+        )
     }
 
     /// Whether holding the key down should repeat the action.

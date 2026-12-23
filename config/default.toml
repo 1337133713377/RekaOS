@@ -141,6 +141,8 @@ mode = "ignore"
 "Mod+Down" = "focus-down"
 "Mod+Home" = "focus-column-first"
 "Mod+End" = "focus-column-last"
+"Mod+Shift+WheelUp" = "focus-left"
+"Mod+Shift+WheelDown" = "focus-right"
 
 # Déplacer
 "Mod+Shift+Left" = "move-left"
@@ -157,6 +159,11 @@ mode = "ignore"
 "Mod+Ctrl+Up" = "resize-height -5%"
 "Mod+Ctrl+Down" = "resize-height +5%"
 "Mod+C" = "cycle-width"
+
+# À la souris, sans viser la barre de titre ni un bord
+"Mod+MouseLeft" = "mouse-move"
+"Mod+MouseRight" = "mouse-resize"
+"Mod+MouseMiddle" = "toggle-floating"
 
 # État et disposition
 "Mod+F" = "maximize-column"
@@ -175,6 +182,8 @@ mode = "ignore"
 # Workspaces
 "Mod+PageDown" = "focus-workspace-next"
 "Mod+PageUp" = "focus-workspace-prev"
+"Mod+WheelDown" = "focus-workspace-next"
+"Mod+WheelUp" = "focus-workspace-prev"
 "Mod+Backspace" = "focus-workspace-last"
 "Mod+1" = "focus-workspace 1"
 "Mod+2" = "focus-workspace 2"

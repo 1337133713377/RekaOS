@@ -3,14 +3,14 @@
 //!
 //! Each one is made of four thin windows of ours, right above the one they go around.
 //! They live on their own thread, which moves them all in the same step, and ignores the
-//! mouse.
+//! mouse. It also shows where the window that the mouse holds would go.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
-use reka_core::config::Paint;
+use reka_core::config::{Color, Paint};
 use reka_core::ring::{Ring, OVERLAP};
 use reka_core::{Rect, WindowId};
 use windows::core::{w, Error, Result, PCWSTR};
@@ -25,6 +25,7 @@ use super::wait;
 use crate::window;
 
 pub const CLASS: PCWSTR = w!("RekaBorder");
+pub const HINT_CLASS: PCWSTR = w!("RekaHint");
 
 /// When to check the order of the windows again after it may have changed: applications
 /// take some time to come to the front.
@@ -50,15 +51,26 @@ impl Border {
     }
 }
 
+/// The place that a window would take.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Hint {
+    pub rect: Rect,
+    pub radius: i32,
+    /// Thickness of its outline.
+    pub width: i32,
+    pub tint: Color,
+}
+
 struct Wanted {
     borders: Vec<Border>,
+    hint: Option<Hint>,
     /// Windows may have changed places.
     restack: bool,
     quit: bool,
 }
 
 static WANTED: Mutex<Wanted> =
-    Mutex::new(Wanted { borders: Vec::new(), restack: false, quit: false });
+    Mutex::new(Wanted { borders: Vec::new(), hint: None, restack: false, quit: false });
 /// The thread that owns the windows, or 0.
 static THREAD: AtomicU32 = AtomicU32::new(0);
 
@@ -96,6 +108,18 @@ pub fn show(borders: Vec<Border>) {
     wake();
 }
 
+/// Shows this one only, or none. Never waits.
+pub fn hint(hint: Option<Hint>) {
+    {
+        let mut wanted = wanted();
+        if wanted.hint == hint {
+            return;
+        }
+        wanted.hint = hint;
+    }
+    wake();
+}
+
 /// To call when windows may have changed places in front of each other.
 pub fn restack() {
     {
@@ -120,13 +144,15 @@ fn run() {
     // program. Peeking creates the message queue, before anyone posts to it.
     unsafe {
         let _ = PeekMessageW(&mut message, None, 0, 0, PM_NOREMOVE);
-        let class = WNDCLASSW {
-            lpfnWndProc: Some(on_message),
-            hInstance: GetModuleHandleW(None).unwrap_or_default().into(),
-            lpszClassName: CLASS,
-            ..Default::default()
-        };
-        RegisterClassW(&class);
+        for name in [CLASS, HINT_CLASS] {
+            let class = WNDCLASSW {
+                lpfnWndProc: Some(on_message),
+                hInstance: GetModuleHandleW(None).unwrap_or_default().into(),
+                lpszClassName: name,
+                ..Default::default()
+            };
+            RegisterClassW(&class);
+        }
         THREAD.store(GetCurrentThreadId(), Ordering::Release);
     }
     let mut borders = Borders::default();
@@ -161,6 +187,8 @@ struct Borders {
     canvas: Option<Canvas>,
     borders: HashMap<WindowId, Strips>,
     spare: Vec<Strips>,
+    hint: Option<Panel>,
+    hinted: Option<Hint>,
     /// When to check the order of the windows, the soonest first.
     checks: Vec<Instant>,
     failed: bool,
@@ -169,15 +197,15 @@ struct Borders {
 impl Borders {
     /// Makes the windows match what is wanted. Returns false to stop.
     fn refresh(&mut self) -> bool {
-        let (wanted, restack) = {
+        let (wanted, hint, restack) = {
             let mut wanted = wanted();
             if wanted.quit {
                 return false;
             }
-            (wanted.borders.clone(), std::mem::take(&mut wanted.restack))
+            (wanted.borders.clone(), wanted.hint, std::mem::take(&mut wanted.restack))
         };
         self.remove_others(&wanted);
-        match self.draw(&wanted) {
+        match self.draw(&wanted).and_then(|()| self.draw_hint(hint)) {
             Ok(()) => self.failed = false,
             Err(e) => {
                 // Start from scratch next time.
@@ -233,11 +261,41 @@ impl Borders {
         move_together(&moves)
     }
 
+    /// To put back afterwards, unless something fails.
+    fn take_canvas(&mut self) -> Result<Canvas> {
+        self.canvas.take().map_or_else(Canvas::new, Ok)
+    }
+
+    fn draw_hint(&mut self, wanted: Option<Hint>) -> Result<()> {
+        if wanted == self.hinted {
+            return Ok(());
+        }
+        self.hinted = None;
+        if let Some(hint) = wanted.filter(|hint| !is_empty(hint.rect)) {
+            let canvas = self.take_canvas()?;
+            let mut panel = match self.hint.take() {
+                Some(panel) => panel,
+                None => Panel::new(Kind::Hint)?,
+            };
+            let area = Area::new(0.0, 0.0, hint.rect.w as f32, hint.rect.h as f32);
+            let (radius, width) = (hint.radius as f32, hint.width as f32);
+            panel.paint(&canvas, hint.rect, 1.0, Default::default(), |canvas| {
+                canvas.fill(area, radius, hint.tint.alpha(70));
+                canvas.outline(area, radius, width, hint.tint.alpha(230));
+                Ok(())
+            })?;
+            panel.set_visible(true);
+            self.hint = Some(panel);
+            self.canvas = Some(canvas);
+        } else if let Some(panel) = &mut self.hint {
+            panel.set_visible(false);
+        }
+        self.hinted = wanted;
+        Ok(())
+    }
+
     fn draw_one(&mut self, border: &Border) -> Result<()> {
-        let canvas = match self.canvas.take() {
-            Some(canvas) => canvas,
-            None => Canvas::new()?,
-        };
+        let canvas = self.take_canvas()?;
         let is_new = !self.borders.contains_key(&border.window);
         if is_new {
             let strips = match self.spare.pop() {

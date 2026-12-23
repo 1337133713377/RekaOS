@@ -97,11 +97,74 @@ impl Rect {
         Rect::new(x, y, size.w, size.h).fit_into(&self.inset(gap))
     }
 
+    pub const fn offset(&self, dx: i32, dy: i32) -> Rect {
+        Rect::new(self.x + dx, self.y + dy, self.w, self.h)
+    }
+
+    /// The half on one side.
+    pub const fn half(&self, side: Direction) -> Rect {
+        let Rect { x, y, w, h } = *self;
+        match side {
+            Direction::Left => Rect::new(x, y, w / 2, h),
+            Direction::Right => Rect::new(x + w / 2, y, w - w / 2, h),
+            Direction::Up => Rect::new(x, y, w, h / 2),
+            Direction::Down => Rect::new(x, y + h / 2, w, h - h / 2),
+        }
+    }
+
+    /// What both have in common, if anything.
+    pub fn intersection(&self, o: &Rect) -> Option<Rect> {
+        let (x, y) = (self.x.max(o.x), self.y.max(o.y));
+        let (right, bottom) = (self.right().min(o.right()), self.bottom().min(o.bottom()));
+        self.intersects(o).then(|| Rect::new(x, y, right - x, bottom - y))
+    }
+
     /// Squared distance from a point to the closest pixel of the rectangle.
     pub fn distance_sq(&self, p: Point) -> i64 {
         let dx = i64::from((self.x - p.x).max(p.x - (self.right() - 1)).max(0));
         let dy = i64::from((self.y - p.y).max(p.y - (self.bottom() - 1)).max(0));
         dx * dx + dy * dy
+    }
+}
+
+/// The edges of a rectangle that follow the mouse. Never two opposite ones.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Edges {
+    pub left: bool,
+    pub right: bool,
+    pub top: bool,
+    pub bottom: bool,
+}
+
+impl Edges {
+    /// The closest to a point: two in the corners, only one in the middle of a side.
+    pub fn near(rect: &Rect, p: Point) -> Self {
+        let third = |at: i32, length: i32| (3 * at / length.max(1)).clamp(0, 2);
+        let (column, row) = (third(p.x - rect.x, rect.w), third(p.y - rect.y, rect.h));
+        if (column, row) == (1, 1) {
+            let Point { x, y } = rect.center();
+            return Self { left: p.x < x, right: p.x >= x, top: p.y < y, bottom: p.y >= y };
+        }
+        Self { left: column == 0, right: column == 2, top: row == 0, bottom: row == 2 }
+    }
+
+    /// The rectangle once they moved, not smaller than `least`.
+    pub fn pull(self, rect: &Rect, dx: i32, dy: i32, least: Size) -> Rect {
+        // Position and length on one axis.
+        let pull = |(at, length): (i32, i32), (start, end): (bool, bool), by: i32, least: i32| {
+            let least = least.clamp(1, length.max(1));
+            if start {
+                let by = by.min(length - least);
+                (at + by, length - by)
+            } else if end {
+                (at, (length + by).max(least))
+            } else {
+                (at, length)
+            }
+        };
+        let (x, w) = pull((rect.x, rect.w), (self.left, self.right), dx, least.w);
+        let (y, h) = pull((rect.y, rect.h), (self.top, self.bottom), dy, least.h);
+        Rect::new(x, y, w, h)
     }
 }
 
@@ -218,6 +281,39 @@ pub fn split_lengths(total: i32, weights: &[f64], mins: &[i32]) -> Vec<i32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn edges_under_the_mouse() {
+        let r = Rect::new(100, 100, 300, 300);
+        let near = |x, y| Edges::near(&r, Point { x: 100 + x, y: 100 + y });
+        let none = Edges::default();
+        assert_eq!(near(10, 10), Edges { left: true, top: true, ..none });
+        assert_eq!(near(150, 290), Edges { bottom: true, ..none });
+        assert_eq!(near(250, 150), Edges { right: true, ..none });
+        // In the very middle, a corner anyway.
+        assert_eq!(near(160, 140), Edges { right: true, top: true, ..none });
+
+        let least = Size { w: 50, h: 50 };
+        assert_eq!(near(10, 10).pull(&r, -20, 30, least), Rect::new(80, 130, 320, 270));
+        assert_eq!(near(290, 290).pull(&r, -20, 30, least), Rect::new(100, 100, 280, 330));
+        assert_eq!(near(150, 290).pull(&r, -20, 30, least), Rect::new(100, 100, 300, 330));
+        // Down to the smallest size, against the edge that does not move.
+        assert_eq!(near(10, 10).pull(&r, 900, 900, least), Rect::new(350, 350, 50, 50));
+        assert_eq!(near(290, 290).pull(&r, -900, -900, least), Rect::new(100, 100, 50, 50));
+        // Unless it is even smaller already.
+        let small = Rect::new(0, 0, 20, 20);
+        assert_eq!(near(290, 290).pull(&small, -900, 5, least), Rect::new(0, 0, 20, 25));
+    }
+
+    #[test]
+    fn halves_and_intersections() {
+        let r = Rect::new(10, 20, 101, 51);
+        assert_eq!(r.half(Direction::Left).right(), r.half(Direction::Right).x);
+        assert_eq!(r.half(Direction::Up).bottom(), r.half(Direction::Down).y);
+        assert_eq!(r.half(Direction::Left).union(&r.half(Direction::Right)), r);
+        assert_eq!(r.intersection(&Rect::new(50, 0, 500, 30)), Some(Rect::new(50, 20, 61, 10)));
+        assert_eq!(r.intersection(&Rect::new(111, 0, 500, 30)), None);
+    }
 
     #[test]
     fn popups_open_next_to_their_anchor() {

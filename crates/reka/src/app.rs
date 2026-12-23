@@ -46,6 +46,10 @@ use crate::ui::{Overlay, Spot};
 use crate::window::{self, Class, Margins};
 use crate::{keyboard, monitors, mouse, ui, Event, WindowEvent};
 
+mod grab;
+
+use grab::{Asked, Grab};
+
 /// Time given to applications to act on a position change.
 const SETTLE: Duration = Duration::from_millis(100);
 /// How long a cloaking change may take to be reported.
@@ -90,6 +94,8 @@ struct Managed {
     attempts: u8,
     /// Position the application insists on, despite our attempts.
     accepted: Option<Rect>,
+    /// To give applications time while the mouse resizes them.
+    asked: Option<Asked>,
     /// The line that the system draws around it.
     border: Option<u32>,
     square: bool,
@@ -127,8 +133,11 @@ pub struct App {
     refocus: bool,
     /// Focused window at the time floating windows were last raised.
     raised_for: Option<WindowId>,
-    /// Window being moved or resized with the mouse, and its initial frame.
+    /// Window that something else than us is moving or resizing, or that the mouse holds,
+    /// and its initial frame.
     drag: Option<(WindowId, Rect)>,
+    /// The window that the mouse holds, thanks to a binding.
+    grab: Option<Grab>,
     jump: Option<(WindowId, Instant)>,
     displays_due: Option<Instant>,
     /// The foreground window was changing: when to look again, after how long.
@@ -182,6 +191,7 @@ impl App {
             refocus: false,
             raised_for: None,
             drag: None,
+            grab: None,
             jump: None,
             displays_due: None,
             foreground_due: None,
@@ -208,7 +218,7 @@ impl App {
             self.toggle_panel(Overlay::Sheet);
         }
         while !self.quit {
-            let first = if self.animator.is_idle() {
+            let first = if self.is_still() {
                 self.events.recv_timeout(self.time_to_next_deadline()).ok()
             } else {
                 self.events.try_recv().ok()
@@ -221,6 +231,7 @@ impl App {
                 self.bar_due = true;
             }
             self.run_timers();
+            self.follow_mouse();
             if self.dirty {
                 self.sync();
             }
@@ -230,11 +241,17 @@ impl App {
             if std::mem::take(&mut self.bar_due) {
                 self.publish_bar();
             }
-            if !self.animator.is_idle() {
+            if !self.is_still() {
                 self.animate();
+                wait_for_frame();
             }
         }
         self.shut_down();
+    }
+
+    /// Whether nothing moves from one frame to the next.
+    fn is_still(&self) -> bool {
+        self.animator.is_idle() && self.grab.is_none()
     }
 
     fn shut_down(mut self) {
@@ -254,7 +271,7 @@ impl App {
 
     fn configure(&mut self) {
         keyboard::set_binds(self.config.binds.clone());
-        mouse::set_enabled(self.config.behavior.focus_follows_mouse);
+        mouse::set_followed(self.config.behavior.focus_follows_mouse);
         self.animator.duration = self.config.animations.duration();
         self.animator.curve = self.config.animations.curve;
         self.wm.set_options(self.config.tiling());
@@ -293,6 +310,8 @@ impl App {
             Event::DisplaysChanged => self.displays_due = Some(Instant::now() + DISPLAY_DELAY),
             Event::ExplorerRestarted => self.on_explorer_restarted(),
             Event::Action(action) => self.act(&action),
+            Event::Mouse { action, at, wheel } => self.on_mouse(&action, at, wheel),
+            Event::Release { canceled } => self.release(canceled),
             Event::MouseOver(id) => self.on_mouse_over(id),
             Event::PanelClosed => {
                 // Unless the user already went somewhere else, including another panel.
@@ -338,7 +357,7 @@ impl App {
             WindowEvent::Vanished if self.is_gone(id) => self.unmanage(id),
             WindowEvent::Minimized if window::is_minimized(id) => self.on_minimized(id),
             WindowEvent::Appeared => self.on_restored(id),
-            WindowEvent::DragStart if self.is_shown(id) => {
+            WindowEvent::DragStart if self.is_shown(id) && !self.is_held(id) => {
                 if let Some(frame) = window::frame_rect(id) {
                     self.animator.cancel(id);
                     self.drag = Some((id, frame));
@@ -426,6 +445,9 @@ impl App {
     }
 
     fn on_drag_end(&mut self, id: WindowId) {
+        if self.grab.is_some() {
+            return; // The mouse is still holding a window.
+        }
         let Some((dragged, before)) = self.drag.take() else { return };
         let (Some(after), true) = (window::frame_rect(id), dragged == id) else { return };
         self.dirty = true;
@@ -437,7 +459,8 @@ impl App {
             }
         }
         if let Some(m) = self.managed.get_mut(&id) {
-            m.target = None;
+            // Slides from there to its place.
+            m.target = Some(after);
             m.check_at(Instant::now() + SETTLE);
         }
     }
@@ -448,7 +471,7 @@ impl App {
             self.managed.contains_key(&f)
                 || matches!(window::class_name(f).as_str(), "Progman" | "WorkerW")
         });
-        if settled && self.is_shown(id) && self.drag.is_none() {
+        if settled && self.is_shown(id) && self.drag.is_none() && self.grab.is_none() {
             self.wm.focus(id);
             self.dirty = true;
         }
@@ -605,8 +628,17 @@ impl App {
             None => {}
         }
 
-        let dragged = self.drag.is_some_and(|(d, _)| d == id);
-        let Some(frame) = window::frame_rect(id).filter(|_| !dragged) else { return };
+        if self.is_held(id) {
+            return;
+        }
+        if self.grab.as_ref().is_some_and(Grab::is_resizing) {
+            // Everything is moving: later.
+            if let Some(m) = self.managed.get_mut(&id) {
+                m.check_at(now + SETTLE);
+            }
+            return;
+        }
+        let Some(frame) = window::frame_rect(id) else { return };
         if self.animator.current(id, now).is_some() {
             return; // Checked again on arrival.
         }
@@ -752,6 +784,7 @@ impl App {
                 check: None,
                 attempts: 0,
                 accepted: None,
+                asked: None,
                 border: None,
                 square: false,
                 ring: None,
@@ -777,7 +810,10 @@ impl App {
         log::info!("released {id:?}");
         self.rings_due = true;
         self.animator.cancel(id);
-        self.drag.take_if(|(d, _)| *d == id);
+        if self.is_held(id) {
+            self.release(true);
+            self.drag = None;
+        }
         if window::pid(id) == m.original.pid {
             // Still exists: do not leave it somewhere it cannot be found.
             if m.hidden.is_some() {
@@ -948,6 +984,12 @@ impl App {
             self.conceal(p, now);
         }
         self.sync_focus(&placements);
+        if let Some((id, _)) = self.drag.filter(|_| self.grab.is_some()) {
+            // The mouse can take a window to another workspace.
+            if placements.iter().any(|p| p.id == id && p.visibility != Visibility::Visible) {
+                window::raise(id);
+            }
+        }
         self.sync_borders();
         self.publish_rings();
         borders::restack();
@@ -963,6 +1005,7 @@ impl App {
             return;
         }
         let others = self.other_monitors(p.id);
+        let resizing = self.grab.as_ref().is_some_and(Grab::is_resizing);
         let Some(m) = self.managed.get_mut(&p.id) else { return };
         let previous = m.last.replace(*p);
         m.leaving = false;
@@ -981,12 +1024,20 @@ impl App {
                 let _ = window::set_outer_rect(p.id, rect);
             }
         } else if hidden.is_some() || m.target != Some(p.rect) {
+            if resizing && hidden.is_none() {
+                if m.is_behind(p.id, now) {
+                    // At the next frame, maybe.
+                    self.dirty = true;
+                    return;
+                }
+                m.ask(p.id, now);
+            }
             if window::is_maximized(p.id) {
                 window::unmaximize(p.id);
             }
             // Tiles slide from wherever they are, including from out of view.
             let from = match (hidden, previous, m.target) {
-                _ if p.floating || fullscreen => None,
+                _ if p.floating || fullscreen || resizing => None,
                 (Some(_), Some(old), _) if old.visibility == Visibility::Scrolled => Some(old.rect),
                 (None, _, Some(target)) => Some(self.animator.current(p.id, now).unwrap_or(target)),
                 _ => None,
@@ -1038,13 +1089,14 @@ impl App {
             return;
         }
         let others = self.other_monitors(p.id);
+        let resizing = self.grab.as_ref().is_some_and(Grab::is_resizing);
         let Some(m) = self.managed.get_mut(&p.id) else { return };
         m.last = Some(*p);
         if m.hidden.is_some() {
             return;
         }
         // Columns scrolled out of view slide there before being hidden.
-        if p.visibility == Visibility::Scrolled && !p.self_placed() {
+        if p.visibility == Visibility::Scrolled && !p.self_placed() && !resizing {
             if m.leaving && m.target == Some(p.rect) {
                 return;
             }
@@ -1180,7 +1232,7 @@ impl App {
         borders::show(borders);
     }
 
-    /// Draws one frame, then waits for the next one.
+    /// Moves everything to where it must be now.
     fn animate(&mut self) {
         for frame in self.animator.tick(Instant::now()) {
             let Some(m) = self.managed.get_mut(&frame.id) else { continue };
@@ -1194,12 +1246,16 @@ impl App {
             }
         }
         self.publish_rings();
-        let start = Instant::now();
-        // SAFETY: no preconditions. Returns at the next screen refresh.
-        let synced = unsafe { DwmFlush() }.is_ok();
-        if !synced || start.elapsed() < Duration::from_millis(1) {
-            std::thread::sleep(Duration::from_millis(8));
-        }
+    }
+}
+
+/// Returns at the next refresh of the screen.
+fn wait_for_frame() {
+    let start = Instant::now();
+    // SAFETY: no preconditions.
+    let synced = unsafe { DwmFlush() }.is_ok();
+    if !synced || start.elapsed() < Duration::from_millis(1) {
+        std::thread::sleep(Duration::from_millis(8));
     }
 }
 

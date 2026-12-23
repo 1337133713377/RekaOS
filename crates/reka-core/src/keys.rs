@@ -33,8 +33,23 @@ pub struct KeyCombo {
     pub vk: u8,
 }
 
+/// Turns of the wheel look like keys to the bindings. Windows leaves these codes undefined.
+pub const WHEEL_UP: u8 = 0x3A;
+pub const WHEEL_DOWN: u8 = 0x3B;
+pub const WHEEL_LEFT: u8 = 0x3C;
+pub const WHEEL_RIGHT: u8 = 0x3D;
+
 /// Punctuation names describe the US layout position reported by Windows.
 const NAMED_KEYS: &[(&str, u8)] = &[
+    ("MouseLeft", 0x01),
+    ("MouseRight", 0x02),
+    ("MouseMiddle", 0x04),
+    ("MouseBack", 0x05),
+    ("MouseForward", 0x06),
+    ("WheelUp", WHEEL_UP),
+    ("WheelDown", WHEEL_DOWN),
+    ("WheelLeft", WHEEL_LEFT),
+    ("WheelRight", WHEEL_RIGHT),
     ("Backspace", 0x08),
     ("Tab", 0x09),
     ("Return", 0x0D),
@@ -113,12 +128,48 @@ pub const fn is_modifier(vk: u8) -> bool {
     matches!(vk, 0x10..=0x12 | 0x5B | 0x5C | 0xA0..=0xA5)
 }
 
+/// The buttons of the mouse have virtual keys too.
+pub const fn is_mouse_button(vk: u8) -> bool {
+    matches!(vk, 0x01 | 0x02 | 0x04..=0x06)
+}
+
+pub const fn is_wheel(vk: u8) -> bool {
+    matches!(vk, WHEEL_UP..=WHEEL_RIGHT)
+}
+
 /// Keys that are safe to grab without a modifier because they never type anything.
 const fn works_bare(vk: u8) -> bool {
     matches!(vk, 0x13 | 0x2C | 0x70..=0x87 | 0xA6..=0xB7)
 }
 
+impl Mods {
+    /// Whether all of these are held, and maybe more.
+    pub const fn contains(self, others: Self) -> bool {
+        (self.logo || !others.logo)
+            && (self.alt || !others.alt)
+            && (self.ctrl || !others.ctrl)
+            && (self.shift || !others.shift)
+    }
+
+    /// What is held after this key moved.
+    pub const fn after(mut self, vk: u8, down: bool) -> Self {
+        match vk {
+            0x10 | 0xA0 | 0xA1 => self.shift = down,
+            0x11 | 0xA2 | 0xA3 => self.ctrl = down,
+            0x12 | 0xA4 | 0xA5 => self.alt = down,
+            0x5B | 0x5C => self.logo = down,
+            _ => {}
+        }
+        self
+    }
+}
+
 impl KeyCombo {
+    /// Done with the mouse, except for its modifiers.
+    pub const fn is_mouse(&self) -> bool {
+        is_mouse_button(self.vk) || is_wheel(self.vk)
+    }
+
     pub fn parse(s: &str, mod_key: ModKey) -> Result<Self, String> {
         let mut parts: Vec<&str> = s.split('+').map(str::trim).collect();
         let key = parts.pop().unwrap_or_default();
@@ -147,8 +198,9 @@ impl KeyCombo {
         let combo = Self { mods, vk };
 
         if !(mods.logo || mods.alt || mods.ctrl || works_bare(vk)) {
+            let taken = if combo.is_mouse() { "applications" } else { "typing" };
             return Err(format!(
-                "`{s}` would make that key unusable for typing: add Mod, Super, Alt or Ctrl"
+                "`{s}` would make that key unusable for {taken}: add Mod, Super, Alt or Ctrl"
             ));
         }
         let only_logo = Mods { logo: true, ..Mods::default() };
@@ -255,6 +307,54 @@ impl Grabber {
     }
 }
 
+/// Matches turns of the wheel against bindings.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Wheel {
+    vk: u8,
+    /// Turned that way since the last action.
+    amount: i32,
+    /// When the last action ran.
+    last: Option<u32>,
+}
+
+impl Wheel {
+    /// What Windows reports for a notch. Touchpads and some mice send smaller steps.
+    const NOTCH: i32 = 120;
+    /// Least time between two actions. Wheels can spin much faster than anybody reads.
+    const REST_MS: u32 = 80;
+
+    /// `vk` is one of [`WHEEL_UP`] and others, and `amount` is positive.
+    pub fn on_turn(
+        &mut self,
+        KeyCombo { mods, vk }: KeyCombo,
+        amount: i32,
+        time: u32,
+        binds: &Binds,
+        suspended: bool,
+    ) -> Verdict {
+        let action =
+            binds.get(&KeyCombo { mods, vk }).filter(|a| !suspended || **a == Action::ToggleBinds);
+        let Some(action) = action else {
+            self.amount = 0;
+            return Verdict::Pass;
+        };
+        if self.vk != vk {
+            (self.vk, self.amount) = (vk, 0);
+        }
+        self.amount += amount;
+        let rested = self.last.is_none_or(|last| time.wrapping_sub(last) >= Self::REST_MS);
+        if self.amount < Self::NOTCH {
+            return Verdict::Swallow(None);
+        }
+        self.amount = 0;
+        if !rested {
+            return Verdict::Swallow(None);
+        }
+        self.last = Some(time);
+        Verdict::Swallow(Some(action.clone()))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -333,6 +433,40 @@ mod tests {
         assert_eq!(g.on_key(event(0x1B, true, 1, LOGO), &binds, true), toggle);
     }
 
+    #[test]
+    fn wheels_turn_by_notches() {
+        let combo = |s: &str| KeyCombo::parse(s, ModKey::Super).unwrap();
+        let next = || Action::FocusWorkspaceNext;
+        let binds = HashMap::from([(combo("Mod+WheelDown"), next())]);
+        let mut wheel = Wheel::default();
+        let mut turn = |keys: &str, amount: i32, time: u32| {
+            wheel.on_turn(combo(keys), amount, time, &binds, false)
+        };
+        let nothing = Verdict::Swallow(None);
+        assert_eq!(turn("Mod+WheelDown", 120, 0), Verdict::Swallow(Some(next())));
+        // Too soon.
+        assert_eq!(turn("Mod+WheelDown", 120, 10), nothing);
+        // Small steps add up.
+        assert_eq!(turn("Mod+WheelDown", 70, 200), nothing);
+        assert_eq!(turn("Mod+WheelDown", 70, 210), Verdict::Swallow(Some(next())));
+        assert_eq!(turn("Mod+WheelDown", 70, 400), nothing);
+        // The other way is not bound: leave it to applications, and start again.
+        assert_eq!(turn("Mod+WheelUp", 120, 410), Verdict::Pass);
+        assert_eq!(turn("Mod+WheelDown", 70, 420), nothing);
+        assert_eq!(turn("Mod+Shift+WheelDown", 120, 600), Verdict::Pass);
+    }
+
+    #[test]
+    fn modifiers_held() {
+        let none = Mods::default();
+        assert_eq!(none.after(0x5B, true), LOGO);
+        assert_eq!(LOGO.after(0x5B, false), none);
+        assert_eq!(LOGO.after(b'A', true), LOGO);
+        let both = LOGO.after(0xA1, true);
+        assert!(both.shift && both.contains(LOGO) && !LOGO.contains(both));
+        assert!(none.contains(none) && !none.contains(LOGO));
+    }
+
     fn parse(s: &str) -> Result<KeyCombo, String> {
         KeyCombo::parse(s, ModKey::Super)
     }
@@ -346,6 +480,8 @@ mod tests {
         assert_eq!(parse("Mod+Numpad5").unwrap().vk, 0x65);
         assert_eq!(parse("Mod+vk:0xDF").unwrap().vk, 0xDF);
         assert_eq!(parse("F24").unwrap().vk, 0x87);
+        assert!(parse("Mod+MouseLeft").unwrap().is_mouse());
+        assert!(parse("Mod+WheelUp").unwrap().is_mouse());
         let alt = KeyCombo::parse("Mod+1", ModKey::Alt).unwrap();
         assert!(alt.mods.alt && !alt.mods.logo);
     }
@@ -368,6 +504,8 @@ mod tests {
             "A",
             "Shift+A",
             "Return",
+            "MouseMiddle",
+            "Shift+WheelUp",
             "Mod+vk:0x5B",
             "Mod+vk:0x01",
             "Mod+L",

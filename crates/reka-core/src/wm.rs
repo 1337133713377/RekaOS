@@ -541,6 +541,94 @@ impl Wm {
         }
     }
 
+    /// Reports that the user let go of a floating window that followed the mouse: it goes
+    /// to the workspace that is under it, even if another one was there before.
+    pub fn float_dropped(&mut self, id: WindowId, rect: Rect) {
+        let Some(w) = self.windows.get_mut(&id).filter(|w| w.floating && !w.minimized) else {
+            return;
+        };
+        w.float_rect = rect;
+        let n = w.workspace;
+        let target = self.monitors[self.monitor_at(rect.center())].active;
+        if target != n {
+            self.detach(id);
+            if let Some(w) = self.windows.get_mut(&id) {
+                w.workspace = target;
+            }
+            self.attach(id, true);
+        }
+        self.focus(id);
+    }
+
+    /// The workspace displayed at some point, and its tile there.
+    fn tile_at(&mut self, p: Point) -> (u8, Option<(WindowId, Rect)>) {
+        let n = self.monitors[self.monitor_at(p)].active;
+        let tiles = self.with_layout(n, |tiling, ctx| tiling.arrange(ctx)).unwrap_or_default();
+        (n, tiles.into_iter().find(|(_, r)| r.contains(p)))
+    }
+
+    /// Where a tile would go if it was dropped there: `None` if it would not move.
+    pub fn drop_hint(&mut self, id: WindowId, cursor: Point) -> Option<Rect> {
+        let w = self.windows.get(&id)?;
+        if w.floating || w.minimized || w.fullscreen.is_some() {
+            return None;
+        }
+        let from = w.workspace;
+        let (to, hit) = self.tile_at(cursor);
+        let area = self.with_layout(to, |_, ctx| ctx.area)?;
+        match hit {
+            Some((target, _)) if target == id => None,
+            // Only what can be seen of it.
+            Some((_, rect)) => rect.half(closest_side(rect, cursor)).intersection(&area),
+            None => (to != from).then_some(area),
+        }
+    }
+
+    /// The current sizes of the tiles around a tile, for [`resize_from`](Self::resize_from).
+    pub fn layout_of(&self, id: WindowId) -> Option<Tiling> {
+        let w = self.windows.get(&id).filter(|w| !w.floating && !w.minimized)?;
+        w.fullscreen
+            .is_none()
+            .then(|| self.workspaces.get(&w.workspace))?
+            .map(|ws| ws.tiling.clone())
+    }
+
+    /// Gives a new size to a tile that was at `before` in the layout `start`. Doing it
+    /// from there each time keeps the edge under the mouse, wherever it went meanwhile.
+    /// Returns false if the layout is not the same anymore.
+    pub fn resize_from(&mut self, id: WindowId, start: &Tiling, before: Rect, after: Rect) -> bool {
+        let Some(n) = self.windows.get(&id).map(|w| w.workspace) else { return false };
+        let Some(ws) = self.workspaces.get_mut(&n) else { return false };
+        let same = ws.tiling.kind() == start.kind() && ws.tiling.windows() == start.windows();
+        if !same {
+            return false;
+        }
+        ws.tiling = start.clone();
+        if let Some(focus) = ws.focus {
+            ws.tiling.focus(focus);
+        }
+        self.with_layout(n, |tiling, ctx| tiling.resize_to(id, before, after, ctx));
+        true
+    }
+
+    /// Smallest size that a window accepts.
+    pub fn min_size(&self, id: WindowId) -> Size {
+        self.windows.get(&id).map_or(Size { w: 1, h: 1 }, |w| w.min_size)
+    }
+
+    /// Scale of the monitor at some point.
+    pub fn scale_at(&self, p: Point) -> f64 {
+        self.monitors[self.monitor_at(p)].info.scale
+    }
+
+    /// Goes to the monitor at some point.
+    pub fn focus_monitor_at(&mut self, p: Point) {
+        let index = self.monitor_at(p);
+        if index != self.focused_monitor {
+            self.focus_monitor(index);
+        }
+    }
+
     /// Reports the end of a mouse move or resize of a tiled window, which went
     /// from `before` to `after`.
     pub fn drag_end(&mut self, id: WindowId, before: Rect, after: Rect, cursor: Point) {
@@ -574,9 +662,7 @@ impl Wm {
             return;
         }
 
-        let to = self.monitors[self.monitor_at(cursor)].active;
-        let tiles = self.with_layout(to, |tiling, ctx| tiling.arrange(ctx)).unwrap_or_default();
-        let hit = tiles.into_iter().find(|(_, r)| r.contains(cursor));
+        let (to, hit) = self.tile_at(cursor);
         if hit.is_some_and(|(target, _)| target == id) || (hit.is_none() && to == from) {
             return; // Dropped in place: it just snaps back.
         }
@@ -766,6 +852,8 @@ impl Wm {
             | Action::ToggleBar
             | Action::ShowBinds
             | Action::ShowPlayer
+            | Action::MouseMove
+            | Action::MouseResize
             | Action::Quit => return false,
         }
         true
