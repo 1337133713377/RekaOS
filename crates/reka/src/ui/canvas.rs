@@ -129,6 +129,11 @@ impl Area {
         Self { x, y, w, h }
     }
 
+    pub fn from_pixels(rect: Rect, scale: f32) -> Self {
+        let logical = |v: i32| v as f32 / scale;
+        Self::new(logical(rect.x), logical(rect.y), logical(rect.w), logical(rect.h))
+    }
+
     /// Without `by` on each side.
     pub fn inset(self, by: f32) -> Self {
         let (w, h) = ((self.w - 2.0 * by).max(0.0), (self.h - 2.0 * by).max(0.0));
@@ -281,10 +286,29 @@ impl Canvas {
         draw: impl FnOnce(&Self) -> Result<T>,
     ) -> Result<T> {
         let Size { w, h } = surface.size;
-        let bounds = RECT { left: 0, top: 0, right: w, bottom: h };
+        self.draw_part(surface, Rect::new(0, 0, w, h), scale, background, draw)
+    }
+
+    /// The same for a part of a surface, in pixels, and without a change to the rest.
+    /// Coordinates start from the corner of this part.
+    pub fn draw_part<T>(
+        &self,
+        surface: &Surface,
+        part: Rect,
+        scale: f64,
+        background: Rgba,
+        draw: impl FnOnce(&Self) -> Result<T>,
+    ) -> Result<T> {
+        let Size { w, h } = surface.size;
+        let bounds = RECT {
+            left: part.x.clamp(0, w),
+            top: part.y.clamp(0, h),
+            right: part.right().clamp(0, w),
+            bottom: part.bottom().clamp(0, h),
+        };
         let dpi = 96.0 * scale as f32;
         // SAFETY: the target draws on the bitmap selected in the DC, which outlives this
-        // call and is as large as `bounds`.
+        // call and contains `bounds`.
         unsafe {
             self.target.BindDC(surface.dc, &bounds)?;
             self.target.SetDpi(dpi, dpi);

@@ -26,6 +26,7 @@ pub mod status;
 pub mod themes;
 pub mod thumbnail;
 pub mod tray;
+pub mod visualizer;
 
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashSet};
@@ -39,6 +40,7 @@ use reka_core::bar::{content, Command, Icon, Module, Screen, Status};
 use reka_core::keys::Mods;
 use reka_core::mixer::Mixer;
 use reka_core::overview::{Choice, Stage};
+use reka_core::spectrum::{Levels, BARS};
 use reka_core::tints::Tints;
 use reka_core::{Action, Config, MonitorInfo, Point, Rect, WindowId};
 use serde_json::{json, Value};
@@ -115,6 +117,8 @@ struct Live<'a> {
     mixer: Option<&'a Mixer>,
     /// The colors of the wallpaper, once something needed them.
     tints: Option<&'a Tints>,
+    /// How loud music is.
+    levels: Levels,
     /// Time of the system clock.
     now: i64,
 }
@@ -215,6 +219,8 @@ struct Shared {
     /// What the commands of the user say.
     said: BTreeMap<&'static str, String>,
     playing: Option<Playing>,
+    /// How loud music is, once it can be heard.
+    levels: Option<Levels>,
     mixer: Option<Mixer>,
     tints: Option<Tints>,
     /// Opens a panel, or closes it if it is already there.
@@ -248,6 +254,7 @@ fn shared() -> MutexGuard<'static, Shared> {
             status: Status::default(),
             said: BTreeMap::new(),
             playing: None,
+            levels: None,
             mixer: None,
             tints: None,
             toggle: None,
@@ -266,10 +273,27 @@ fn shared() -> MutexGuard<'static, Shared> {
 
 /// Makes the thread look at the shared state again. Never waits.
 pub fn wake() {
+    post(WPARAM(0));
+}
+
+/// Tells the thread that only the levels of the music changed.
+const ONLY_LEVELS: WPARAM = WPARAM(1);
+
+fn post(what: WPARAM) {
     let thread = THREAD.load(Ordering::Acquire);
     if thread != 0 {
         // SAFETY: no pointers involved. Fails only if the thread is gone.
-        let _ = unsafe { PostThreadMessageW(thread, WM_NULL, WPARAM(0), LPARAM(0)) };
+        let _ = unsafe { PostThreadMessageW(thread, WM_NULL, what, LPARAM(0)) };
+    }
+}
+
+fn set_levels(levels: Option<Levels>) {
+    let before = std::mem::replace(&mut shared().levels, levels);
+    match levels {
+        _ if before == levels => {}
+        // This happens many times per second. The rest does not have to be looked at.
+        Some(levels) if before.is_some() && levels != [0; BARS] => post(ONLY_LEVELS),
+        _ => wake(),
     }
 }
 
@@ -594,17 +618,20 @@ fn run() {
         |mixer| change(|s| &mut s.mixer, mixer),
     );
     let media = media::start(|playing| change(|s| &mut s.playing, playing));
+    let visualizer = visualizer::start(set_levels);
     let programs = catalog::start(wake);
     let complain = |e: &std::io::Error| log::error!("could not start a thread: {e}");
     let mut ui = Ui {
         status: status.inspect_err(complain).ok(),
         media: media.inspect_err(complain).ok(),
+        visualizer: visualizer.inspect_err(complain).ok(),
         commands: Commands::default(),
         programs: programs.inspect_err(complain).ok(),
         prepared: false,
         asked: HashSet::new(),
         watching: None,
         listening: false,
+        hearing: false,
         mixing: false,
         tray: Tray::new().inspect_err(|e| log::error!("no notification icon: {e}")).ok(),
         tray_due: None,
@@ -617,13 +644,9 @@ fn run() {
         error: String::new(),
     };
     while ui.refresh() {
-        wait(ui.deadline());
-        // SAFETY: `message` is writable.
-        unsafe {
-            while PeekMessageW(&mut message, None, 0, 0, PM_REMOVE).as_bool() {
-                let _ = TranslateMessage(&message);
-                DispatchMessageW(&message);
-            }
+        let deadline = ui.deadline();
+        while wait(deadline) == Woken::OnlyLevels {
+            ui.refresh_levels();
         }
         for (window, input) in INPUTS.take() {
             ui.handle(window, input);
@@ -636,8 +659,15 @@ fn run() {
     ui.taskbar.refresh(false);
 }
 
-/// Returns when a message comes, or at the deadline.
-fn wait(deadline: Option<Instant>) {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Woken {
+    OnlyLevels,
+    /// Anything may have changed.
+    Other,
+}
+
+/// Returns when a message comes, or at the deadline. Messages are handled.
+fn wait(deadline: Option<Instant>) -> Woken {
     let timeout = deadline.map_or(INFINITE, |when| {
         let left = when.saturating_duration_since(Instant::now());
         // Rounded up, not to wake up just before.
@@ -645,6 +675,29 @@ fn wait(deadline: Option<Instant>) {
     });
     // SAFETY: no handles to wait for.
     unsafe { MsgWaitForMultipleObjectsEx(None, timeout, QS_ALLINPUT, MWMO_INPUTAVAILABLE) };
+    let (mut levels, mut others) = (false, false);
+    let mut message = MSG::default();
+    // SAFETY: `message` is writable.
+    while unsafe { PeekMessageW(&mut message, None, 0, 0, PM_REMOVE).as_bool() } {
+        if message.hwnd.is_invalid() && message.message == WM_NULL {
+            let only_levels = message.wParam == ONLY_LEVELS;
+            (levels, others) = (levels || only_levels, others || !only_levels);
+            continue;
+        }
+        others = true;
+        // SAFETY: the message was just received.
+        unsafe {
+            let _ = TranslateMessage(&message);
+            DispatchMessageW(&message);
+        }
+    }
+    others |= INPUTS.with_borrow(|inputs| !inputs.is_empty());
+    let is_late = deadline.is_some_and(|when| Instant::now() >= when);
+    if levels && !others && !is_late {
+        Woken::OnlyLevels
+    } else {
+        Woken::Other
+    }
 }
 
 /// Time given to the window manager to focus another window, before a panel closes.
@@ -673,6 +726,8 @@ struct Open {
 struct Ui {
     status: Option<Sender<status::Message>>,
     media: Option<Sender<media::Message>>,
+    /// Told whether to listen.
+    visualizer: Option<Sender<bool>>,
     commands: Commands,
     programs: Option<(Arc<Catalog>, Sender<catalog::Message>)>,
     /// Whether the list of programs is known, or will be soon.
@@ -682,6 +737,7 @@ struct Ui {
     /// What the first two threads were told about.
     watching: Option<Arc<Config>>,
     listening: bool,
+    hearing: bool,
     mixing: bool,
     tray: Option<Tray>,
     /// When to try again to put the icon in the notification area.
@@ -701,7 +757,7 @@ struct Ui {
 impl Ui {
     /// Makes the windows match the shared state. Returns false to stop.
     fn refresh(&mut self) -> bool {
-        let (config, places, hides_taskbar, status, live, toggle, stages, steps) = {
+        let (config, places, hides_taskbar, status, levels, live, toggle, stages, steps) = {
             let mut shared = shared();
             if shared.quit.is_some() {
                 return false;
@@ -711,15 +767,18 @@ impl Ui {
             let (stages, steps) = (shared.stages.take(), std::mem::take(&mut shared.steps));
             let Shared { config, places, status, playing, .. } = &*shared;
             let (config, places) = (config.clone(), places.clone());
-            let status = Status { custom: shared.said.clone(), ..status.clone() };
+            let levels = shared.levels;
+            let (is_heard, custom) = (levels.is_some(), shared.said.clone());
+            let status = Status { is_heard, custom, ..status.clone() };
             let live = (playing.clone(), shared.mixer.clone(), shared.tints);
-            (config, places, shared.hides_taskbar, status, live, toggle, stages, steps)
+            (config, places, shared.hides_taskbar, status, levels, live, toggle, stages, steps)
         };
         let (playing, mixer, tints) = &live;
         let live = Live {
             playing: playing.as_ref(),
             mixer: mixer.as_ref(),
             tints: tints.as_ref(),
+            levels: levels.unwrap_or_default(),
             now: media::now(),
         };
         let suspended = keyboard::is_suspended();
@@ -752,6 +811,7 @@ impl Ui {
             self.fail(&e);
         }
         self.watch(&config, !places.is_empty());
+        self.hear(&config, &live);
 
         let mut shared = shared();
         shared.view = self.bars.iter().map(Bar::describe).collect();
@@ -763,6 +823,16 @@ impl Ui {
         }
         shared.panel_view = open.map_or(Value::Null, |open| open.view.describe());
         true
+    }
+
+    /// Draws the music, and nothing else.
+    fn refresh_levels(&mut self) {
+        let levels = shared().levels;
+        let (Some(canvas), Some(levels)) = (&self.canvas, levels) else { return };
+        let mut bars = self.bars.iter_mut();
+        if let Err(e) = bars.try_for_each(|bar| bar.draw_levels(canvas, levels)) {
+            self.fail(&e);
+        }
     }
 
     /// When to refresh even if nothing happens.
@@ -852,7 +922,7 @@ impl Ui {
             _ => None,
         };
         let drawn = match &self.canvas {
-            Some(canvas) => bar.draw(canvas, content, &picture, config),
+            Some(canvas) => bar.draw(canvas, content, &picture, live.levels, config),
             None => Ok(()),
         };
         // The overview does not cover the place of the bar.
@@ -1064,6 +1134,19 @@ impl Ui {
             });
             self.tell_status(status::Message::Watch(wanted.clone()));
             self.watching = wanted;
+        }
+    }
+
+    /// Listens to the music while it plays in front of someone.
+    fn hear(&mut self, config: &Config, live: &Live) {
+        let is_playing = live.playing.is_some_and(|playing| playing.song.playing);
+        let is_shown = || self.bars.iter().any(|bar| bar.module(Module::Music).is_some());
+        let hearing = config.bar.visualizer && is_playing && is_shown();
+        if hearing != self.hearing {
+            self.hearing = hearing;
+            if let Some(visualizer) = &self.visualizer {
+                let _ = visualizer.send(hearing);
+            }
         }
     }
 

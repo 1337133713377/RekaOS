@@ -20,6 +20,7 @@ pub mod mixer;
 pub mod overview;
 pub mod ring;
 pub mod sheet;
+pub mod spectrum;
 pub mod theme;
 pub mod tints;
 pub mod wm;

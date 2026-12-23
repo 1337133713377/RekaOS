@@ -48,8 +48,7 @@ impl Audio {
         known: Option<Self>,
         changed: impl Fn() + Send + Sync + 'static,
     ) -> Result<Self> {
-        // SAFETY: COM is initialized on this thread.
-        let device = unsafe { devices()?.GetDefaultAudioEndpoint(eRender, eMultimedia)? };
+        let device = output()?;
         let id = id(&device)?;
         if let Some(known) = known.filter(|known| known.id == id) {
             return Ok(known);
@@ -139,7 +138,9 @@ impl Audio {
                     session.GetProcessId(),
                 )
             };
-            if state == AudioSessionStateExpired {
+            // We listen to music, but make no sound.
+            let is_ours = pid.as_ref().is_ok_and(|pid| *pid == std::process::id());
+            if state == AudioSessionStateExpired || is_ours {
                 return Ok(None);
             }
             let program: Arc<str> = match pid {
@@ -190,7 +191,14 @@ fn take(text: PWSTR) -> String {
     }
 }
 
-fn id(device: &IMMDevice) -> Result<Arc<str>> {
+/// Where sound goes.
+pub fn output() -> Result<IMMDevice> {
+    // SAFETY: COM is initialized on this thread.
+    unsafe { devices()?.GetDefaultAudioEndpoint(eRender, eMultimedia) }
+}
+
+/// Of a device, for as long as it exists.
+pub fn id(device: &IMMDevice) -> Result<Arc<str>> {
     // SAFETY: no preconditions.
     Ok(take(unsafe { device.GetId()? }).into())
 }

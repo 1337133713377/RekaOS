@@ -8,6 +8,7 @@ use reka_core::bar::{
 };
 use reka_core::config::Color;
 use reka_core::image::Image;
+use reka_core::spectrum::{Levels, BARS};
 use reka_core::theme::readable;
 use reka_core::{Config, Point, Rect};
 use serde_json::{json, Value};
@@ -39,6 +40,10 @@ const INSET: f32 = 4.0;
 /// Longest and shortest text of the modules that can be cut.
 const LONGEST_TEXT: f32 = 380.0;
 const SHORTEST_TEXT: f32 = 60.0;
+/// How wide each level of the music is, with the space before the next one.
+const LEVEL: f32 = 3.0;
+const LEVEL_STEP: f32 = 5.0;
+const LEVELS_WIDTH: f32 = BARS as f32 * LEVEL_STEP - (LEVEL_STEP - LEVEL);
 
 /// Where a cell was drawn, in pixels from the corner of the bar.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -165,7 +170,10 @@ fn measure(canvas: &Canvas, cell: &Cell, height: f32, options: &BarOptions) -> R
         }
     }
     let width = |part: &Option<Text>| part.as_ref().map_or(0.0, |t| t.width);
-    let picture = side.unwrap_or_else(|| width(&icon));
+    let picture = match cell.icon {
+        Some((Icon::Levels, _)) => LEVELS_WIDTH,
+        _ => side.unwrap_or_else(|| width(&icon)),
+    };
     let gap = if picture > 0.0 && text.is_some() { ICON_GAP } else { 0.0 };
     let only_picture = side.is_some() && text.is_none();
     let padding = if only_picture { PICTURE_PADDING } else { CELL_PADDING };
@@ -216,8 +224,13 @@ fn draw_group(
         match cell.highlight {
             Highlight::Strong => canvas.fill(inner, RADIUS - INSET, colors.accent),
             Highlight::Soft => canvas.fill(inner, RADIUS - INSET, colors.muted.alpha(80)),
-            Highlight::None if hovered == Some(index) && cell.click.is_some() => {
-                canvas.fill(inner, RADIUS - INSET, colors.foreground.alpha(32));
+            // Not the levels of the music: they are drawn again without the rest.
+            Highlight::None
+                if hovered == Some(index) && !matches!(cell.icon, Some((Icon::Levels, _))) =>
+            {
+                if cell.click.is_some() {
+                    canvas.fill(inner, RADIUS - INSET, colors.foreground.alpha(32));
+                }
             }
             Highlight::None => {}
         }
@@ -257,6 +270,48 @@ fn draw_group(
     areas
 }
 
+/// The cell where the levels of the music go.
+pub fn levels_cell(content: &Content, hits: &[Hit]) -> Option<Rect> {
+    let icon = |hit: &&Hit| content.groups.get(hit.group)?.cells.get(hit.cell)?.icon.as_ref();
+    let hit = hits.iter().find(|hit| matches!(icon(hit), Some((Icon::Levels, _))))?;
+    Some(hit.rect)
+}
+
+/// The part of it that changes.
+fn levels_room(cell: Rect, scale: f32) -> Rect {
+    let w = (LEVELS_WIDTH * scale).ceil() as i32;
+    let h = cell.h / 2;
+    Rect::new(cell.x + (cell.w - w) / 2, cell.y + (cell.h - h) / 2, w, h)
+}
+
+/// Draws the levels of the music in their cell, which is in pixels.
+pub fn draw_levels(canvas: &Canvas, cell: Rect, scale: f32, levels: Levels, options: &BarOptions) {
+    let room = Area::from_pixels(levels_room(cell, scale), scale);
+    for (n, level) in levels.into_iter().enumerate() {
+        // Dots remain in silence.
+        let h = (room.h * f32::from(level) / 100.0).clamp(LEVEL.min(room.h), room.h);
+        let (x, y) = (room.x + n as f32 * LEVEL_STEP, room.y + (room.h - h) / 2.0);
+        canvas.fill(Area::new(x, y, LEVEL, h), LEVEL / 2.0, options.colors.accent);
+    }
+}
+
+/// The part of the bar where the levels are, and how to draw it alone.
+pub fn levels_part(
+    cell: Rect,
+    scale: f32,
+    levels: Levels,
+    options: &BarOptions,
+) -> (Rect, impl Fn(&Canvas) -> Result<()> + '_) {
+    let part = levels_room(cell, scale);
+    let cell = Rect { x: cell.x - part.x, y: cell.y - part.y, ..cell };
+    let paint = move |canvas: &Canvas| {
+        canvas.fill(Area::from_pixels(cell, scale), 0.0, options.colors.module_background);
+        draw_levels(canvas, cell, scale, levels, options);
+        Ok(())
+    };
+    (part, paint)
+}
+
 fn tone_color(tone: Tone, highlight: Highlight, options: &BarOptions) -> Color {
     let colors = &options.colors;
     match (tone, highlight) {
@@ -285,6 +340,8 @@ pub fn glyph(icon: &Icon) -> &'static str {
     match icon {
         // Drawn from the picture itself.
         Icon::Cover(_) => "",
+        // So are these ones, by `draw_levels`.
+        Icon::Levels => "",
         // Until its own icon is known.
         Icon::Program(_) => "\u{ecaa}",
         Icon::Song => "\u{e8d6}",
@@ -326,6 +383,8 @@ pub struct Bar {
     /// Turns of the wheel, not yet acted upon.
     wheel: i32,
     drawn: Option<Look>,
+    /// Those that are drawn.
+    levels: Levels,
 }
 
 /// Everything the image depends on, besides the content.
@@ -360,6 +419,7 @@ impl Bar {
             mouse: Mouse::default(),
             wheel: 0,
             drawn: None,
+            levels: Levels::default(),
         })
     }
 
@@ -431,6 +491,7 @@ impl Bar {
         canvas: &Canvas,
         content: Content,
         pictures: Pictures,
+        levels: Levels,
         config: &Arc<Config>,
     ) -> Result<()> {
         if content != self.content {
@@ -447,8 +508,11 @@ impl Bar {
             pictures: cells.map(picture).collect(),
             config: config.clone(),
         };
-        if self.drawn.as_ref() == Some(&look) || self.rect.w <= 0 || self.rect.h <= 0 {
+        if self.rect.w <= 0 || self.rect.h <= 0 {
             return Ok(());
+        }
+        if self.drawn.as_ref() == Some(&look) {
+            return self.draw_levels(canvas, levels);
         }
         let scale = self.scale as f32;
         let size = (self.rect.w as f32 / scale, self.rect.h as f32 / scale);
@@ -456,9 +520,29 @@ impl Bar {
         let options = &config.bar;
         let background = options.colors.background;
         self.hits = self.panel.paint(canvas, self.rect, self.scale, background, |canvas| {
-            draw(canvas, size, scale, content, pictures, mouse, options)
+            let hits = draw(canvas, size, scale, content, pictures, mouse, options)?;
+            if let Some(cell) = levels_cell(content, &hits) {
+                draw_levels(canvas, cell, scale, levels, options);
+            }
+            Ok(hits)
         })?;
         self.drawn = Some(look);
+        self.levels = levels;
+        Ok(())
+    }
+
+    /// Without the rest: this happens many times per second.
+    pub fn draw_levels(&mut self, canvas: &Canvas, levels: Levels) -> Result<()> {
+        let cell = levels_cell(&self.content, &self.hits);
+        let (Some(look), Some(cell)) = (&self.drawn, cell) else { return Ok(()) };
+        if self.levels == levels || !self.panel.is_visible() {
+            return Ok(());
+        }
+        let scale = self.scale as f32;
+        let options = &look.config.bar;
+        let (part, paint) = levels_part(cell, scale, levels, options);
+        self.panel.paint_part(canvas, part, self.scale, options.colors.background, paint)?;
+        self.levels = levels;
         Ok(())
     }
 
@@ -557,6 +641,7 @@ impl Bar {
                 "text": text,
                 "icon": cell.icon.as_ref().map(|(icon, _)| format!("{icon:?}")),
                 "picture": pictures.get(index).is_some_and(Option::is_some),
+                "levels": matches!(cell.icon, Some((Icon::Levels, _))).then_some(self.levels),
                 "rect": Rect::new(self.rect.x + r.x, self.rect.y + r.y, r.w, r.h),
             }))
         };
@@ -579,11 +664,43 @@ impl Drop for Bar {
 
 #[cfg(test)]
 mod tests {
-    use reka_core::bar::{content, Song};
+    use reka_core::bar::{content, Song, Status};
     use reka_core::Size;
 
     use super::super::canvas::Surface;
     use super::*;
+
+    #[test]
+    fn levels_can_be_drawn_alone() {
+        let options = BarOptions::default();
+        let song = Song { title: "T".into(), playing: true, ..Song::default() };
+        let status = Status { is_heard: true, ..Status::default() };
+        let show = |m| content(m, &options, &Default::default(), &status, Some(&song), 0);
+        let content = collect(&options, show);
+        let canvas = Canvas::new().unwrap();
+        let loud: Levels = std::array::from_fn(|n| 100 - 9 * n as u8);
+        for scale in [1.0, 1.25, 1.5, 1.75, 2.0] {
+            let size = Size { w: 1000, h: options.thickness(scale) };
+            let logical = (size.w as f32 / scale as f32, size.h as f32 / scale as f32);
+            let paint = |levels: Levels| {
+                let surface = Surface::new(size).unwrap();
+                let background = options.colors.background;
+                let hits = canvas.draw(&surface, scale, background, |canvas| {
+                    let (mouse, scale) = (Mouse::default(), scale as f32);
+                    let hits = draw(canvas, logical, scale, &content, &|_| None, mouse, &options)?;
+                    let cell = levels_cell(&content, &hits).unwrap();
+                    draw_levels(canvas, cell, scale, levels, &options);
+                    Ok(hits)
+                });
+                (surface, levels_cell(&content, &hits.unwrap()).unwrap())
+            };
+            let ((quiet, cell), (expected, _)) = (paint(Levels::default()), paint(loud));
+            assert!(quiet.pixels() != expected.pixels());
+            let (part, paint) = levels_part(cell, scale as f32, loud, &options);
+            canvas.draw_part(&quiet, part, scale, options.colors.background, paint).unwrap();
+            assert!(quiet.pixels() == expected.pixels(), "at {scale}");
+        }
+    }
 
     #[test]
     fn covers_are_displayed() {

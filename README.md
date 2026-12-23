@@ -78,6 +78,8 @@ modifier la configuration, de suspendre les raccourcis et de lancer Reka avec Wi
 | `Win+Ctrl+S` | y ranger la fenêtre, ou l'en sortir |
 | `Win+Ctrl+Maj+flèches` | envoyer la fenêtre sur un autre écran |
 | `Win+M` | lecteur de musique |
+| `Win+Ctrl+V` | volume de chaque application, choix de la sortie |
+| `Win+Ctrl+T` | choisir un thème en l'essayant |
 | `Win+B` | masquer ou afficher la barre |
 | `Win+Maj+B` | masquer ou afficher la barre des tâches de Windows |
 | `Win+Maj+P` | verrouiller, mettre en veille, redémarrer, éteindre |
@@ -93,8 +95,8 @@ Et à la souris, le pointeur n'importe où sur une fenêtre :
 | `Win` + molette | changer de workspace |
 | `Win+Maj` + molette | changer de colonne |
 
-Les raccourcis Windows les plus utiles sont laissés libres : `Win+E`, `R`, `V`, `I`,
-`S`, `X`, `L`, `Tab`, `Espace`, `Maj+S`…
+Les raccourcis Windows les plus utiles sont laissés libres : `Win+E`, `R`, `V`, `I`, `X`,
+`L`, `Espace`, `Maj+S`… La recherche de Windows s'ouvre toujours avec la touche `Win` seule.
 
 ## Lanceur
 
@@ -151,6 +153,10 @@ mettre en veille. Une tasse apparaît alors dans la barre : un clic dessus y met
 
 Le lecteur (`Win+M`) montre la pochette et la position dans le morceau, où un clic permet de
 se déplacer. Au clavier : espace pour la pause, flèches pour changer de morceau.
+
+Pendant la musique, de petites barres suivent les graves et les aigus à côté du titre. Elles
+viennent du son lui-même, qui n'est écouté que pendant ce temps, et jamais enregistré.
+`visualizer = false` les retire.
 
 La musique vient de la même source que les contrôles multimédias de Windows. Spotify et
 les navigateurs s'y annoncent ; un lecteur qui ne le fait pas, comme VLC 3, n'apparaît pas.

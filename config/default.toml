@@ -112,6 +112,9 @@ right = ["cpu", "memory", "network", "volume", "battery", "clock", "power"]
 # Icônes des fenêtres à côté de leur workspace. Clic : y aller ; clic molette : fermer.
 window-icons = true
 
+# Barres qui suivent le son à côté du titre de la musique.
+visualizer = true
+
 # Formats de Windows : "HH:mm:ss" pour les secondes, "dddd d MMMM" pour la date
 # complète, "" pour masquer.
 time-format = "HH:mm"

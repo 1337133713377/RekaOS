@@ -63,7 +63,7 @@ jobs:
           & "$install\helpers\devcon-x64.exe" install "$driver\Scream.inf" '*Scream'
           Start-Service Audiosrv
           Get-PnpDevice -Class MEDIA, AudioEndpoint | Format-Table Status, FriendlyName
-      - run: cargo build --locked -p reka --example testwin
-      - run: cargo test --locked -p reka --test e2e -- --test-threads=1 --show-output --exact mixer
+      - run: cargo build --locked --release -p reka --bins --example testwin
+      - run: cargo test --locked --release -p reka --test e2e -- --test-threads=1 --show-output --exact mixer visualizer music
         env:
           REKA_SOUND: 1

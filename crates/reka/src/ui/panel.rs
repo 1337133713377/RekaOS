@@ -6,7 +6,7 @@ use std::mem::size_of;
 use reka_core::config::Rgba;
 use reka_core::{Rect, Size};
 use windows::core::{w, Result, BOOL, PCWSTR};
-use windows::Win32::Foundation::{COLORREF, HWND, POINT, SIZE};
+use windows::Win32::Foundation::{COLORREF, HWND, POINT, RECT, SIZE};
 use windows::Win32::Graphics::Dwm::{
     DwmSetWindowAttribute, DWMWA_CLOAK, DWMWA_TRANSITIONS_FORCEDISABLED, DWMWINDOWATTRIBUTE,
 };
@@ -137,6 +137,36 @@ impl Panel {
         }
         self.surface = Some(surface);
         Ok(result)
+    }
+
+    /// Draws a part of the content again. `part` starts from the corner of the window, and
+    /// coordinates from the corner of `part`.
+    pub fn paint_part(
+        &self,
+        canvas: &Canvas,
+        part: Rect,
+        scale: f64,
+        background: Rgba,
+        draw: impl FnOnce(&Canvas) -> Result<()>,
+    ) -> Result<()> {
+        let Some(surface) = &self.surface else { return Ok(()) };
+        canvas.draw_part(surface, part, scale, background, draw)?;
+        let size = SIZE { cx: surface.size().w, cy: surface.size().h };
+        let (left, top) = (part.x, part.y);
+        let changed = RECT { left, top, right: part.right(), bottom: part.bottom() };
+        let update = UPDATELAYEREDWINDOWINFO {
+            cbSize: size_of::<UPDATELAYEREDWINDOWINFO>() as u32,
+            psize: &size,
+            hdcSrc: surface.dc(),
+            pptSrc: &POINT::default(),
+            pblend: &BLEND,
+            dwFlags: ULW_ALPHA,
+            prcDirty: &changed,
+            ..Default::default()
+        };
+        // SAFETY: every pointer is valid during the call, and the bitmap has the size of the
+        // window.
+        unsafe { UpdateLayeredWindowIndirect(self.hwnd, &update).ok() }
     }
 
     /// Moves an opaque window.

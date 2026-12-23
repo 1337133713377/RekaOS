@@ -6,7 +6,7 @@ fn main() {}
 
 #[cfg(windows)]
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    use reka::ui::bar::{collect, draw, Mouse};
+    use reka::ui::bar::{collect, draw, draw_levels, levels_cell, Mouse};
     use reka::ui::canvas::{Canvas, Surface};
     use reka::ui::{calendar, menu, menus, mixer, player, sheet, themes, Spot};
     use reka_core::bar::{
@@ -69,6 +69,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         volume: Some(Volume { percent: 60, muted: false }),
         battery: Some(Battery { percent: 82, plugged: false }),
         clock: "mer. 23 déc.  21:07".into(),
+        is_heard: true,
         custom: [("weather", "12° et pluie".to_owned())].into(),
     };
     let modules = "[bar]\nright = ['custom:weather', 'disk', 'traffic', 'network', 'clock']\n\
@@ -97,8 +98,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let size = (width as f32 / scale as f32, surface.size().h as f32 / scale as f32);
         canvas.draw(&surface, scale, options.colors.background, |canvas| {
             // As if the mouse was on the first workspace.
-            let mouse = Mouse { hovered: Some((0, 0)), pinned: None };
-            draw(canvas, size, scale as f32, &content, &picture, mouse, &options)
+            let (mouse, scale) = (Mouse { hovered: Some((0, 0)), pinned: None }, scale as f32);
+            let hits = draw(canvas, size, scale, &content, &picture, mouse, &options)?;
+            if let Some(cell) = levels_cell(&content, &hits) {
+                let levels = [55, 90, 70, 100, 62, 78, 40, 25];
+                draw_levels(canvas, cell, scale, levels, &options);
+            }
+            Ok(())
         })?;
         save(&name, &surface)?;
     }

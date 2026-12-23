@@ -149,6 +149,8 @@ pub struct BarOptions {
     pub date_format: String,
     /// Whether workspaces show the icons of their windows.
     pub window_icons: bool,
+    /// Whether music is drawn while it plays.
+    pub visualizer: bool,
     pub left: Vec<Module>,
     pub center: Vec<Module>,
     pub right: Vec<Module>,
@@ -187,6 +189,7 @@ impl Default for BarOptions {
             time_format: "HH:mm".into(),
             date_format: "ddd d MMM".into(),
             window_icons: true,
+            visualizer: true,
             left: vec![Module::Workspaces, Module::Window],
             center: vec![Module::Music],
             right: vec![
@@ -362,6 +365,8 @@ pub struct Status {
     pub volume: Option<Volume>,
     pub battery: Option<Battery>,
     pub clock: String,
+    /// Whether what is playing can be heard, to draw it.
+    pub is_heard: bool,
     /// What the commands of the user say, by name.
     pub custom: BTreeMap<&'static str, String>,
 }
@@ -476,6 +481,8 @@ pub enum Icon {
     Program(Arc<str>),
     /// Music without a picture, or whose picture is not there yet.
     Song,
+    /// How loud music is at each pitch. This changes all the time, and is drawn apart.
+    Levels,
     Previous,
     Play,
     Pause,
@@ -697,13 +704,19 @@ pub fn content(
                 button(Icon::Previous, Command::PreviousSong, song.can_previous),
                 button(toggle, Command::PlayPause, true),
                 button(Icon::Next, Command::NextSong, song.can_next),
-                Cell {
-                    icon: Some((song.cover.map_or(Icon::Song, Icon::Cover), Tone::Normal)),
-                    text,
-                    click: Some(Command::Run(Action::ShowPlayer)),
-                    ..Cell::default()
-                },
             ];
+            let show_player = Command::Run(Action::ShowPlayer);
+            // Also during a pause, for the rest to stay in place.
+            if options.visualizer && status.is_heard {
+                let levels = Cell::icon(Icon::Levels, Tone::Normal);
+                group.cells.push(levels.on_click(show_player.clone()));
+            }
+            group.cells.push(Cell {
+                icon: Some((song.cover.map_or(Icon::Song, Icon::Cover), Tone::Normal)),
+                text,
+                click: Some(show_player),
+                ..Cell::default()
+            });
             group.elastic = true;
             // In steps, not to draw the bar all the time.
             const STEP: f32 = 5.0;

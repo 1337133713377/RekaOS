@@ -2,7 +2,8 @@
 //!
 //! `testwin <title> <x> <y> <width> <height> [option...]`, where options are
 //! `fixed` (not resizable), `tool`, `popup`, `maximized`, `min=<width>`, `music` to
-//! pretend to be a media player, or `sound` to use the sound card, silently.
+//! pretend to be a media player, `sound` to use the sound card, silently, or
+//! `tone=<hertz>` to be heard.
 
 #[cfg(not(windows))]
 fn main() {}
@@ -30,8 +31,8 @@ mod imp {
     };
     use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
     use windows::Win32::Media::Audio::{
-        eMultimedia, eRender, IAudioClient, IMMDeviceEnumerator, MMDeviceEnumerator,
-        AUDCLNT_SHAREMODE_SHARED,
+        eMultimedia, eRender, IAudioClient, IAudioRenderClient, IMMDeviceEnumerator,
+        MMDeviceEnumerator, AUDCLNT_SHAREMODE_SHARED, WAVEFORMATEX,
     };
     use windows::Win32::System::Com::{
         CoCreateInstance, CoInitializeEx, CoTaskMemFree, CLSCTX_ALL, COINIT_APARTMENTTHREADED,
@@ -95,7 +96,15 @@ mod imp {
             let _ = ShowWindow(h, if has("maximized") { SW_SHOWMAXIMIZED } else { SW_SHOWNORMAL });
             // Kept until the end: dropping it would stop the music.
             let _player = if has("music") { Some(play(h)?) } else { None };
-            let _sound = if has("sound") { Some(make_sound()?) } else { None };
+            let _sound = if has("sound") { Some(open_sound()?) } else { None };
+            let tone = args[5..].iter().find_map(|a| a.strip_prefix("tone="));
+            if let Some(frequency) = tone.map(|tone| tone.parse().expect("a number")) {
+                std::thread::spawn(move || {
+                    if let Err(e) = play_tone(frequency) {
+                        eprintln!("no sound: {e}");
+                    }
+                });
+            }
             let mut message = MSG::default();
             while GetMessageW(&mut message, None, 0, 0).0 > 0 {
                 DispatchMessageW(&message);
@@ -104,8 +113,41 @@ mod imp {
         Ok(())
     }
 
+    /// Until the end.
+    fn play_tone(frequency: f32) -> Result<()> {
+        // SAFETY: the format comes from the system, and is freed after its last use.
+        let (client, channels, rate) = unsafe {
+            let client = open_sound()?;
+            let format = client.GetMixFormat()?;
+            let WAVEFORMATEX { nChannels, nSamplesPerSec, .. } = format.read_unaligned();
+            CoTaskMemFree(Some(format.cast()));
+            (client, usize::from(nChannels), nSamplesPerSec as f32)
+        };
+        // SAFETY: the client is initialized.
+        let (sound, size): (IAudioRenderClient, u32) =
+            unsafe { (client.GetService()?, client.GetBufferSize()?) };
+        let mut turns = 0.0f32;
+        loop {
+            // SAFETY: there is room for this many frames, of one floating-point number per
+            // channel, until the buffer is released.
+            unsafe {
+                let frames = size - client.GetCurrentPadding()?;
+                let data = sound.GetBuffer(frames)?.cast::<f32>();
+                for n in 0..frames as usize * channels {
+                    if n % channels == 0 {
+                        turns = (turns + frequency / rate).fract();
+                    }
+                    let value = (turns * std::f32::consts::TAU).sin() * 0.3;
+                    data.add(n).write_unaligned(value);
+                }
+                sound.ReleaseBuffer(frames, 0)?;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+    }
+
     /// Until it is dropped.
-    fn make_sound() -> Result<IAudioClient> {
+    fn open_sound() -> Result<IAudioClient> {
         const BUFFER: i64 = SECOND / 5;
         // SAFETY: the format comes from the system, which copies it before it is freed.
         unsafe {

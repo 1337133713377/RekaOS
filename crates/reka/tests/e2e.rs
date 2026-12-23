@@ -22,7 +22,7 @@ use reka_core::theme::{Palette, Theme};
 use reka_core::{Point, Rect, WindowId};
 use serde_json::{json, Value};
 use windows::core::{s, w, Interface, HSTRING, PCWSTR};
-use windows::Win32::Foundation::{HANDLE, LPARAM, RECT, WAIT_OBJECT_0, WPARAM};
+use windows::Win32::Foundation::{FILETIME, HANDLE, LPARAM, RECT, WAIT_OBJECT_0, WPARAM};
 use windows::Win32::Security::*;
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, IPersistFile, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED,
@@ -228,6 +228,23 @@ impl Reka {
             .env("REKA_CONFIG", dir.join("config.toml"))
             .env("REKA_LOG", std::env::var("REKA_LOG").unwrap_or("debug".into()));
         command
+    }
+
+    /// In percents of one processor, during this time.
+    fn cpu_usage(&self, time: Duration) -> f64 {
+        let used = || {
+            let mut times = [FILETIME::default(); 4];
+            let [created, ended, kernel, user] = &mut times;
+            let process = HANDLE(self.process.as_raw_handle());
+            // SAFETY: the handle is open, and the pointers are writable.
+            unsafe { GetProcessTimes(process, created, ended, kernel, user) }.unwrap();
+            let ticks =
+                |t: FILETIME| u64::from(t.dwHighDateTime) << 32 | u64::from(t.dwLowDateTime);
+            (ticks(*kernel) + ticks(*user)) as f64 / 1e7
+        };
+        let (before, start) = (used(), Instant::now());
+        std::thread::sleep(time);
+        (used() - before) / start.elapsed().as_secs_f64() * 100.0
     }
 
     fn ctl(&self, args: &[&str]) -> Output {
@@ -1736,9 +1753,19 @@ fn modules() {
     };
     let (hello, random) = ("custom:hello", "custom:random");
     wait_equal("the text of the command", || text(hello), Some("Say Hello".into()));
-    // For Windows, both runs may draw the same number. For Wine, they are in the same minute.
     wait_until("the other one", || text(random).is_some_and(|text| text.contains(':')));
-    // Clicking on it asks again, unless it has something else to do.
+    if is_wine() {
+        // It gives no seconds, and draws the same number during one of them.
+        std::thread::sleep(Duration::from_millis(1100));
+    }
+    wait_until("the disk", || text("disk").is_some_and(|text| text.ends_with('o')));
+    wait_until("the traffic", || {
+        let rates = reka.cells("traffic");
+        rates.len() == 2 && rates.iter().all(|rate| rate["text"].as_str().unwrap().ends_with("o/s"))
+    });
+
+    // Everything is there, and stays in place. Clicking on it asks again, unless it has
+    // something else to do.
     let before = text(random);
     reka.click_cell(random, 0);
     wait_until("another number", || text(random) != before);
@@ -1750,12 +1777,6 @@ fn modules() {
     wait_until("workspace 3", is_there);
     assert_eq!(text("custom:broken"), None);
     assert!(reka.log().contains("bar.custom.broken: failed"), "{}", reka.log());
-
-    wait_until("the disk", || text("disk").is_some_and(|text| text.ends_with('o')));
-    wait_until("the traffic", || {
-        let rates = reka.cells("traffic");
-        rates.len() == 2 && rates.iter().all(|rate| rate["text"].as_str().unwrap().ends_with("o/s"))
-    });
 
     // Only what is in the bar runs.
     reka.configure(&options.replace("echo Hello", "echo Bye").replace("\"custom:random\", ", ""));
@@ -1808,7 +1829,9 @@ fn mixer() {
     // This version of Wine does not know the applications, and is always as loud.
     if !is_wine() {
         wait_until("the application", || app() != Value::Null);
-        assert_eq!((&app()["percent"], &app()["name"]), (&json!(100), &json!("testwin")));
+        // The description of the program, which is the same for all of ours.
+        assert_eq!(app()["percent"], 100);
+        assert_eq!(app()["name"], "Reka, gestionnaire de fenêtres");
 
         // A quarter of the way.
         let slider = rect(&json!({ "rect": app()["slider"] }));
@@ -1842,6 +1865,63 @@ fn mixer() {
     }
     press(&[VK_ESCAPE]);
     reka.wait_no_panel();
+    reka.quit();
+}
+
+/// The levels of the music follow what is heard.
+#[test]
+fn visualizer() {
+    if std::env::var_os("REKA_SOUND").is_none() || is_wine() {
+        eprintln!("skipped: needs Windows and a sound card");
+        return;
+    }
+    let config = "[bar]\nenabled = true\nright = ['clock']\nvisualizer = true";
+    let reka = Reka::start_with_bar("visualizer", config);
+    let _player = Window::open("T1", Rect::new(60, 170, 320, 240), &["music", "tone=440"]);
+    let find = |icon: &str| {
+        reka.cells("music").into_iter().find(|cell| cell["icon"] == icon).unwrap_or_default()
+    };
+    let levels = || -> Vec<i64> {
+        let levels = find("Levels")["levels"].as_array().cloned().unwrap_or_default();
+        levels.iter().map(|level| level.as_i64().unwrap()).collect()
+    };
+    let is_heard = || {
+        let levels = levels();
+        // This tone is in the middle.
+        levels.len() == 8 && levels[3] > 90 && levels[0] < 50 && levels[7] < 50
+    };
+    wait_until("the tone", is_heard);
+    let used = reka.cpu_usage(Duration::from_secs(3));
+    eprintln!("with music: {used:.1}% of a processor");
+    assert!(used < 25.0);
+
+    // The buttons stay where they are during a pause.
+    let place = || find("Pause")["rect"].clone();
+    let before = place();
+    click(rect(&find("Pause")));
+    wait_until("the pause", || find("Play") != Value::Null);
+    wait_equal("silence", levels, vec![0; 8]);
+    assert_eq!(find("Play")["rect"], before);
+    click(rect(&find("Play")));
+    wait_until("the tone again", is_heard);
+
+    reka.configure(&config.replace("visualizer = true", "visualizer = false"));
+    wait_until("no levels", || find("Levels") == Value::Null && find("Pause") != Value::Null);
+    reka.quit();
+}
+
+/// It is always there, so it must cost nothing.
+#[test]
+fn rests() {
+    let reka = Reka::start_with_bar("rests", WITH_BAR);
+    let windows = [1, 2, 3].map(Window::tile);
+    reka.wait_focus(&windows[2]);
+    wait_until("the bar", || !reka.cells("clock").is_empty());
+    // The first seconds are busy with the list of programs.
+    wait_until("the programs", || reka.log().contains("programs"));
+    let used = reka.cpu_usage(Duration::from_secs(4));
+    eprintln!("at rest: {used:.1}% of a processor");
+    assert!(used < 10.0);
     reka.quit();
 }
 
