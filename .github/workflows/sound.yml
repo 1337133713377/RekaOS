@@ -1,16 +1,19 @@
 name: Son
 
-# The computers of GitHub have no sound card. This gives a virtual one to the test that
-# needs it, in its own workflow: nothing from elsewhere may be there when the programs that
+# The computers of GitHub have no sound card. This gives a virtual one to the tests that
+# need it, in its own workflow: nothing from elsewhere may be there when the programs that
 # are published are built.
 on:
   push:
     paths:
       - .github/workflows/sound.yml
+      - crates/reka-core/src/mixer.rs
+      - crates/reka-core/src/spectrum.rs
       - crates/reka/examples/testwin.rs
       - crates/reka/src/ui/audio.rs
       - crates/reka/src/ui/mixer.rs
       - crates/reka/src/ui/status.rs
+      - crates/reka/src/ui/visualizer.rs
   workflow_dispatch:
 
 permissions:
@@ -27,27 +30,39 @@ jobs:
   sound:
     name: Carte son virtuelle
     runs-on: windows-2022
-    timeout-minutes: 20
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v5
       - name: Install Scream, a sound card that only exists for Windows
+        timeout-minutes: 3
+        shell: powershell
         run: |
           $ErrorActionPreference = 'Stop'
+          $ProgressPreference = 'SilentlyContinue'
           $url = 'https://github.com/duncanthrax/scream/releases/download/4.0/Scream4.0.zip'
-          Invoke-WebRequest $url -OutFile "$env:RUNNER_TEMP/scream.zip"
-          Get-FileHash "$env:RUNNER_TEMP/scream.zip" | Format-List
-          Expand-Archive "$env:RUNNER_TEMP/scream.zip" "$env:RUNNER_TEMP/scream"
-          $files = Get-ChildItem "$env:RUNNER_TEMP/scream" -Recurse -File
-          $files.FullName
-          $driver = $files | Where-Object { $_.FullName -match 'x64\\Scream\.(inf|sys)$' }
-          $devcon = $files | Where-Object Name -eq 'devcon-x64.exe' | Select-Object -First 1
-          # Its publisher is trusted for the time of this test, instead of being asked about.
-          $signer = (Get-AuthenticodeSignature ($driver | Where-Object Extension -eq '.sys')).SignerCertificate
-          $store = [System.Security.Cryptography.X509Certificates.X509Store]::new('TrustedPublisher', 'LocalMachine')
-          $store.Open('ReadWrite'); $store.Add($signer); $store.Close()
-          & $devcon.FullName install ($driver | Where-Object Extension -eq '.inf').FullName '*Scream'
+          $hash = 'FA33E25F9A46C61E4E0CD83362C51C3D2A45C6FE4091AAD7507E240E40F1A520'
+          $zip = "$env:RUNNER_TEMP\scream.zip"
+          Invoke-WebRequest $url -OutFile $zip -UseBasicParsing
+          if ((Get-FileHash $zip).Hash -ne $hash) { throw 'Scream is not the expected one' }
+          Expand-Archive $zip "$env:RUNNER_TEMP\scream"
+          $install = "$env:RUNNER_TEMP\scream\Install"
+          $driver = "$install\driver\x64"
+          # Its certificate expired, and Windows would ask what to do. This computer only
+          # exists for this test: it trusts itself instead.
+          $certificate = New-SelfSignedCertificate -Type CodeSigningCert `
+            -Subject 'CN=Reka tests' -CertStoreLocation Cert:\LocalMachine\My
+          foreach ($name in 'Root', 'TrustedPublisher') {
+            $store = New-Object System.Security.Cryptography.X509Certificates.X509Store `
+              $name, 'LocalMachine'
+            $store.Open('ReadWrite'); $store.Add($certificate); $store.Close()
+          }
+          Set-AuthenticodeSignature "$driver\scream.cat" $certificate -HashAlgorithm SHA256 |
+            Format-List Status, StatusMessage
+          # This one never asks.
+          pnputil /add-driver "$driver\Scream.inf"
+          & "$install\helpers\devcon-x64.exe" install "$driver\Scream.inf" '*Scream'
           Start-Service Audiosrv
-          Get-CimInstance Win32_SoundDevice | Format-List Name, Status
+          Get-PnpDevice -Class MEDIA, AudioEndpoint | Format-Table Status, FriendlyName
       - run: cargo build --locked -p reka --example testwin
       - run: cargo test --locked -p reka --test e2e -- --test-threads=1 --show-output --exact mixer
         env:

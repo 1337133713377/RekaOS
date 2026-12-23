@@ -1743,7 +1743,11 @@ fn modules() {
     reka.click_cell(random, 0);
     wait_until("another number", || text(random) != before);
     reka.click_cell(hello, 0);
-    wait_until("workspace 3", || reka.get("workspaces")[0]["id"] == 3);
+    let is_there = || {
+        let workspaces = reka.get("workspaces");
+        workspaces.as_array().unwrap().iter().any(|w| w["id"] == 3 && w["focused"] == true)
+    };
+    wait_until("workspace 3", is_there);
     assert_eq!(text("custom:broken"), None);
     assert!(reka.log().contains("bar.custom.broken: failed"), "{}", reka.log());
 
