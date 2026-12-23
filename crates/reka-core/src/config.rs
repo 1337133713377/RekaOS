@@ -21,7 +21,7 @@ const VERSION: u32 = 3;
 
 /// Default bindings that appeared with each version. Older files get them too, as long
 /// as nothing in there uses the same keys or does the same thing.
-const NEW_BINDS: &[(u32, &[&str])] = &[(2, &["Mod+B"])];
+const NEW_BINDS: &[(u32, &[&str])] = &[(2, &["Mod+B"]), (3, &["Mod+F1"])];
 
 /// Digests of the previous [`DEFAULT_TOML`]s, from [`digest`].
 const OLD_DEFAULTS: [u64; 2] = [0x8002_4732_a1eb_9a09, 0xda45_0ebc_2937_6726];
@@ -106,6 +106,13 @@ pub struct Color {
     pub b: u8,
 }
 
+impl Color {
+    /// The same color, see-through: 0 is invisible, 255 opaque.
+    pub const fn alpha(self, alpha: u8) -> Rgba {
+        Rgba { color: self, alpha }
+    }
+}
+
 impl TryFrom<String> for Color {
     type Error = String;
 
@@ -132,6 +139,12 @@ impl<'de> Deserialize<'de> for Color {
 pub struct Rgba {
     pub color: Color,
     pub alpha: u8,
+}
+
+impl From<Color> for Rgba {
+    fn from(color: Color) -> Self {
+        color.alpha(255)
+    }
 }
 
 impl TryFrom<String> for Rgba {

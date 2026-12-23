@@ -10,7 +10,7 @@ use crate::action::Action;
 
 pub type Binds = HashMap<KeyCombo, Action>;
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct Mods {
     pub logo: bool,
     pub alt: bool,

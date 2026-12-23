@@ -40,8 +40,11 @@ exécutables arrivent dans `target\release`.
 
 ## Raccourcis par défaut
 
+`Win+F1` affiche ceux de votre configuration. Reka les montre aussi au premier lancement.
+
 | Touches | Action |
 | --- | --- |
+| `Win+F1` | aide-mémoire des raccourcis |
 | `Win+Entrée` | ouvrir Windows Terminal |
 | `Win+Q` | fermer la fenêtre |
 | `Win+flèches` | changer de fenêtre, ou d'écran au bord |
@@ -98,6 +101,14 @@ masquage automatique dans les paramètres de Windows.
 ([contenu](config/default.toml)). En cas d'erreur, Reka l'affiche et garde la
 configuration précédente.
 
+`theme = "nord"` recolore tout d'un coup. Seize thèmes sont fournis : Catppuccin (mocha,
+macchiato, frappe, latte), Dracula, Everforest, Gruvbox (sombre et clair), Kanagawa, Nord,
+OLED, One Dark, Rosé Pine (sombre et clair), Solarized et Tokyo Night. Chaque couleur peut
+ensuite être remplacée dans `[bar]` et `[border]`.
+
+Une nouvelle version de Reka n'efface jamais vos réglages. Elle ajoute seulement ses nouveaux
+raccourcis, si leurs touches sont libres.
+
 ```powershell
 rekactl check            # vérifie le fichier
 rekactl actions          # liste les actions utilisables
@@ -139,7 +150,7 @@ En cas de problème, le journal est dans `%LOCALAPPDATA%\reka\reka.log`. La vari
 
 ```powershell
 cargo test -p reka-core                              # logique et fuzzing, sur tout système
-cargo run -p reka --example barshot -- <dossier>     # dessine la barre dans des images
+cargo run -p reka --example shots -- <dossier>       # dessine l'interface dans des images
 cargo build -p reka --example testwin                # fenêtre utilisée par la suite :
 cargo test -p reka --test e2e -- --test-threads=1    # pilote le vrai Reka ; ne touchez à rien
 ```

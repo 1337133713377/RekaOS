@@ -39,8 +39,9 @@ use crate::files::{self, Stamp};
 use crate::ipc::{Request, Response, Topic};
 use crate::session::{self, Original};
 use crate::shell::Shell;
+use crate::ui::{Overlay, Spot};
 use crate::window::{self, Class, Margins};
-use crate::{bar, keyboard, monitors, mouse, Event, WindowEvent};
+use crate::{keyboard, monitors, mouse, ui, Event, WindowEvent};
 
 /// Time given to applications to act on a position change.
 const SETTLE: Duration = Duration::from_millis(100);
@@ -98,11 +99,13 @@ impl Managed {
 
 pub struct App {
     events: Receiver<Event>,
-    config: Config,
+    config: Arc<Config>,
     config_path: PathBuf,
     loaded_stamp: Stamp,
     /// Stamp of the previous poll: the file is read once it stopped changing.
     seen_stamp: Stamp,
+    /// There was no configuration file before us.
+    first_run: bool,
     next_sweep: Instant,
     wm: Wm,
     managed: HashMap<WindowId, Managed>,
@@ -124,7 +127,6 @@ pub struct App {
     foreground_due: Option<(Instant, Duration)>,
     spawned: Option<Instant>,
     borders_supported: bool,
-    bar: Arc<BarOptions>,
     /// Toggled by the user, until the next start.
     bar_shown: bool,
     /// Something that the bar shows may have changed.
@@ -147,18 +149,19 @@ impl App {
             report(format!("{e}\n\nLa configuration par défaut est utilisée en attendant."));
             Config::default()
         });
-        // On first run, loading is what created the file.
+        // Loading creates the missing file.
+        let first_run = loaded_stamp.is_none();
         let loaded_stamp = loaded_stamp.or_else(|| files::stamp(&config_path));
-        let bar = Arc::new(config.bar.clone());
-        let wm = Wm::new(config.layout.clone(), usable_monitors(&bar, true))
+        let wm = Wm::new(config.layout.clone(), usable_monitors(&config.bar, true))
             .ok_or("no usable monitor")?;
         let now = Instant::now();
         let mut app = Self {
             events,
-            config,
+            config: Arc::new(config),
             config_path,
             loaded_stamp,
             seen_stamp: loaded_stamp,
+            first_run,
             next_sweep: now + SWEEP,
             wm,
             managed: HashMap::new(),
@@ -174,7 +177,6 @@ impl App {
             foreground_due: None,
             spawned: None,
             borders_supported: true,
-            bar,
             bar_shown: true,
             bar_due: true,
             dirty: true,
@@ -191,6 +193,9 @@ impl App {
     /// Runs until the user quits, then puts every window back.
     pub fn run(mut self) {
         self.sync();
+        if self.first_run {
+            self.toggle_panel(Overlay::Sheet);
+        }
         while !self.quit {
             let first = if self.animator.is_idle() {
                 self.events.recv_timeout(self.time_to_next_deadline()).ok()
@@ -220,7 +225,7 @@ impl App {
 
     fn shut_down(mut self) {
         // First, so that maximized windows get the whole screen back.
-        bar::stop();
+        ui::stop();
         log::info!("restoring {} windows", self.managed.len());
         for (id, m) in &mut self.managed {
             if std::mem::take(&mut m.marked_fullscreen) {
@@ -239,10 +244,6 @@ impl App {
         self.animator.duration = self.config.animations.duration();
         self.animator.curve = self.config.animations.curve;
         self.wm.set_options(self.config.layout.clone());
-        if *self.bar != self.config.bar {
-            self.bar = Arc::new(self.config.bar.clone());
-            self.on_displays_changed();
-        }
         self.dirty = true;
     }
 
@@ -251,8 +252,11 @@ impl App {
         match files::load_config(&self.config_path) {
             Ok(config) => {
                 log::info!("configuration reloaded");
-                self.config = config;
+                let old = std::mem::replace(&mut self.config, Arc::new(config));
                 self.configure();
+                if old.bar != self.config.bar {
+                    self.on_displays_changed();
+                }
             }
             Err(e) => report(format!("{e}\n\nLa configuration précédente reste active.")),
         }
@@ -276,6 +280,11 @@ impl App {
             Event::ExplorerRestarted => self.on_explorer_restarted(),
             Event::Action(action) => self.act(&action),
             Event::MouseOver(id) => self.on_mouse_over(id),
+            // Unless the user already went somewhere else.
+            Event::PanelClosed if window::foreground().is_none_or(window::is_ours) => {
+                (self.refocus, self.dirty) = (true, true);
+            }
+            Event::PanelClosed => {}
             Event::Request(request, reply) => {
                 let response = self.answer(request);
                 // The client may have given up.
@@ -440,7 +449,7 @@ impl App {
 
     fn on_displays_changed(&mut self) {
         self.bar_due = true;
-        if !self.wm.set_monitors(usable_monitors(&self.bar, self.bar_shown)) {
+        if !self.wm.set_monitors(usable_monitors(&self.config.bar, self.bar_shown)) {
             return;
         }
         // The system moved windows around on its own.
@@ -778,12 +787,19 @@ impl App {
                     self.bar_shown = !self.bar_shown;
                     self.on_displays_changed();
                 }
+                Action::ShowBinds => self.toggle_panel(Overlay::Sheet),
                 Action::Quit => self.quit = true,
                 other => log::error!("unhandled action: {other}"),
             }
         }
         // Right away, so that later events of the same batch see the new focus.
         self.sync();
+    }
+
+    /// Opens or closes a panel on the focused monitor.
+    fn toggle_panel(&mut self, overlay: Overlay) {
+        let (work, scale) = self.wm.focused_screen();
+        ui::toggle(overlay, Spot { work, scale });
     }
 
     fn spawn(&mut self, command: &str) {
@@ -818,7 +834,8 @@ impl App {
         let value = match topic {
             Topic::Version => Ok(json!(env!("CARGO_PKG_VERSION"))),
             Topic::Monitors => serde_json::to_value(snapshot.monitors),
-            Topic::Bar => Ok(bar::view()),
+            Topic::Bar => Ok(ui::view()),
+            Topic::Panel => Ok(ui::panel_view()),
             Topic::Workspaces => serde_json::to_value(snapshot.workspaces),
             Topic::Windows => snapshot
                 .windows
@@ -838,12 +855,13 @@ impl App {
     // ----- Status bar -----
 
     fn publish_bar(&mut self) {
-        if !self.bar.enabled || !self.bar_shown {
-            return bar::publish(&self.bar, Vec::new());
+        if !self.config.bar.enabled || !self.bar_shown {
+            return ui::publish(&self.config, Vec::new());
         }
         // Games, videos and other windows that are not ours can be fullscreen too.
         let foreign = window::foreground()
-            .filter(|id| !self.managed.contains_key(id) && !window::is_shell(*id))
+            .filter(|id| !self.managed.contains_key(id))
+            .filter(|id| !window::is_shell(*id) && !window::is_ours(*id))
             .and_then(window::outer_rect);
         let snapshot = self.wm.snapshot();
         let places = snapshot.monitors.iter().map(|m| {
@@ -860,7 +878,7 @@ impl App {
                     && w.workspace == m.active_workspace
                     && matches!(w.fullscreen, Some(Fullscreen::Managed | Fullscreen::App))
             });
-            bar::Place {
+            ui::Place {
                 monitor: m.id.clone(),
                 bounds: m.bounds,
                 scale: m.scale,
@@ -868,7 +886,7 @@ impl App {
                 screen,
             }
         });
-        bar::publish(&self.bar, places.collect());
+        ui::publish(&self.config, places.collect());
     }
 
     // ----- Applying the state -----

@@ -29,7 +29,7 @@ static SUSPENDED: AtomicBool = AtomicBool::new(false);
 const SIGNATURE: usize = 0x5245_4B41;
 
 /// An unassigned virtual key, which no application reacts to.
-const VK_NOTHING: VIRTUAL_KEY = VIRTUAL_KEY(0xE8);
+pub const VK_NOTHING: VIRTUAL_KEY = VIRTUAL_KEY(0xE8);
 
 thread_local! {
     static GRABBER: RefCell<Grabber> = RefCell::default();

@@ -193,6 +193,12 @@ impl Wm {
         self.monitors.iter().map(|m| m.info.bounds)
     }
 
+    /// Work area and scale of the focused monitor.
+    pub fn focused_screen(&self) -> (Rect, f64) {
+        let info = &self.monitors[self.focused_monitor].info;
+        (info.work, info.scale)
+    }
+
     /// Bounds of the monitor holding the window's workspace.
     pub fn bounds_for(&self, id: WindowId) -> Option<Rect> {
         let ws = self.workspaces.get(&self.windows.get(&id)?.workspace)?;
@@ -751,6 +757,7 @@ impl Wm {
             | Action::ReloadConfig
             | Action::ToggleBinds
             | Action::ToggleBar
+            | Action::ShowBinds
             | Action::Quit => return false,
         }
         true

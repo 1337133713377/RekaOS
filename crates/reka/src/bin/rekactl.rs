@@ -30,7 +30,7 @@ Contrôle le gestionnaire de fenêtres Reka.
   rekactl start               lance Reka
   rekactl <action>            exécute une action, par exemple « focus-workspace 3 »
   rekactl actions             liste les actions
-  rekactl get <sujet>         affiche l'état en JSON : windows, workspaces, monitors, bar, version
+  rekactl get <sujet>         affiche l'état en JSON : windows, workspaces, monitors, bar, panel, version
   rekactl check [fichier]     vérifie la configuration
   rekactl autostart <on|off>  lance ou non Reka à l'ouverture de session
   rekactl restore             remet en place les fenêtres perdues après un plantage
@@ -53,7 +53,7 @@ Contrôle le gestionnaire de fenêtres Reka.
             ["--version" | "-V"] => println!("rekactl {}", env!("CARGO_PKG_VERSION")),
             ["actions"] => {
                 for (usage, help) in action::catalog() {
-                    println!("{usage:<34}{help}");
+                    println!("{usage:<36}{help}");
                 }
             }
             ["start"] => start()?,
@@ -71,7 +71,7 @@ Contrôle le gestionnaire de fenêtres Reka.
             ["get", topic] => {
                 let topic: Topic = serde_json::from_value((*topic).into()).map_err(|_| {
                     format!(
-                        "sujet inconnu « {topic} » : windows, workspaces, monitors, bar ou version"
+                        "sujet inconnu « {topic} » : windows, workspaces, monitors, bar, panel ou version"
                     )
                 })?;
                 let value = ask(&Request::Get(topic))?;

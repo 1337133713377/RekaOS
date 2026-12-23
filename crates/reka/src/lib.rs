@@ -5,7 +5,6 @@
 
 pub mod app;
 pub mod autostart;
-pub mod bar;
 pub mod files;
 pub mod ipc;
 pub mod keyboard;
@@ -15,6 +14,7 @@ pub mod monitors;
 pub mod mouse;
 pub mod session;
 pub mod shell;
+pub mod ui;
 pub mod window;
 
 use std::sync::mpsc::Sender;
@@ -33,6 +33,8 @@ pub enum Event {
     Action(Action),
     /// The mouse entered another window.
     MouseOver(WindowId),
+    /// A panel of ours has no use for the focus anymore.
+    PanelClosed,
     Request(ipc::Request, Sender<ipc::Response>),
 }
 

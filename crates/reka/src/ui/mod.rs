@@ -1,0 +1,573 @@
+//! Everything that Reka displays, on its own thread: the status bars, one per monitor,
+//! and one panel at a time over the rest.
+//!
+//! The window manager [`publish`]es what it knows, two other threads watch the system
+//! and the media players, and windows redraw when something they show changed. None of
+//! them ever waits for this thread, and nothing here can block the window manager.
+
+pub mod bar;
+pub mod canvas;
+pub mod media;
+pub mod panel;
+pub mod sheet;
+pub mod status;
+
+use std::cell::{Cell, RefCell};
+use std::mem::size_of;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::mpsc::{self, Sender};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+use std::time::{Duration, Instant};
+
+use reka_core::bar::{content, Command, Module, Screen, Song, Status};
+use reka_core::{Config, Point, Rect, WindowId};
+use serde_json::{json, Value};
+use windows::core::{w, Error, Result};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
+use windows::Win32::Graphics::Gdi::ScreenToClient;
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Threading::{GetCurrentThreadId, INFINITE};
+use windows::Win32::UI::Controls::WM_MOUSELEAVE;
+use windows::Win32::UI::Input::KeyboardAndMouse::{TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT};
+use windows::Win32::UI::Shell::ABN_POSCHANGED;
+use windows::Win32::UI::WindowsAndMessaging::*;
+
+use self::bar::{collect, Bar};
+use self::canvas::Canvas;
+use self::panel::Panel;
+use self::sheet::Sheet;
+use crate::keyboard::VK_NOTHING;
+use crate::{send, session, window, Event};
+
+/// One monitor, for [`publish`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct Place {
+    pub monitor: String,
+    pub bounds: Rect,
+    pub scale: f64,
+    /// Something covers the whole monitor: the bar goes away.
+    pub covered: bool,
+    pub screen: Screen,
+}
+
+/// What can be displayed over everything else.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Overlay {
+    Sheet,
+}
+
+/// Where a panel appears.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Spot {
+    pub work: Rect,
+    pub scale: f64,
+}
+
+/// A window over the rest. It has the keyboard, and goes away when it loses it.
+trait View {
+    fn panel(&self) -> &Panel;
+    fn handle(&mut self, input: Input) -> Reaction;
+    /// For `rekactl get panel`.
+    fn describe(&self) -> Value;
+}
+
+/// What a view wants after some input.
+#[derive(Clone, Debug, Default, PartialEq)]
+struct Reaction {
+    close: bool,
+    run: Option<Command>,
+}
+
+impl Reaction {
+    const CLOSE: Self = Self { close: true, run: None };
+}
+
+/// What the other threads say, read by this one.
+struct Shared {
+    config: Arc<Config>,
+    /// Where the bars go. Empty when there are none.
+    places: Vec<Place>,
+    status: Status,
+    song: Option<Song>,
+    /// Opens a panel, or closes it if it is already there.
+    toggle: Option<(Overlay, Spot)>,
+    /// Told once everything is cleaned up.
+    quit: Option<Sender<()>>,
+    /// What is displayed, for `rekactl get bar` and `rekactl get panel`.
+    view: Value,
+    panel_view: Value,
+}
+
+static SHARED: OnceLock<Mutex<Shared>> = OnceLock::new();
+/// This thread, or 0.
+static THREAD: AtomicU32 = AtomicU32::new(0);
+
+fn shared() -> MutexGuard<'static, Shared> {
+    let new = || {
+        Mutex::new(Shared {
+            config: Arc::default(),
+            places: Vec::new(),
+            status: Status::default(),
+            song: None,
+            toggle: None,
+            quit: None,
+            view: json!([]),
+            panel_view: Value::Null,
+        })
+    };
+    SHARED.get_or_init(new).lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Makes the thread look at the shared state.
+fn wake() {
+    let thread = THREAD.load(Ordering::Acquire);
+    if thread != 0 {
+        // SAFETY: no pointers involved. Fails only if the thread is gone.
+        let _ = unsafe { PostThreadMessageW(thread, WM_NULL, WPARAM(0), LPARAM(0)) };
+    }
+}
+
+fn change<T: PartialEq>(field: impl Fn(&mut Shared) -> &mut T, value: T) {
+    let changed = {
+        let mut shared = shared();
+        let field = field(&mut shared);
+        let changed = *field != value;
+        *field = value;
+        changed
+    };
+    if changed {
+        wake();
+    }
+}
+
+/// Starts the threads. Bars appear with the first call to [`publish`].
+pub fn start() -> std::io::Result<()> {
+    std::thread::Builder::new().name("ui".into()).spawn(|| {
+        if std::panic::catch_unwind(run).is_err() {
+            log::error!("the interface crashed");
+        }
+        THREAD.store(0, Ordering::Release);
+        if let Some(done) = shared().quit.take() {
+            let _ = done.send(());
+        }
+    })?;
+    Ok(())
+}
+
+/// Says where the bars go and what the window manager knows. No place, no bar.
+pub fn publish(config: &Arc<Config>, places: Vec<Place>) {
+    let changed = {
+        let mut shared = shared();
+        let changed = !Arc::ptr_eq(&shared.config, config) || shared.places != places;
+        shared.config = config.clone();
+        shared.places = places;
+        changed
+    };
+    if changed {
+        wake();
+    }
+}
+
+/// Opens a panel, or closes it.
+pub fn toggle(overlay: Overlay, spot: Spot) {
+    shared().toggle = Some((overlay, spot));
+    wake();
+}
+
+/// Removes everything, and gives the room of the bars back.
+pub fn stop() {
+    let (sender, done) = mpsc::channel();
+    shared().quit = Some(sender);
+    if THREAD.load(Ordering::Acquire) == 0 {
+        return;
+    }
+    wake();
+    // Explorer may be stuck: leave without it.
+    if done.recv_timeout(Duration::from_secs(2)).is_err() {
+        log::warn!("the interface did not stop in time");
+    }
+}
+
+/// What the bars display, monitor by monitor.
+pub fn view() -> Value {
+    shared().view.clone()
+}
+
+/// The panel that is open, or null.
+pub fn panel_view() -> Value {
+    shared().panel_view.clone()
+}
+
+// ----- Messages -----
+
+const WM_APPBAR: u32 = WM_APP + 1;
+
+/// Points are in pixels from the corner of the window.
+#[derive(Clone, Copy, Debug)]
+enum Input {
+    Hover(Point),
+    Leave,
+    Click(Point),
+    RightClick(Point),
+    Wheel(i32, Point),
+    /// Virtual key code.
+    Key(u8),
+    /// Another window got the keyboard.
+    Deactivated,
+    /// Asked to close, by Alt+F4 or another program.
+    Close,
+    /// Other bars moved.
+    Rearrange,
+    ExplorerRestarted,
+}
+
+thread_local! {
+    /// The window procedure only takes notes. Many system calls send messages back
+    /// before they return, so acting from there would be reentrant.
+    static INPUTS: RefCell<Vec<(HWND, Input)>> = const { RefCell::new(Vec::new()) };
+    static TASKBAR_CREATED: Cell<u32> = const { Cell::new(0) };
+}
+
+unsafe extern "system" fn on_message(h: HWND, message: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+    let point = || Point { x: i32::from(l.0 as i16), y: i32::from((l.0 >> 16) as i16) };
+    let note = |input| {
+        INPUTS.with_borrow_mut(|inputs| inputs.push((h, input)));
+        // Sent messages do not end the wait of the thread.
+        wake();
+    };
+    match message {
+        WM_MOUSEMOVE => note(Input::Hover(point())),
+        WM_MOUSELEAVE => note(Input::Leave),
+        WM_LBUTTONUP => note(Input::Click(point())),
+        WM_RBUTTONUP => note(Input::RightClick(point())),
+        WM_MOUSEWHEEL => {
+            let mut p = POINT { x: point().x, y: point().y };
+            // SAFETY: `p` is writable. This message has screen coordinates.
+            let _ = unsafe { ScreenToClient(h, &mut p) };
+            let turns = i32::from((w.0 >> 16) as i16);
+            note(Input::Wheel(turns, Point { x: p.x, y: p.y }));
+        }
+        // Includes the key that the bindings press to hide the others.
+        WM_KEYDOWN | WM_SYSKEYDOWN if w.0 == usize::from(VK_NOTHING.0) => {}
+        WM_KEYDOWN => note(Input::Key(w.0 as u8)),
+        WM_ACTIVATE if w.0 as u16 == WA_INACTIVE as u16 => note(Input::Deactivated),
+        // Clicking on a bar must not take the focus away.
+        WM_MOUSEACTIVATE => return LRESULT(MA_NOACTIVATE as isize),
+        // The cursor is chosen when the mouse moves.
+        WM_SETCURSOR => return LRESULT(1),
+        WM_CLOSE => note(Input::Close),
+        WM_APPBAR if w.0 as u32 == ABN_POSCHANGED => note(Input::Rearrange),
+        WM_APPBAR => {}
+        m if m == TASKBAR_CREATED.get() && m != 0 => note(Input::ExplorerRestarted),
+        // SAFETY: the arguments are the ones we received.
+        _ => return unsafe { DefWindowProcW(h, message, w, l) },
+    }
+    LRESULT(0)
+}
+
+/// Shows the right cursor, and asks to be told when the mouse leaves the window.
+fn set_cursor(h: HWND, clickable: bool) {
+    let mut track = TRACKMOUSEEVENT {
+        cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
+        dwFlags: TME_LEAVE,
+        hwndTrack: h,
+        dwHoverTime: 0,
+    };
+    // SAFETY: the structure is fully initialized, and system cursors are shared: they
+    // must not be released.
+    unsafe {
+        let _ = TrackMouseEvent(&mut track);
+        if let Ok(cursor) = LoadCursorW(None, if clickable { IDC_HAND } else { IDC_ARROW }) {
+            SetCursor(Some(cursor));
+        }
+    }
+}
+
+// ----- The thread -----
+
+fn run() {
+    let mut message = MSG::default();
+    // SAFETY: `message` is writable. The class and its procedure live as long as the
+    // program. Peeking creates the message queue, before anyone posts to it.
+    unsafe {
+        let _ = PeekMessageW(&mut message, None, 0, 0, PM_NOREMOVE);
+        TASKBAR_CREATED.set(RegisterWindowMessageW(w!("TaskbarCreated")));
+        let class = WNDCLASSW {
+            lpfnWndProc: Some(on_message),
+            hInstance: GetModuleHandleW(None).unwrap_or_default().into(),
+            lpszClassName: panel::CLASS,
+            ..Default::default()
+        };
+        RegisterClassW(&class);
+        THREAD.store(GetCurrentThreadId(), Ordering::Release);
+    }
+    let status = status::start(|status| change(|s| &mut s.status, status));
+    let media = media::start(|song| change(|s| &mut s.song, song));
+    let complain = |e: &std::io::Error| log::error!("could not start a thread: {e}");
+    let mut ui = Ui {
+        status: status.inspect_err(complain).ok(),
+        media: media.inspect_err(complain).ok(),
+        watching: None,
+        canvas: None,
+        bars: Vec::new(),
+        saved: Vec::new(),
+        open: None,
+        error: String::new(),
+    };
+    while ui.refresh() {
+        wait(ui.deadline());
+        // SAFETY: `message` is writable.
+        unsafe {
+            while PeekMessageW(&mut message, None, 0, 0, PM_REMOVE).as_bool() {
+                DispatchMessageW(&message);
+            }
+        }
+        for (window, input) in INPUTS.take() {
+            ui.handle(window, input);
+        }
+    }
+    ui.open = None;
+    ui.bars.clear();
+    ui.save();
+}
+
+/// Returns when a message comes, or at the deadline.
+fn wait(deadline: Option<Instant>) {
+    let timeout = deadline.map_or(INFINITE, |when| {
+        let left = when.saturating_duration_since(Instant::now());
+        // Rounded up, not to wake up just before.
+        left.as_millis().min(60_000) as u32 + 1
+    });
+    // SAFETY: no handles to wait for.
+    unsafe { MsgWaitForMultipleObjectsEx(None, timeout, QS_ALLINPUT, MWMO_INPUTAVAILABLE) };
+}
+
+/// Time given to the window manager to focus another window, before a panel closes.
+const CLOSE_DELAY: Duration = Duration::from_millis(200);
+
+struct Open {
+    view: Box<dyn View>,
+    /// Invisible, and waiting for the focus to go elsewhere until then.
+    closing: Option<Instant>,
+}
+
+struct Ui {
+    status: Option<Sender<status::Message>>,
+    media: Option<Sender<media::Message>>,
+    /// What the two other threads were told about.
+    watching: Option<Arc<Config>>,
+    canvas: Option<Canvas>,
+    bars: Vec<Bar>,
+    /// Those that the crash recovery knows about.
+    saved: Vec<WindowId>,
+    open: Option<Open>,
+    /// Last drawing error, to log it once.
+    error: String,
+}
+
+impl Ui {
+    /// Makes the windows match the shared state. Returns false to stop.
+    fn refresh(&mut self) -> bool {
+        let (config, places, status, song, toggle) = {
+            let mut shared = shared();
+            if shared.quit.is_some() {
+                return false;
+            }
+            let toggle = shared.toggle.take();
+            let Shared { config, places, status, song, .. } = &*shared;
+            (config.clone(), places.clone(), status.clone(), song.clone(), toggle)
+        };
+        self.watch(&config, !places.is_empty());
+        self.bars.retain(|bar| places.iter().any(|p| p.monitor == bar.monitor));
+        for place in &places {
+            if let Err(e) = self.refresh_bar(place, &config, &status, song.as_ref()) {
+                self.fail(&e);
+            }
+        }
+        self.save();
+        if let Some((overlay, spot)) = toggle {
+            self.toggle(overlay, spot, &config);
+        }
+        let now = Instant::now();
+        self.open.take_if(|open| open.closing.is_some_and(|when| now >= when));
+
+        let mut shared = shared();
+        shared.view = self.bars.iter().map(Bar::describe).collect();
+        let open = self.open.as_ref().filter(|open| open.closing.is_none());
+        shared.panel_view = open.map_or(Value::Null, |open| open.view.describe());
+        true
+    }
+
+    /// When to refresh even if nothing happens.
+    fn deadline(&self) -> Option<Instant> {
+        self.open.as_ref()?.closing
+    }
+
+    fn canvas(&mut self) -> Result<&Canvas> {
+        if self.canvas.is_none() {
+            self.canvas = Some(Canvas::new()?);
+        }
+        self.canvas.as_ref().ok_or_else(Error::empty)
+    }
+
+    fn refresh_bar(
+        &mut self,
+        place: &Place,
+        config: &Arc<Config>,
+        status: &Status,
+        song: Option<&Song>,
+    ) -> Result<()> {
+        self.canvas()?;
+        let known = self.bars.iter().position(|bar| bar.monitor == place.monitor);
+        let index = match known {
+            Some(index) => index,
+            None => {
+                self.bars.push(Bar::new(place.monitor.clone())?);
+                self.bars.len() - 1
+            }
+        };
+        // Before Explorer makes room for it.
+        self.save();
+        let (bar, options) = (&mut self.bars[index], &config.bar);
+        bar.dock(place, options);
+        let content = collect(options, |module| content(module, &place.screen, status, song));
+        let drawn = match &self.canvas {
+            Some(canvas) => bar.draw(canvas, content, config),
+            None => Ok(()),
+        };
+        bar.panel.set_visible(!place.covered);
+        drawn
+    }
+
+    fn save(&mut self) {
+        let windows: Vec<WindowId> = self.bars.iter().map(|b| window::id(b.panel.hwnd)).collect();
+        if windows != self.saved {
+            if let Err(e) = session::save_bars(windows.clone()) {
+                log::warn!("could not prepare the crash recovery of the bar: {e}");
+            }
+            self.saved = windows;
+        }
+    }
+
+    fn fail(&mut self, e: &Error) {
+        // Start from scratch next time.
+        self.canvas = None;
+        let error = e.to_string();
+        if error != self.error {
+            log::error!("could not draw: {error}");
+            self.error = error;
+        }
+    }
+
+    // ----- Panels -----
+
+    fn toggle(&mut self, overlay: Overlay, spot: Spot, config: &Arc<Config>) {
+        if self.open.as_ref().is_some_and(|open| open.closing.is_none()) {
+            return self.close_panel();
+        }
+        let opened = self.canvas().and_then(|canvas| match overlay {
+            Overlay::Sheet => Sheet::open(canvas, spot, config),
+        });
+        match opened {
+            Ok(view) => {
+                window::focus(window::id(view.panel().hwnd));
+                self.open = Some(Open { view: Box::new(view), closing: None });
+            }
+            Err(e) => self.fail(&e),
+        }
+    }
+
+    /// Closing the active window would let the system choose the next one: the window
+    /// manager first gives the focus to the right one.
+    fn close_panel(&mut self) {
+        if let Some(open) = self.open.as_mut().filter(|open| open.closing.is_none()) {
+            open.view.panel().set_opacity(0);
+            open.closing = Some(Instant::now() + CLOSE_DELAY);
+            send(Event::PanelClosed);
+        }
+    }
+
+    // ----- The other threads -----
+
+    fn watch(&mut self, config: &Arc<Config>, on: bool) {
+        let wanted = on.then(|| config.clone());
+        let same = match (&wanted, &self.watching) {
+            (Some(new), Some(old)) => Arc::ptr_eq(new, old),
+            (new, old) => new.is_none() && old.is_none(),
+        };
+        if same {
+            return;
+        }
+        let music = wanted.as_ref().is_some_and(|c| c.bar.modules().any(|m| m == Module::Music));
+        self.tell_status(status::Message::Watch(wanted.clone()));
+        self.tell_media(media::Message::Watch(music));
+        self.watching = wanted;
+    }
+
+    fn tell_status(&self, message: status::Message) {
+        if let Some(status) = &self.status {
+            let _ = status.send(message);
+        }
+    }
+
+    fn tell_media(&self, message: media::Message) {
+        if let Some(media) = &self.media {
+            let _ = media.send(message);
+        }
+    }
+
+    // ----- Input -----
+
+    fn handle(&mut self, window: HWND, input: Input) {
+        if let Some(open) = self.open.as_mut().filter(|o| o.view.panel().hwnd == window) {
+            let reaction = match input {
+                Input::Deactivated => return self.open = None,
+                Input::Close => Reaction::CLOSE,
+                _ => open.view.handle(input),
+            };
+            if let Input::Hover(_) = input {
+                set_cursor(window, false);
+            }
+            self.run(reaction.run);
+            if reaction.close {
+                self.close_panel();
+            }
+            return;
+        }
+        match input {
+            Input::Rearrange => return self.bars.iter_mut().for_each(Bar::rearrange),
+            Input::ExplorerRestarted => return self.bars.iter_mut().for_each(Bar::forget_place),
+            _ => {}
+        }
+        let Some(bar) = self.bars.iter_mut().find(|bar| bar.panel.hwnd == window) else { return };
+        let command = match input {
+            Input::Click(at) => bar.click(at),
+            Input::RightClick(at) => bar.right_click(at),
+            Input::Wheel(delta, at) => bar.turn_wheel(delta, at),
+            Input::Hover(at) => {
+                bar.hover(Some(at));
+                None
+            }
+            Input::Leave => {
+                bar.hover(None);
+                None
+            }
+            _ => None,
+        };
+        self.run(command);
+    }
+
+    fn run(&self, command: Option<Command>) {
+        match command {
+            None => {}
+            Some(Command::Run(action)) => send(Event::Action(action)),
+            Some(Command::PlayPause) => self.tell_media(media::Message::PlayPause),
+            Some(Command::NextSong) => self.tell_media(media::Message::Next),
+            Some(Command::PreviousSong) => self.tell_media(media::Message::Previous),
+            Some(Command::ToggleMute) => self.tell_status(status::Message::ToggleMute),
+            Some(Command::ChangeVolume(by)) => {
+                self.tell_status(status::Message::ChangeVolume(by));
+            }
+        }
+    }
+}

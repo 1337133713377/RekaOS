@@ -47,117 +47,125 @@ pub enum Action {
     ReloadConfig,
     ToggleBar,
     ToggleBinds,
+    ShowBinds,
     Quit,
 }
 
 /// Every action without a free parameter: name, value, description.
 const SIMPLE: &[(&str, Action, &str)] = &[
-    ("focus-left", Action::Focus(Left), "focus the window (or monitor) on the left"),
-    ("focus-right", Action::Focus(Right), "focus the window (or monitor) on the right"),
-    ("focus-up", Action::Focus(Up), "focus the window (or monitor) above"),
-    ("focus-down", Action::Focus(Down), "focus the window (or monitor) below"),
-    ("focus-column-first", Action::FocusColumnFirst, "focus the first column (scrolling)"),
-    ("focus-column-last", Action::FocusColumnLast, "focus the last column (scrolling)"),
-    ("focus-monitor-left", Action::FocusMonitor(Left), "focus the monitor on the left"),
-    ("focus-monitor-right", Action::FocusMonitor(Right), "focus the monitor on the right"),
-    ("focus-monitor-up", Action::FocusMonitor(Up), "focus the monitor above"),
-    ("focus-monitor-down", Action::FocusMonitor(Down), "focus the monitor below"),
+    ("focus-left", Action::Focus(Left), "fenêtre de gauche, ou écran de gauche au bord"),
+    ("focus-right", Action::Focus(Right), "fenêtre de droite, ou écran de droite au bord"),
+    ("focus-up", Action::Focus(Up), "fenêtre du dessus, ou écran du dessus au bord"),
+    ("focus-down", Action::Focus(Down), "fenêtre du dessous, ou écran du dessous au bord"),
+    ("focus-column-first", Action::FocusColumnFirst, "première colonne (scrolling)"),
+    ("focus-column-last", Action::FocusColumnLast, "dernière colonne (scrolling)"),
+    ("focus-monitor-left", Action::FocusMonitor(Left), "écran de gauche"),
+    ("focus-monitor-right", Action::FocusMonitor(Right), "écran de droite"),
+    ("focus-monitor-up", Action::FocusMonitor(Up), "écran du dessus"),
+    ("focus-monitor-down", Action::FocusMonitor(Down), "écran du dessous"),
     (
         "switch-focus-floating",
         Action::SwitchFocusFloating,
-        "switch focus between tiled and floating windows",
+        "passer des tuiles aux fenêtres flottantes",
     ),
-    ("move-left", Action::Move(Left), "move the column (scrolling) or window (dwindle) left"),
-    ("move-right", Action::Move(Right), "move the column (scrolling) or window (dwindle) right"),
-    ("move-up", Action::Move(Up), "move the window up"),
-    ("move-down", Action::Move(Down), "move the window down"),
+    (
+        "move-left",
+        Action::Move(Left),
+        "déplacer à gauche la colonne (scrolling) ou la fenêtre (dwindle)",
+    ),
+    (
+        "move-right",
+        Action::Move(Right),
+        "déplacer à droite la colonne (scrolling) ou la fenêtre (dwindle)",
+    ),
+    ("move-up", Action::Move(Up), "déplacer la fenêtre vers le haut"),
+    ("move-down", Action::Move(Down), "déplacer la fenêtre vers le bas"),
     (
         "consume-or-expel-left",
         Action::ConsumeOrExpelLeft,
-        "stack into the left column, or leave the stack to the left (scrolling)",
+        "empiler dans la colonne de gauche, ou sortir de la pile par la gauche (scrolling)",
     ),
     (
         "consume-or-expel-right",
         Action::ConsumeOrExpelRight,
-        "stack into the right column, or leave the stack to the right (scrolling)",
+        "empiler dans la colonne de droite, ou sortir de la pile par la droite (scrolling)",
     ),
     (
         "move-to-monitor-left",
         Action::MoveToMonitor(Left),
-        "send the window to the monitor on the left",
+        "envoyer la fenêtre sur l'écran de gauche",
     ),
     (
         "move-to-monitor-right",
         Action::MoveToMonitor(Right),
-        "send the window to the monitor on the right",
+        "envoyer la fenêtre sur l'écran de droite",
     ),
-    ("move-to-monitor-up", Action::MoveToMonitor(Up), "send the window to the monitor above"),
-    ("move-to-monitor-down", Action::MoveToMonitor(Down), "send the window to the monitor below"),
-    ("cycle-width", Action::CycleWidth, "cycle the column through the preset widths (scrolling)"),
-    ("maximize-column", Action::MaximizeColumn, "toggle full width for the column (scrolling)"),
+    ("move-to-monitor-up", Action::MoveToMonitor(Up), "envoyer la fenêtre sur l'écran du dessus"),
     (
-        "toggle-split",
-        Action::ToggleSplit,
-        "switch the split between side by side and stacked (dwindle)",
+        "move-to-monitor-down",
+        Action::MoveToMonitor(Down),
+        "envoyer la fenêtre sur l'écran du dessous",
     ),
-    ("toggle-layout", Action::ToggleLayout, "switch the workspace between scrolling and dwindle"),
-    ("toggle-floating", Action::ToggleFloating, "toggle floating for the focused window"),
-    ("toggle-fullscreen", Action::ToggleFullscreen, "toggle fullscreen for the focused window"),
-    ("close-window", Action::CloseWindow, "ask the focused window to close"),
-    (
-        "focus-workspace-next",
-        Action::FocusWorkspaceNext,
-        "go to the next workspace of this monitor",
-    ),
-    (
-        "focus-workspace-prev",
-        Action::FocusWorkspacePrev,
-        "go to the previous workspace of this monitor",
-    ),
-    ("focus-workspace-last", Action::FocusWorkspaceLast, "go back to the last focused workspace"),
+    ("cycle-width", Action::CycleWidth, "largeur de colonne suivante (scrolling)"),
+    ("maximize-column", Action::MaximizeColumn, "colonne en pleine largeur (scrolling)"),
+    ("toggle-split", Action::ToggleSplit, "changer le sens de la découpe (dwindle)"),
+    ("toggle-layout", Action::ToggleLayout, "changer la disposition du workspace"),
+    ("toggle-floating", Action::ToggleFloating, "fenêtre flottante ou en tuile"),
+    ("toggle-fullscreen", Action::ToggleFullscreen, "plein écran"),
+    ("close-window", Action::CloseWindow, "fermer la fenêtre"),
+    ("focus-workspace-next", Action::FocusWorkspaceNext, "workspace suivant de cet écran"),
+    ("focus-workspace-prev", Action::FocusWorkspacePrev, "workspace précédent de cet écran"),
+    ("focus-workspace-last", Action::FocusWorkspaceLast, "dernier workspace visité"),
     (
         "move-workspace-to-monitor-left",
         Action::MoveWorkspaceToMonitor(Left),
-        "send the workspace to the monitor on the left",
+        "envoyer le workspace sur l'écran de gauche",
     ),
     (
         "move-workspace-to-monitor-right",
         Action::MoveWorkspaceToMonitor(Right),
-        "send the workspace to the monitor on the right",
+        "envoyer le workspace sur l'écran de droite",
     ),
     (
         "move-workspace-to-monitor-up",
         Action::MoveWorkspaceToMonitor(Up),
-        "send the workspace to the monitor above",
+        "envoyer le workspace sur l'écran du dessus",
     ),
     (
         "move-workspace-to-monitor-down",
         Action::MoveWorkspaceToMonitor(Down),
-        "send the workspace to the monitor below",
+        "envoyer le workspace sur l'écran du dessous",
     ),
-    ("reload-config", Action::ReloadConfig, "reload the configuration file"),
-    ("toggle-bar", Action::ToggleBar, "show or hide the status bar"),
-    ("toggle-binds", Action::ToggleBinds, "suspend or resume every other key binding"),
-    ("quit", Action::Quit, "restore every window and exit"),
+    ("reload-config", Action::ReloadConfig, "relire la configuration"),
+    ("toggle-bar", Action::ToggleBar, "afficher ou masquer la barre"),
+    ("toggle-binds", Action::ToggleBinds, "suspendre ou reprendre tous les autres raccourcis"),
+    ("show-binds", Action::ShowBinds, "afficher ou fermer l'aide-mémoire des raccourcis"),
+    ("quit", Action::Quit, "quitter Reka et remettre les fenêtres en place"),
 ];
 
 /// Actions taking a parameter: usage, description.
 const PARAMETRIC: &[(&str, &str)] = &[
-    ("resize-width <±N%>", "grow or shrink the window horizontally"),
-    ("resize-height <±N%>", "grow or shrink the window vertically"),
-    ("set-layout <scrolling|dwindle>", "set the layout of the workspace"),
-    ("focus-workspace <1-99>", "go to a workspace, creating it if needed"),
-    ("move-to-workspace <1-99>", "send the window to a workspace and follow it"),
-    ("move-to-workspace-silent <1-99>", "send the window to a workspace without following"),
-    ("spawn <command...>", "launch a program, a document or a URL"),
+    ("resize-width <±N%>", "élargir ou rétrécir la fenêtre"),
+    ("resize-height <±N%>", "agrandir ou réduire la hauteur de la fenêtre"),
+    ("set-layout <scrolling|dwindle>", "choisir la disposition du workspace"),
+    ("focus-workspace <1-99>", "aller à un workspace, créé au besoin"),
+    ("move-to-workspace <1-99>", "envoyer la fenêtre dans un workspace et la suivre"),
+    ("move-to-workspace-silent <1-99>", "envoyer la fenêtre dans un workspace sans la suivre"),
+    ("spawn <commande...>", "ouvrir un programme, un document ou une adresse"),
 ];
 
-/// `(usage, description)` of every action, for help output.
+/// `(usage, description)` of every action, for help output. In French, like everything
+/// that the user reads.
 pub fn catalog() -> impl Iterator<Item = (&'static str, &'static str)> {
     SIMPLE.iter().map(|(name, _, help)| (*name, *help)).chain(PARAMETRIC.iter().copied())
 }
 
 impl Action {
+    /// What it does, in a few words. Empty for the actions that take a parameter.
+    pub fn description(&self) -> &'static str {
+        SIMPLE.iter().find(|(_, action, _)| action == self).map_or("", |(.., help)| help)
+    }
+
     /// Whether holding the key down should repeat the action.
     pub fn repeats(&self) -> bool {
         matches!(

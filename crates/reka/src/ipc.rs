@@ -34,6 +34,8 @@ pub enum Topic {
     Workspaces,
     Monitors,
     Bar,
+    /// The panel that is open over the rest.
+    Panel,
     Version,
 }
 

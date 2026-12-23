@@ -77,6 +77,11 @@ pub fn is_shell(id: WindowId) -> bool {
     SHELL_CLASSES.contains(&class_name(id).as_str())
 }
 
+/// Whether Reka itself created the window.
+pub fn is_ours(id: WindowId) -> bool {
+    pid(id) == own_pid()
+}
+
 pub fn classify(id: WindowId) -> Class {
     let h = hwnd(id);
     let style = style(id);
@@ -92,7 +97,7 @@ pub fn classify(id: WindowId) -> Class {
         || style & WS_CHILD.0 != 0
         || rect.w <= 0
         || rect.h <= 0
-        || pid(id) == own_pid()
+        || is_ours(id)
         || title(id).is_empty()
         || is_shell(id)
     {

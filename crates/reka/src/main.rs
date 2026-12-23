@@ -20,7 +20,7 @@ mod windows_main {
 
     use reka::app::{show_error, App};
     use reka::shell::Shell;
-    use reka::{bar, files, ipc, keyboard, listener, logger, mouse, session};
+    use reka::{files, ipc, keyboard, listener, logger, mouse, session, ui};
     use windows::core::w;
     use windows::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS};
     use windows::Win32::System::Threading::CreateMutexW;
@@ -99,13 +99,13 @@ mod windows_main {
                     for start in [keyboard::start, mouse::start] {
                         start().map_err(|e| format!("cannot start a thread: {e}"))?;
                     }
-                    if let Err(e) = bar::start() {
+                    if let Err(e) = ui::start() {
                         log::error!("no status bar: {e}");
                     }
                     app.run();
                     Ok(())
                 });
-                bar::stop();
+                ui::stop();
                 listener::stop();
                 result.unwrap_or_else(|_| {
                     let restored = session::recover(&Shell::connect());

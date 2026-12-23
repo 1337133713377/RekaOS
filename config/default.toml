@@ -185,6 +185,7 @@ mode = "ignore"
 "Mod+Shift+0" = "move-to-workspace 10"
 
 # Session
+"Mod+F1" = "show-binds"
 "Mod+B" = "toggle-bar"
 "Mod+Shift+R" = "reload-config"
 # Suspend tous les raccourcis de Reka, par exemple pour un jeu. Refaire pour revenir.

@@ -12,6 +12,7 @@ use std::process::{Child, Command, Output};
 use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
+use reka::ipc::{self, Request, Response, Topic};
 use reka::window::{self, Class};
 use reka_core::config::DEFAULT_TOML;
 use reka_core::{Point, Rect, WindowId};
@@ -54,6 +55,7 @@ mode = "float"
 "Mod+Left" = "focus-left"
 "Mod+Right" = "focus-right"
 "Mod+Shift+5" = "move-to-workspace 5"
+"Mod+F1" = "show-binds"
 "##;
 
 fn wait<T>(what: &str, mut attempt: impl FnMut() -> Option<T>) -> T {
@@ -73,9 +75,10 @@ fn wait_until(what: &str, mut condition: impl FnMut() -> bool) {
 
 /// Checks that something stays true, for behaviors that could go wrong late.
 fn stays(what: &str, mut condition: impl FnMut() -> bool) {
-    for _ in 0..25 {
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_millis(500) {
         assert!(condition(), "{what}");
-        std::thread::sleep(Duration::from_millis(20));
+        std::thread::sleep(Duration::from_millis(10));
     }
 }
 
@@ -196,10 +199,13 @@ impl Reka {
         assert!(out.status.success(), "{action}: {}", String::from_utf8_lossy(&out.stderr));
     }
 
+    /// What `rekactl get` prints, without the time it takes to start.
     fn get(&self, topic: &str) -> Value {
-        let out = self.ctl(&["get", topic]);
-        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
-        serde_json::from_slice(&out.stdout).unwrap()
+        let topic: Topic = serde_json::from_value(topic.into()).unwrap();
+        match ipc::request(&Request::Get(topic)) {
+            Ok(Response::Ok(value)) => value,
+            other => panic!("{topic:?}: {other:?}\n{}", self.log()),
+        }
     }
 
     fn state(&self, w: &Window) -> Option<Value> {
@@ -448,6 +454,63 @@ fn keyboard() {
 }
 
 #[test]
+fn cheat_sheet() {
+    let reka = Reka::start("sheet");
+    let a = Window::tile(1);
+    reka.wait_in_place(&a);
+    reka.wait_focus(&a);
+    let closed = || reka.get("panel").is_null();
+    let wait_open = || {
+        wait_until("the cheat sheet", || reka.get("panel")["panel"] == "binds");
+        wait_until("it to have the keyboard", || {
+            window::foreground().is_some_and(|id| window::exe_name(id) == "reka.exe")
+        });
+    };
+    assert!(closed());
+
+    press(&[VK_LWIN, VK_F1]);
+    wait_open();
+    let sheet = reka.get("panel");
+    let rect: Rect = serde_json::from_value(sheet["rect"].clone()).unwrap();
+    assert!(reka.monitor().1.contains_rect(&rect), "{rect:?}");
+    let row = json!({
+        "section": "Workspaces",
+        "keys": ["Win", "Maj", "5"],
+        "label": "Y envoyer la fenêtre",
+    });
+    assert!(sheet["rows"].as_array().unwrap().contains(&row), "{sheet}");
+
+    // Any key closes it, but not the first half of a shortcut.
+    press(&[VK_SHIFT]);
+    stays("still open", || !closed());
+    press(&[VK_SPACE]);
+    wait_until("the cheat sheet to close", closed);
+    reka.wait_focus(&a);
+
+    // The shortcut that opened it does too, as well as another window.
+    reka.run("show-binds");
+    wait_open();
+    reka.run("show-binds");
+    wait_until("the cheat sheet to close again", closed);
+    reka.wait_focus(&a);
+    reka.run("show-binds");
+    wait_open();
+    let b = Window::tile(2);
+    wait_until("the cheat sheet to give way", closed);
+    reka.wait_focus(&b);
+
+    // Without windows, there is nothing to give the keyboard back to.
+    reka.run("focus-workspace 5");
+    reka.run("show-binds");
+    wait_open();
+    press(&[VK_SPACE]);
+    wait_until("the cheat sheet to close at last", closed);
+    stays("still on workspace 5", || reka.workspace() == 5);
+    assert!(![Some(a.id), Some(b.id)].contains(&window::foreground()));
+    reka.quit();
+}
+
+#[test]
 fn window_states() {
     let reka = Reka::start("states");
     let (bounds, work) = reka.monitor();
@@ -640,6 +703,11 @@ fn configuration_is_reloaded() {
     assert!(!bad.status.success());
     assert!(String::from_utf8_lossy(&bad.stderr).contains("gaps-iner"));
     assert!(!reka.ctl(&["no-such-action"]).status.success());
+    let version = reka.ctl(&["get", "version"]).stdout;
+    assert_eq!(
+        String::from_utf8_lossy(&version).trim(),
+        format!("{:?}", env!("CARGO_PKG_VERSION"))
+    );
 
     // The default file of an older version is replaced, unless it was changed.
     let old = include_str!("data/config-v0.2.0.toml");

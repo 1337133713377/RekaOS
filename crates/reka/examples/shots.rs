@@ -1,15 +1,20 @@
-//! Draws the bar with made-up data into bitmaps, to look at the result without running
-//! Reka: `barshot <directory>`.
+//! Draws what Reka displays, with made-up data, into bitmaps: `shots <directory>`. To
+//! look at the result without running Reka.
 
 #[cfg(not(windows))]
 fn main() {}
 
 #[cfg(windows)]
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    use reka::bar::paint::{collect, Painter, Surface};
+    use reka::ui::bar::{collect, draw};
+    use reka::ui::canvas::{Canvas, Surface};
+    use reka::ui::sheet::Layout;
+    use reka::ui::Spot;
     use reka_core::bar::{content, Battery, Network, Screen, Song, Status, Volume};
+    use reka_core::config::Rgba;
+    use reka_core::sheet::sheet;
     use reka_core::theme::Theme;
-    use reka_core::{Config, Size};
+    use reka_core::{Config, Rect, Size};
 
     let directory = std::path::PathBuf::from(std::env::args().nth(1).ok_or("which directory?")?);
     let screen = Screen {
@@ -43,16 +48,36 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     for theme in Theme::ALL {
         pictures.push((format!("theme-{theme}"), format!("theme = '{theme}'"), 1280, 1.0));
     }
-    let mut painter = Painter::new()?;
+    let canvas = Canvas::new()?;
+    let save = |name: &str, surface: &Surface| {
+        let file = directory.join(format!("{name}.bmp"));
+        std::fs::write(file, bitmap(surface.size(), surface.pixels()))
+    };
     for (name, text, width, scale) in pictures {
         let options = Config::parse(&text)?.bar;
         let show = |module| content(module, &screen, &status, Some(&song));
-        let size = Size { w: width, h: options.thickness(scale) };
-        let surface = Surface::new(size)?;
         let content = collect(&options, show);
-        // As if the mouse was on the first workspace.
-        painter.draw(&surface, scale, &content, Some((0, 0)), &options)?;
-        std::fs::write(directory.join(format!("{name}.bmp")), bitmap(size, surface.pixels()))?;
+        let surface = Surface::new(Size { w: width, h: options.thickness(scale) })?;
+        let size = (width as f32 / scale as f32, surface.size().h as f32 / scale as f32);
+        canvas.draw(&surface, scale, options.colors.background, |canvas| {
+            // As if the mouse was on the first workspace.
+            draw(canvas, size, scale as f32, &content, Some((0, 0)), &options)
+        })?;
+        save(&name, &surface)?;
+    }
+
+    for (name, width, height, scale) in [
+        ("sheet", 1920, 1040, 1.0),
+        ("sheet-small", 1024, 700, 1.0),
+        ("sheet-tall", 900, 1600, 1.5),
+    ] {
+        let config = Config::default();
+        let spot = Spot { work: Rect::new(0, 0, width, height), scale };
+        let sections = sheet(&config.binds, &|_| None);
+        let layout = Layout::new(&canvas, &sections, &config, spot).ok_or("no layout")?;
+        let surface = Surface::new(layout.size())?;
+        canvas.draw(&surface, layout.scale, Rgba::default(), |c| layout.draw(c, &config))?;
+        save(name, &surface)?;
     }
     Ok(())
 }

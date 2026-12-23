@@ -6,6 +6,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use reka_core::bar::{BarOptions, Battery, Module, Network, Status, Volume};
+use reka_core::Config;
 use windows::core::{implement, Result, HSTRING, PCWSTR};
 use windows::Networking::Connectivity::NetworkInformation;
 use windows::Win32::Foundation::{FILETIME, SYSTEMTIME};
@@ -31,7 +32,7 @@ use windows::Win32::System::Threading::GetSystemTimes;
 #[derive(Clone, Debug)]
 pub enum Message {
     /// What to show, or nothing at all.
-    Watch(Option<Arc<BarOptions>>),
+    Watch(Option<Arc<Config>>),
     ToggleMute,
     /// In percentage points.
     ChangeVolume(i8),
@@ -46,10 +47,10 @@ pub fn start(publish: impl Fn(Status) + Send + 'static) -> std::io::Result<Sende
         // SAFETY: first COM call of this thread.
         let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
         let mut probe = Probe { notify, audio: None, times: None, ticks: 0 };
-        let mut options: Option<Arc<BarOptions>> = None;
+        let mut config: Option<Arc<Config>> = None;
         let mut status = Status::default();
         loop {
-            let message = match &options {
+            let message = match &config {
                 Some(_) => messages.recv_timeout(until_next_second()),
                 None => messages.recv().map_err(|_| RecvTimeoutError::Disconnected),
             };
@@ -60,7 +61,7 @@ pub fn start(publish: impl Fn(Status) + Send + 'static) -> std::io::Result<Sende
             for message in message.into_iter().chain(messages.try_iter()) {
                 match message {
                     Message::Watch(new) => {
-                        options = new;
+                        config = new;
                         probe.ticks = 0;
                         status = Status::default();
                     }
@@ -69,8 +70,8 @@ pub fn start(publish: impl Fn(Status) + Send + 'static) -> std::io::Result<Sende
                     Message::VolumeChanged => {}
                 }
             }
-            if let Some(options) = &options {
-                probe.read(&mut status, options, tick);
+            if let Some(config) = &config {
+                probe.read(&mut status, &config.bar, tick);
                 publish(status.clone());
             }
         }
