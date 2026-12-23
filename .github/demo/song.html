@@ -1,0 +1,49 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Lecteur de démonstration</title>
+<!-- A web page that plays something, as music services do. -->
+<style>
+  body { margin: 0; height: 100vh; display: grid; place-content: center; justify-items: center;
+         gap: 24px; font: 20px "Segoe UI", sans-serif; color: #cdd6f4; background: #11111b; }
+  canvas { width: 240px; border-radius: 16px; }
+</style>
+<canvas width="512" height="512"></canvas>
+<div id="title"></div>
+<script>
+  const songs = [
+    { title: "Nuit de verre", artist: "Les Marées", album: "Rivages", colors: ["#f5c2e7", "#89b4fa", "#1e1e2e"] },
+    { title: "Lumière du nord", artist: "Les Marées", album: "Rivages", colors: ["#a6e3a1", "#94e2d5", "#1e66f5"] },
+  ];
+  const canvas = document.querySelector("canvas"), audio = new Audio();
+  // Four quiet minutes, as a WAV file.
+  const rate = 8000, samples = rate * 240, wave = new DataView(new ArrayBuffer(44 + samples));
+  const text = (at, s) => [...s].forEach((c, i) => wave.setUint8(at + i, c.charCodeAt(0)));
+  text(0, "RIFF"); wave.setUint32(4, 36 + samples, true); text(8, "WAVEfmt ");
+  wave.setUint32(16, 16, true); wave.setUint16(20, 1, true); wave.setUint16(22, 1, true);
+  wave.setUint32(24, rate, true); wave.setUint32(28, rate, true); wave.setUint16(32, 1, true);
+  wave.setUint16(34, 8, true); text(36, "data"); wave.setUint32(40, samples, true);
+  for (let i = 0; i < samples; i++) wave.setUint8(44 + i, 128 + 6 * Math.sin(i / 8));
+  const url = URL.createObjectURL(new Blob([wave], { type: "audio/wav" }));
+
+  let current = 0;
+  async function play(index) {
+    current = (index + songs.length) % songs.length;
+    const song = songs[current], c = canvas.getContext("2d");
+    const gradient = c.createLinearGradient(0, 0, 512, 512);
+    song.colors.forEach((color, i) => gradient.addColorStop(i / 2, color));
+    c.fillStyle = gradient; c.fillRect(0, 0, 512, 512);
+    c.fillStyle = "#ffffff40";
+    for (let i = 0; i < 5; i++) { c.beginPath(); c.arc(256, 560, 120 + i * 70, 0, 7); c.fill(); }
+    document.querySelector("#title").textContent = `${song.artist} : ${song.title}`;
+    navigator.mediaSession.metadata = new MediaMetadata({
+      title: song.title, artist: song.artist, album: song.album,
+      artwork: [{ src: canvas.toDataURL("image/png"), sizes: "512x512", type: "image/png" }],
+    });
+    audio.src = url;
+    await audio.play();
+    audio.currentTime = 83;
+  }
+  navigator.mediaSession.setActionHandler("nexttrack", () => play(current + 1));
+  navigator.mediaSession.setActionHandler("previoustrack", () => play(current - 1));
+  play(0).catch((e) => { document.querySelector("#title").textContent = e; });
+</script>
