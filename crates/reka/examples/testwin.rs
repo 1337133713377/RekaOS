@@ -142,6 +142,8 @@ mod imp {
         let writer = DataWriter::CreateDataWriter(&picture)?;
         writer.WriteBytes(&bitmap(32, 16, [200, 40, 160]))?;
         writer.StoreAsync()?.join()?;
+        // Or the stream would be closed with it, maybe before anyone read it.
+        writer.DetachStream()?;
         display.SetThumbnail(&RandomAccessStreamReference::CreateFromStream(&picture)?)?;
         display.Update()
     }

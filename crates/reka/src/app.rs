@@ -53,6 +53,11 @@ const SETTLE: Duration = Duration::from_millis(100);
 const CLOAK_DELAY: Duration = Duration::from_millis(500);
 /// A window hidden on another workspace got the focus: time to find out why.
 const JUMP_DELAY: Duration = Duration::from_millis(30);
+/// After the focused window went away, the system chooses another one: for this long, a new
+/// foreground window is not what the user wants.
+const FALLBACK_DELAY: Duration = Duration::from_millis(250);
+/// The same as long as nobody touches the keyboard nor the mouse: the system may be slow.
+const LONGEST_FALLBACK_DELAY: Duration = Duration::from_secs(1);
 /// The foreground window is about to change: when to look again, the first time.
 const FOREGROUND_DELAY: Duration = Duration::from_millis(10);
 /// The focus was given to a window: when to check that it stays there, the first time.
@@ -143,6 +148,10 @@ pub struct App {
     foreground_due: Option<(Instant, Duration)>,
     /// The same after giving the focus.
     focus_due: Option<(Instant, Duration)>,
+    /// The window that had it before.
+    focus_before: Option<WindowId>,
+    /// When the window that had the focus was closed or minimized.
+    focus_lost: Option<Instant>,
     /// Checks in a row that found no foreground window.
     unfocused: u8,
     spawned: Option<Instant>,
@@ -201,6 +210,8 @@ impl App {
             displays_due: None,
             foreground_due: None,
             focus_due: None,
+            focus_before: None,
+            focus_lost: None,
             unfocused: 0,
             spawned: None,
             restoring: None,
@@ -408,11 +419,10 @@ impl App {
         if self.wm.is_minimized(id) {
             return;
         }
-        if self.wm.on_active_workspace(id) {
-            self.wm.focus(id);
-            self.os_focus = Some(id);
+        let is_fallback = self.is_fallback(id, now);
+        if is_fallback || self.wm.on_active_workspace(id) {
             self.jump = None;
-            self.dirty = true;
+            self.follow(id, is_fallback);
         } else {
             self.jump = Some((id, now + JUMP_DELAY));
         }
@@ -421,22 +431,51 @@ impl App {
     /// A window on a hidden workspace got the focus. Either the user picked it from
     /// the taskbar or Alt+Tab, and we go there, or the focused window was closed and
     /// the system fell back to this one, in which case we stay.
-    fn on_jump(&mut self, id: WindowId) {
-        if window::foreground() != Some(id) || !self.managed.contains_key(&id) {
-            return;
+    fn on_jump(&mut self, id: WindowId, now: Instant) {
+        if window::foreground() == Some(id) && self.managed.contains_key(&id) {
+            let is_fallback = self.is_fallback(id, now);
+            self.follow(id, is_fallback);
         }
-        let fell_back = self.os_focus.is_some_and(|previous| {
-            previous != id && (self.is_gone(previous) || window::is_minimized(previous))
-        });
-        if !fell_back {
+    }
+
+    /// Goes to the window that has the foreground, unless the system chose it by itself:
+    /// then the focus goes back to the one that we want.
+    fn follow(&mut self, id: WindowId, is_fallback: bool) {
+        log::debug!(
+            "{id:?} got the focus{}",
+            if is_fallback { ", but nobody chose it" } else { "" }
+        );
+        if !is_fallback {
             self.wm.focus(id);
         }
         self.os_focus = Some(id);
         self.dirty = true;
     }
 
+    /// Whether the system gave the focus to a window only because the one that had it went
+    /// away.
+    fn is_fallback(&mut self, id: WindowId, now: Instant) -> bool {
+        let previous = self.os_focus.filter(|previous| *previous != id);
+        if let Some(previous) = previous.filter(|p| self.managed.contains_key(p)) {
+            // What happened to it may be announced later. What replaces it depends on that.
+            if self.is_gone(previous) {
+                self.unmanage(previous);
+            } else if window::is_minimized(previous) {
+                self.on_minimized(previous);
+            }
+        }
+        self.focus_lost.is_some_and(|when| {
+            let elapsed = now.duration_since(when);
+            elapsed < FALLBACK_DELAY
+                || elapsed < LONGEST_FALLBACK_DELAY && window::is_idle_since(when)
+        })
+    }
+
     fn on_minimized(&mut self, id: WindowId) {
         if !self.wm.is_minimized(id) {
+            if self.os_focus == Some(id) {
+                self.focus_lost = Some(Instant::now());
+            }
             self.wm.minimize(id);
             self.animator.cancel(id);
             self.dirty = true;
@@ -558,7 +597,7 @@ impl App {
             self.check_focus(now, delay);
         }
         if let Some((id, _)) = self.jump.take_if(|(_, when)| now >= *when) {
-            self.on_jump(id);
+            self.on_jump(id, now);
         }
         let due: Vec<WindowId> = self
             .managed
@@ -588,8 +627,8 @@ impl App {
         self.check_foreground(now);
         // The window that had the keyboard may have closed while getting it. This is tried
         // once: there is no foreground window either while the session is locked.
-        self.unfocused =
-            if window::foreground().is_some() { 0 } else { self.unfocused.saturating_add(1) };
+        let is_unfocused = window::foreground().is_none_or(window::is_interface);
+        self.unfocused = if is_unfocused { self.unfocused.saturating_add(1) } else { 0 };
         if self.unfocused == 2 && self.wm.focused_window().is_some() && !ui::has_panel() {
             log::info!("nobody had the focus");
             (self.refocus, self.dirty) = (true, true);
@@ -606,12 +645,18 @@ impl App {
     }
 
     /// A window that closes can still drag the focus away, just after it was given to
-    /// another one: then nobody has it, or the desktop.
+    /// another one: then nobody has it, or the desktop. The system also refuses to give it
+    /// at times: it stays where it was, and nobody says so.
     fn check_focus(&mut self, now: Instant, delay: Duration) {
         let Some(want) = self.wm.focused_window().filter(|id| self.os_focus == Some(*id)) else {
             return;
         };
-        let is_lost = window::foreground().is_none_or(window::is_desktop);
+        // Without a panel, nothing of ours should have it: neither bars nor borders.
+        let is_lost = window::foreground().is_none_or(|id| {
+            window::is_desktop(id)
+                || window::is_interface(id)
+                || id != want && Some(id) == self.focus_before
+        });
         if is_lost && !ui::has_panel() {
             log::debug!("{want:?} lost the focus");
             window::focus(want);
@@ -849,6 +894,9 @@ impl App {
     fn unmanage(&mut self, id: WindowId) {
         let Some(m) = self.managed.remove(&id) else { return };
         log::info!("released {id:?}");
+        if self.os_focus == Some(id) {
+            self.focus_lost = Some(Instant::now());
+        }
         self.rings_due = true;
         self.animator.cancel(id);
         if self.is_held(id) {
@@ -1189,6 +1237,7 @@ impl App {
         let want = self.wm.focused_window();
         let astray = std::mem::take(&mut self.refocus) && window::foreground() != want;
         if want != self.os_focus || astray {
+            self.focus_before = window::foreground();
             let done = match want {
                 Some(id) => window::focus(id),
                 None => window::focus_desktop(),

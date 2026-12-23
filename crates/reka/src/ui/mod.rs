@@ -435,6 +435,8 @@ fn wait(deadline: Option<Instant>) {
 
 /// Time given to the window manager to focus another window, before a panel closes.
 const CLOSE_DELAY: Duration = Duration::from_millis(200);
+/// The system may refuse to give the keyboard to a panel: time spent asking again.
+const FOCUS_PATIENCE: Duration = Duration::from_millis(1000);
 /// Between two attempts at adding the notification icon.
 const TRAY_DELAY: Duration = Duration::from_secs(2);
 /// Between two drawings of what changes with time only.
@@ -446,6 +448,8 @@ struct Open {
     view: Box<dyn View>,
     /// Appearing since then, for this long.
     fading: Option<(Instant, Duration)>,
+    /// Did not get the keyboard yet: until when to ask for it.
+    focusing: Option<Instant>,
     /// Invisible, and waiting for the focus to go elsewhere until then.
     closing: Option<Instant>,
 }
@@ -523,7 +527,9 @@ impl Ui {
         let now = Instant::now();
         let open = self.open.as_ref();
         let closing = open.and_then(|open| open.closing);
-        let frame = open.and_then(|open| open.fading).map(|_| now + FRAME);
+        let frame = open
+            .filter(|open| open.fading.is_some() || open.focusing.is_some())
+            .map(|_| now + FRAME);
         let is_moving =
             open.is_some_and(|open| open.view.is_moving()) || self.bars.iter().any(Bar::is_moving);
         let tick = is_moving.then(|| now + TICK);
@@ -534,6 +540,15 @@ impl Ui {
         let Some(open) = self.open.as_mut().filter(|open| open.closing.is_none()) else {
             return Ok(());
         };
+        if let Some(until) = open.focusing {
+            let panel = window::id(open.view.panel().hwnd);
+            if window::foreground() == Some(panel) || Instant::now() > until {
+                open.focusing = None;
+            } else {
+                log::debug!("asking for the keyboard again");
+                window::focus(panel);
+            }
+        }
         if let Some((start, length)) = open.fading {
             let part = start.elapsed().as_secs_f64() / length.as_secs_f64();
             if part >= 1.0 {
@@ -653,7 +668,8 @@ impl Ui {
                 view.panel_mut().set_visible(true);
                 self.mouse = window::cursor();
                 window::focus(window::id(view.panel().hwnd));
-                self.open = Some(Open { view: Box::new(view), fading, closing: None });
+                let focusing = Some(Instant::now() + FOCUS_PATIENCE);
+                self.open = Some(Open { view: Box::new(view), fading, focusing, closing: None });
             }
             Err(e) => self.fail(&e),
         }

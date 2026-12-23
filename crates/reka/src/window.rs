@@ -4,7 +4,9 @@
 
 use std::ffi::c_void;
 use std::mem::size_of;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::OnceLock;
+use std::time::{Duration, Instant};
 
 use reka_core::{Point, Rect, Size, WindowId};
 use windows::core::{Error, Result, PWSTR};
@@ -17,14 +19,14 @@ use windows::Win32::Graphics::Dwm::{
     DWMWA_EXTENDED_FRAME_BOUNDS, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DEFAULT, DWMWCP_DONOTROUND,
     DWMWINDOWATTRIBUTE,
 };
-use windows::Win32::System::SystemInformation::OSVERSIONINFOW;
+use windows::Win32::System::SystemInformation::{GetTickCount, OSVERSIONINFOW};
 use windows::Win32::System::Threading::{
     GetCurrentProcessId, GetProcessTimes, OpenProcess, QueryFullProcessImageNameW,
     PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetAsyncKeyState, IsWindowEnabled, SendInput, INPUT, INPUT_MOUSE, VK_LBUTTON, VK_MBUTTON,
-    VK_RBUTTON,
+    GetAsyncKeyState, GetLastInputInfo, IsWindowEnabled, SendInput, INPUT, INPUT_MOUSE,
+    LASTINPUTINFO, VK_LBUTTON, VK_MBUTTON, VK_RBUTTON,
 };
 use windows::Win32::UI::WindowsAndMessaging::*;
 
@@ -81,14 +83,19 @@ pub fn is_shell(id: WindowId) -> bool {
     SHELL_CLASSES.contains(&class_name(id).as_str())
 }
 
-/// Whether it is what appears when there is no window.
+/// Whether it is what gets the focus when there is no window: the desktop, or the taskbar.
 pub fn is_desktop(id: WindowId) -> bool {
-    ["Progman", "WorkerW", "#32769"].contains(&class_name(id).as_str())
+    ["Progman", "WorkerW", "#32769", "Shell_TrayWnd"].contains(&class_name(id).as_str())
 }
 
 /// Whether Reka itself created the window.
 pub fn is_ours(id: WindowId) -> bool {
     pid(id) == own_pid()
+}
+
+/// Whether it is a part of our interface: message boxes of the system are not.
+pub fn is_interface(id: WindowId) -> bool {
+    is_ours(id) && class_name(id).starts_with("Reka")
 }
 
 pub fn classify(id: WindowId) -> Class {
@@ -475,18 +482,36 @@ pub fn focus_desktop() -> bool {
     }
 }
 
+/// When we last sent an input, on the clock of the system.
+static INJECTED: AtomicU32 = AtomicU32::new(0);
+
+/// Whether nobody touched the keyboard nor the mouse since then, as far as we know.
+pub fn is_idle_since(when: Instant) -> bool {
+    /// The clock of the inputs is not precise.
+    const TICK: u32 = 32;
+    let mut last = LASTINPUTINFO { cbSize: size_of::<LASTINPUTINFO>() as u32, dwTime: 0 };
+    // SAFETY: `last` is writable, and its size is given.
+    let (known, now) = unsafe { (GetLastInputInfo(&mut last).as_bool(), GetTickCount()) };
+    let is_ours = last.dwTime.wrapping_sub(INJECTED.load(Ordering::Relaxed)) <= TICK;
+    let age = now.wrapping_sub(last.dwTime).saturating_add(TICK);
+    known && (is_ours || when.elapsed() <= Duration::from_millis(age.into()))
+}
+
 fn set_foreground(h: HWND) -> bool {
-    // SAFETY: the input is fully initialized and its size is given. Windows only lets
-    // the process that received the last input change the foreground window. An empty
-    // mouse event makes us that process, and does nothing else.
-    unsafe {
-        if GetForegroundWindow() == h {
-            return true;
-        }
+    // Windows only lets the process that received the last input change the foreground
+    // window. An empty mouse event makes us that process, and does nothing else, unless a
+    // key is pressed or released right after it.
+    const ATTEMPTS: usize = 3;
+    // SAFETY: the input is fully initialized and its size is given.
+    let attempt = || unsafe {
         let nothing = INPUT { r#type: INPUT_MOUSE, ..Default::default() };
+        INJECTED.store(GetTickCount(), Ordering::Relaxed);
         SendInput(&[nothing], size_of::<INPUT>() as i32);
         SetForegroundWindow(h).as_bool()
-    }
+    };
+    // SAFETY: no preconditions.
+    let is_there = unsafe { GetForegroundWindow() } == h;
+    is_there || (0..ATTEMPTS).any(|_| attempt())
 }
 
 /// Puts a window above the other normal ones without giving it the focus.
