@@ -1200,8 +1200,12 @@ fn mouse() {
 #[test]
 fn overview() {
     let reka = Reka::start("overview");
-    let [a, b, c] = [1, 2, 3].map(|n| Window::tile(n).focused());
-    reka.wait_focus(&c);
+    let [a, b, c] = [1, 2, 3].map(|n| {
+        let window = Window::tile(n).focused();
+        // The next window to have the focus is the last one that Reka saw with it.
+        reka.wait_focus(&window);
+        window
+    });
     reka.run("move-to-workspace-silent 5");
     reka.wait_hidden(&c);
     reka.wait_focus(&b);
