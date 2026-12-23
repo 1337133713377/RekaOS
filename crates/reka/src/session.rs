@@ -4,8 +4,12 @@
 //! Before touching a window, its original position goes to `session.json`. A small
 //! watchdog process waits for the window manager to end: if the file is still there,
 //! the exit was not clean, and it puts everything back.
+//!
+//! The same goes for the room taken by the status bar, in `bars.json`: Explorer does not
+//! always notice that the owner of a bar died.
 
 use std::io;
+use std::mem::size_of;
 use std::os::windows::process::CommandExt;
 use std::path::PathBuf;
 use std::process::{Child, Command};
@@ -16,6 +20,7 @@ use windows::Win32::Foundation::CloseHandle;
 use windows::Win32::System::Threading::{
     OpenProcess, WaitForSingleObject, CREATE_NO_WINDOW, INFINITE, PROCESS_SYNCHRONIZE,
 };
+use windows::Win32::UI::Shell::{SHAppBarMessage, ABM_REMOVE, APPBARDATA};
 
 use crate::shell::Shell;
 use crate::{files, window};
@@ -38,8 +43,18 @@ struct Session {
     windows: Vec<Original>,
 }
 
+#[derive(Serialize, Deserialize)]
+struct Bars {
+    owner_pid: u32,
+    windows: Vec<WindowId>,
+}
+
 fn path() -> io::Result<PathBuf> {
     Ok(files::data_dir()?.join("session.json"))
+}
+
+fn bars_path() -> io::Result<PathBuf> {
+    Ok(files::data_dir()?.join("bars.json"))
 }
 
 pub fn save(windows: Vec<Original>) -> io::Result<()> {
@@ -57,9 +72,44 @@ fn load() -> Option<Session> {
     serde_json::from_slice(&text).ok()
 }
 
-/// Puts back the windows left by a session that did not end properly. Returns how
-/// many there were.
+/// Remembers the bars that Explorer keeps room for. None means a clean exit.
+pub fn save_bars(windows: Vec<WindowId>) -> io::Result<()> {
+    if windows.is_empty() {
+        return std::fs::remove_file(bars_path()?);
+    }
+    let bars = Bars { owner_pid: std::process::id(), windows };
+    files::write_atomically(&bars_path()?, &serde_json::to_vec(&bars)?)
+}
+
+fn load_bars() -> Option<Bars> {
+    let text = std::fs::read(bars_path().ok()?).ok()?;
+    serde_json::from_slice(&text).ok()
+}
+
+/// Repairs what a session that did not end properly left behind. Returns how many
+/// windows it had.
 pub fn recover(shell: &Shell) -> usize {
+    recover_bars();
+    recover_windows(shell)
+}
+
+fn recover_bars() {
+    let Some(bars) = load_bars() else { return };
+    // The handle may belong to another window by now.
+    for id in bars.windows.into_iter().filter(|id| !window::exists(*id)) {
+        let mut data = APPBARDATA {
+            cbSize: size_of::<APPBARDATA>() as u32,
+            hWnd: window::hwnd(id),
+            ..Default::default()
+        };
+        // SAFETY: `data` is writable and its size is set. The window only serves as an
+        // identifier. An unknown one is ignored.
+        unsafe { SHAppBarMessage(ABM_REMOVE, &mut data) };
+    }
+    let _ = save_bars(Vec::new());
+}
+
+fn recover_windows(shell: &Shell) -> usize {
     let Some(session) = load() else { return 0 };
     let count = restore(shell, &session.windows);
     clear();
@@ -112,8 +162,12 @@ pub fn watch(pid: u32) {
             let _ = CloseHandle(process);
         }
     }
-    // Another instance may have taken over already: those windows are its business.
+    // Another instance may have taken over already: all this is its business.
+    if load_bars().is_some_and(|b| b.owner_pid == pid) {
+        // First, so that maximized windows get the whole screen back.
+        recover_bars();
+    }
     if load().is_some_and(|s| s.owner_pid == pid) {
-        recover(&Shell::connect());
+        recover_windows(&Shell::connect());
     }
 }

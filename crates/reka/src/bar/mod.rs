@@ -16,7 +16,7 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::Duration;
 
 use reka_core::bar::{content, BarOptions, Command, Edge, Screen, Song, Status};
-use reka_core::{Point, Rect, Size};
+use reka_core::{Point, Rect, Size, WindowId};
 use serde_json::{json, Value};
 use windows::core::{w, Result, PCWSTR};
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
@@ -32,7 +32,7 @@ use windows::Win32::UI::Shell::{
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 use self::paint::{Content, Hit, Painter, Surface};
-use crate::{send, Event};
+use crate::{send, session, window, Event};
 
 /// One monitor, for [`publish`].
 #[derive(Clone, Debug, PartialEq)]
@@ -231,6 +231,7 @@ fn run() {
         watching: None,
         painter: None,
         bars: Vec::new(),
+        saved: Vec::new(),
         error: String::new(),
     };
     while ui.refresh() {
@@ -248,6 +249,8 @@ fn run() {
             ui.handle(input);
         }
     }
+    ui.bars.clear();
+    ui.save();
 }
 
 struct Ui {
@@ -257,6 +260,8 @@ struct Ui {
     watching: Option<Arc<BarOptions>>,
     painter: Option<Painter>,
     bars: Vec<Bar>,
+    /// Those that the crash recovery knows about.
+    saved: Vec<WindowId>,
     /// Last drawing error, to log it once.
     error: String,
 }
@@ -290,6 +295,8 @@ impl Ui {
                     }
                 },
             };
+            // Before Explorer makes room for it.
+            self.save();
             let bar = &mut self.bars[index];
             bar.dock(place, &options);
             let content = paint::collect(&options, |module| {
@@ -302,8 +309,19 @@ impl Ui {
             }
             self.bars[index].set_visible(!place.covered);
         }
+        self.save();
         shared().view = self.bars.iter().map(Bar::describe).collect();
         true
+    }
+
+    fn save(&mut self) {
+        let windows: Vec<WindowId> = self.bars.iter().map(|b| window::id(b.hwnd)).collect();
+        if windows != self.saved {
+            if let Err(e) = session::save_bars(windows.clone()) {
+                log::warn!("could not prepare the crash recovery of the bar: {e}");
+            }
+            self.saved = windows;
+        }
     }
 
     fn complain(&mut self, e: &windows::core::Error) {

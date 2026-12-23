@@ -181,7 +181,7 @@ impl Reka {
         command
             .env("LOCALAPPDATA", dir)
             .env("REKA_CONFIG", dir.join("config.toml"))
-            .env("REKA_LOG", "debug");
+            .env("REKA_LOG", std::env::var("REKA_LOG").unwrap_or("debug".into()));
         command
     }
 
@@ -273,7 +273,9 @@ impl Reka {
     fn quit(self) {
         self.run("quit");
         wait_until("reka to exit", || self.has_exited());
-        assert!(!self.dir.join("reka").join("session.json").exists());
+        for file in ["session.json", "bars.json"] {
+            assert!(!self.dir.join("reka").join(file).exists(), "{file} is still there");
+        }
     }
 }
 
