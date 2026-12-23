@@ -4,16 +4,20 @@
 
 use std::ffi::c_void;
 use std::mem::size_of;
+use std::sync::OnceLock;
 
 use reka_core::{Point, Rect, Size, WindowId};
 use windows::core::{Error, Result, PWSTR};
+use windows::Wdk::System::SystemServices::RtlGetVersion;
 use windows::Win32::Foundation::{
     CloseHandle, ERROR_ACCESS_DENIED, FILETIME, HANDLE, HWND, LPARAM, POINT, RECT, WPARAM,
 };
 use windows::Win32::Graphics::Dwm::{
     DwmGetWindowAttribute, DwmSetWindowAttribute, DWMWA_BORDER_COLOR, DWMWA_CLOAKED,
-    DWMWA_EXTENDED_FRAME_BOUNDS, DWMWINDOWATTRIBUTE,
+    DWMWA_EXTENDED_FRAME_BOUNDS, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DEFAULT, DWMWCP_DONOTROUND,
+    DWMWINDOWATTRIBUTE,
 };
+use windows::Win32::System::SystemInformation::OSVERSIONINFOW;
 use windows::Win32::System::Threading::{
     GetCurrentProcessId, GetProcessTimes, OpenProcess, QueryFullProcessImageNameW,
     PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
@@ -132,6 +136,10 @@ fn style(id: WindowId) -> u32 {
 fn ex_style(id: WindowId) -> u32 {
     // SAFETY: plain query; returns 0 on a stale handle.
     unsafe { GetWindowLongW(hwnd(id), GWL_EXSTYLE) as u32 }
+}
+
+pub fn is_topmost(id: WindowId) -> bool {
+    ex_style(id) & WS_EX_TOPMOST.0 != 0
 }
 
 fn owner(id: WindowId) -> Option<WindowId> {
@@ -467,7 +475,7 @@ fn set_foreground(h: HWND) -> bool {
 
 /// Puts a window above the other normal ones without giving it the focus.
 pub fn raise(id: WindowId) {
-    if ex_style(id) & WS_EX_TOPMOST.0 != 0 {
+    if is_topmost(id) {
         return;
     }
     let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_ASYNCWINDOWPOS;
@@ -492,21 +500,54 @@ pub fn at(p: Point) -> Option<WindowId> {
     (!root.is_invalid()).then(|| id(root))
 }
 
-/// Border color as `0x00BBGGRR`. Fails before Windows 11.
-pub fn set_border(id: WindowId, colorref: u32) -> Result<()> {
-    // SAFETY: the attribute is a COLORREF, whose size is given.
+fn set_dwm_attribute(id: WindowId, attribute: DWMWINDOWATTRIBUTE, value: u32) -> Result<()> {
+    // SAFETY: only for attributes of this size, which is given.
     unsafe {
         DwmSetWindowAttribute(
             hwnd(id),
-            DWMWA_BORDER_COLOR,
-            (&raw const colorref).cast(),
+            attribute,
+            (&raw const value).cast(),
             size_of::<u32>() as u32,
         )
     }
 }
 
+/// Color of the thin line that the system draws around windows, as `0x00BBGGRR`. Fails
+/// before Windows 11.
+pub fn set_border(id: WindowId, colorref: u32) -> Result<()> {
+    set_dwm_attribute(id, DWMWA_BORDER_COLOR, colorref)
+}
+
 /// `DWMWA_COLOR_DEFAULT`: the border the window would have without us.
 pub const DEFAULT_BORDER: u32 = 0xFFFF_FFFF;
+/// `DWMWA_COLOR_NONE`.
+pub const NO_BORDER: u32 = 0xFFFF_FFFE;
+
+/// Whether the corners of the window are square, or left to the system. Fails before
+/// Windows 11, where they always are.
+pub fn set_square(id: WindowId, square: bool) -> Result<()> {
+    let preference = if square { DWMWCP_DONOTROUND } else { DWMWCP_DEFAULT };
+    set_dwm_attribute(id, DWMWA_WINDOW_CORNER_PREFERENCE, preference.0 as u32)
+}
+
+/// Radius of the corners that the system gives to windows, in logical pixels.
+pub fn corner_radius() -> u16 {
+    static RADIUS: OnceLock<u16> = OnceLock::new();
+    *RADIUS.get_or_init(|| {
+        let mut version = OSVERSIONINFOW {
+            dwOSVersionInfoSize: size_of::<OSVERSIONINFOW>() as u32,
+            ..Default::default()
+        };
+        // SAFETY: `version` is writable and its size is set. Always succeeds.
+        let _ = unsafe { RtlGetVersion(&mut version) };
+        // The first version of Windows 11.
+        if version.dwBuildNumber >= 22000 {
+            8
+        } else {
+            0
+        }
+    })
+}
 
 /// Every top-level window, frontmost first.
 pub fn all() -> Vec<WindowId> {

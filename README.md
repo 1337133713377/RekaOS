@@ -14,8 +14,9 @@ Un gestionnaire de fenêtres en tuiles pour Windows 10 et 11, dans l'esprit de
   redimensionne la colonne ou la découpe. Focus au survol en option.
 - **Barre d'état** en haut de chaque écran, comme Waybar : workspaces, titre, musique avec
   ses boutons, processeur, mémoire, réseau, volume, batterie, heure.
-- **Animations**, bordure colorée, règles par application, configuration rechargée à
-  chaque sauvegarde, pilotage en ligne de commande avec sortie JSON.
+- **Bordures** de l'épaisseur voulue, arrondies et en dégradé, y compris sur Windows 10.
+- **Animations**, seize thèmes, règles par application, configuration rechargée à chaque
+  sauvegarde, pilotage en ligne de commande avec sortie JSON.
 - **Aucune fenêtre perdue** : en quittant, tout reprend sa place d'origine. Même si Reka
   plante ou est tué, un processus de garde s'en charge.
 
@@ -124,8 +125,8 @@ rekactl focus-workspace 3
 Windows ne permet pas de remplacer son compositeur (DWM), au contraire de Linux avec
 Wayland. Reka déplace les fenêtres, il ne les dessine pas. En conséquence :
 
-- Pas de flou, d'ombres ni d'arrondis personnalisés. Le contour coloré est celui de
-  Windows 11 : un pixel, et rien sur Windows 10.
+- Pas de flou ni d'ombres. L'arrondi des bordures se règle, mais Windows 11 ne propose
+  pour les fenêtres elles-mêmes que le sien ou des coins carrés (`radius = 0`).
 - Les déplacements sont animés, pas les redimensionnements.
 - Avec plusieurs écrans, une colonne qui dépasserait sur l'écran voisin est masquée au
   lieu d'être coupée.

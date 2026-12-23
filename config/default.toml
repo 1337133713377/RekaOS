@@ -50,12 +50,20 @@ duration-ms = 180
 # "linear", "ease-out-cubic" ou "ease-out-expo"
 curve = "ease-out-cubic"
 
-# Couleur du contour des fenêtres. Windows 11 uniquement ; ignoré sur Windows 10.
+# Contour des fenêtres.
 [border]
 enabled = true
-# Pour remplacer celles du thème :
-# active = "#89b4fa"
+# Épaisseur en pixels logiques, qui s'ajoute aux espaces. Avec 0, il ne reste que la ligne
+# d'un pixel que Windows 11 sait colorer lui-même.
+width = 3
+# Arrondi des coins, en pixels logiques. Sans cette ligne, celui que Windows donne aux
+# fenêtres. Avec 0, elles deviennent carrées aussi.
+# radius = 8
+# Sans ces lignes, les couleurs viennent du thème. Une seule, ou deux pour un dégradé :
+# active = ["#89b4fa", "#cba6f7"]
 # inactive = "#45475a"
+# Direction du dégradé, en degrés : 0 va vers la droite, 90 vers le bas.
+angle = 45
 
 # Barre d'état, en haut de chaque écran.
 [bar]

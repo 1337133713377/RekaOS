@@ -12,6 +12,7 @@ pub mod geometry;
 pub mod image;
 pub mod keys;
 pub mod layout;
+pub mod ring;
 pub mod sheet;
 pub mod theme;
 pub mod wm;

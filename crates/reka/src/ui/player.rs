@@ -13,7 +13,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 
 use super::canvas::{Align, Area, Canvas, Font, Weight};
-use super::panel::Panel;
+use super::panel::{Kind, Panel};
 use super::{key, Input, Live, Reaction, Spot, View};
 
 const WIDTH: f32 = 420.0;
@@ -74,7 +74,7 @@ impl Player {
     ) -> Result<Self> {
         let distance = (DISTANCE * spot.scale).round() as i32;
         let mut player = Self {
-            panel: Panel::new(true)?,
+            panel: Panel::new(Kind::Focusable)?,
             config: config.clone(),
             scale: spot.scale,
             rect: spot.work.popup(anchor, size(spot.scale), distance),

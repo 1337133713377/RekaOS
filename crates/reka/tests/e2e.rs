@@ -28,7 +28,9 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 
 static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
 
+/// Between tiles and around them, borders included.
 const GAP: i32 = 10;
+const BORDER: i32 = 3;
 
 /// Only touches our own windows, whatever else is open on the machine: tiles are
 /// named T1, T2... and floating windows F1, F2... Each monitor starts with a workspace,
@@ -36,8 +38,10 @@ const GAP: i32 = 10;
 const CONFIG: &str = r##"
 mod = "super"
 [layout]
-gaps-inner = 10
-gaps-outer = 10
+gaps-inner = 4
+gaps-outer = 7
+[border]
+width = 3
 [animations]
 duration-ms = 100
 [bar]
@@ -290,6 +294,11 @@ impl Reka {
 
     fn log(&self) -> String {
         std::fs::read_to_string(self.dir.join("reka").join("reka.log")).unwrap_or_default()
+    }
+
+    fn configure(&self, text: &str) {
+        std::fs::write(self.dir.join("config.toml"), text).unwrap();
+        self.run("reload-config");
     }
 
     fn quit(self) {
@@ -689,7 +698,7 @@ fn configuration_is_reloaded() {
     assert_eq!(reka.wait_in_place(&a).x, work.x + GAP);
 
     let path = reka.dir.join("config.toml");
-    std::fs::write(&path, CONFIG.replace("gaps-outer = 10", "gaps-outer = 40")).unwrap();
+    std::fs::write(&path, CONFIG.replace("gaps-outer = 7", "gaps-outer = 37")).unwrap();
     wait_until("the new gaps", || reka.rect(&a).is_some_and(|r| r.x == work.x + 40));
     reka.wait_in_place(&a);
 
@@ -1050,6 +1059,80 @@ fn music() {
     drop(_player);
     wait_until("silence", || reka.cells("music").is_empty());
     reka.quit();
+}
+
+/// The outer edge of the border around a window. None without a border, or if something
+/// is between them.
+fn border(w: &Window) -> Option<Rect> {
+    let all = window::all();
+    let index = all.iter().position(|id| *id == w.id)?;
+    let strips: Vec<Rect> = all[..index]
+        .iter()
+        .rev()
+        .take_while(|id| window::class_name(**id) == "RekaBorder")
+        .filter(|id| window::is_visible(**id))
+        .filter_map(|id| window::outer_rect(*id))
+        .collect();
+    let [top, bottom, left, right] = {
+        let mut strips: [Rect; 4] = strips.try_into().ok()?;
+        // The two long ones first, whatever their order in front of each other.
+        strips.sort_by_key(|r| (-r.w, r.y, r.x));
+        strips
+    };
+    let edges = [top.bottom() == left.y, left.bottom() == bottom.y, right.right() == top.right()];
+    edges.iter().all(|e| *e).then(|| Rect::new(top.x, top.y, top.w, bottom.bottom() - top.y))
+}
+
+#[test]
+fn borders() {
+    let reka = Reka::start("borders");
+    let has_border = |w: &Window| border(w) == Some(w.frame().inset(-BORDER));
+    let a = Window::tile(1);
+    let b = Window::tile(2);
+    reka.wait_in_place(&b);
+    wait_until("a border around each tile", || has_border(&a) && has_border(&b));
+    // It lets the mouse through.
+    let frame = a.frame();
+    let edge = Point { x: frame.x, y: frame.center().y };
+    assert_eq!(window::at(edge), Some(a.id));
+
+    // Floating windows have one too, that follows them everywhere.
+    let float = Window::open("F1", Rect::new(200, 150, 320, 240), &[]).focused();
+    wait_until("a border around the floating window", || has_border(&float));
+    window::set_outer_rect(float.id, Rect::new(260, 180, 400, 300)).unwrap();
+    wait_until("the border to follow", || has_border(&float) && float.frame().x >= 260);
+    // The tiles behind keep theirs, below the window that covers them.
+    assert!(has_border(&a) && has_border(&b));
+    reka.run("focus-left");
+    wait_until("borders in the same order as windows", || {
+        [&a, &b, &float].iter().all(|w| has_border(w))
+    });
+    drop(float);
+
+    reka.wait_focus(&a);
+    reka.run("toggle-fullscreen");
+    wait_until("no border in fullscreen", || border(&a).is_none());
+    reka.run("toggle-fullscreen");
+    wait_until("the border to come back", || has_border(&a));
+
+    let count = || {
+        let is_strip = |id: &&WindowId| window::class_name(**id) == "RekaBorder";
+        window::all().iter().filter(is_strip).filter(|id| window::is_visible(**id)).count()
+    };
+    reka.run("focus-workspace 5");
+    wait_until("no border on another workspace", || count() == 0);
+    reka.run("focus-workspace 1");
+    wait_until("both borders", || has_border(&a) && has_border(&b));
+    window::close(b.id).unwrap();
+    wait_until("a border less", || count() == 4 && has_border(&a));
+
+    reka.configure(&CONFIG.replace("width = 3", "enabled = false"));
+    wait_until("no border at all", || count() == 0);
+    reka.wait_in_place(&a);
+    reka.configure(&CONFIG.replace("width = 3", "width = 6\nradius = 0"));
+    wait_until("a thicker border", || border(&a) == Some(a.frame().inset(-6)));
+    reka.quit();
+    assert_eq!(count(), 0);
 }
 
 #[test]

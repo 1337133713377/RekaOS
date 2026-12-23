@@ -22,6 +22,7 @@ windows = { version = "0.101", features = [
     "Media_Control",
     "Networking_Connectivity",
     "Storage_Streams",
+    "Wdk_System_SystemServices",
     "Win32_Foundation",
     "Win32_Globalization",
     "Win32_Graphics_Direct2D",

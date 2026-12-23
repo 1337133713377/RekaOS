@@ -16,7 +16,8 @@ use std::time::{Duration, Instant};
 use reka_core::action::split_command;
 use reka_core::anim::{path_is_clear, Animator};
 use reka_core::bar::{BarOptions, Screen};
-use reka_core::config::{Color, HideMethod, RuleMode};
+use reka_core::config::{Color, HideMethod, Rgba, RuleMode};
+use reka_core::ring::Ring;
 use reka_core::wm::Target;
 use reka_core::{
     Action, Config, Fullscreen, MonitorInfo, NewWindow, Placement, Point, Rect, Visibility,
@@ -40,6 +41,7 @@ use crate::files::{self, Stamp};
 use crate::ipc::{Request, Response, Topic};
 use crate::session::{self, Original};
 use crate::shell::Shell;
+use crate::ui::borders::{self, Border};
 use crate::ui::{Overlay, Spot};
 use crate::window::{self, Class, Margins};
 use crate::{keyboard, monitors, mouse, ui, Event, WindowEvent};
@@ -88,7 +90,12 @@ struct Managed {
     attempts: u8,
     /// Position the application insists on, despite our attempts.
     accepted: Option<Rect>,
+    /// The line that the system draws around it.
     border: Option<u32>,
+    square: bool,
+    /// Where its visible frame is on the screen, for the border that we draw. `None`
+    /// when it must have none.
+    ring: Option<Rect>,
     marked_fullscreen: bool,
 }
 
@@ -128,6 +135,8 @@ pub struct App {
     foreground_due: Option<(Instant, Duration)>,
     spawned: Option<Instant>,
     borders_supported: bool,
+    /// Something with a border moved without us.
+    rings_due: bool,
     /// Toggled by the user, until the next start.
     bar_shown: bool,
     /// Something that the bar shows may have changed.
@@ -153,7 +162,7 @@ impl App {
         // Loading creates the missing file.
         let first_run = loaded_stamp.is_none();
         let loaded_stamp = loaded_stamp.or_else(|| files::stamp(&config_path));
-        let wm = Wm::new(config.layout.clone(), usable_monitors(&config.bar, true))
+        let wm = Wm::new(config.tiling(), usable_monitors(&config.bar, true))
             .ok_or("no usable monitor")?;
         let now = Instant::now();
         let mut app = Self {
@@ -178,6 +187,7 @@ impl App {
             foreground_due: None,
             spawned: None,
             borders_supported: true,
+            rings_due: false,
             bar_shown: true,
             bar_due: true,
             dirty: true,
@@ -214,6 +224,9 @@ impl App {
             if self.dirty {
                 self.sync();
             }
+            if std::mem::take(&mut self.rings_due) {
+                self.publish_rings();
+            }
             if std::mem::take(&mut self.bar_due) {
                 self.publish_bar();
             }
@@ -244,7 +257,7 @@ impl App {
         mouse::set_enabled(self.config.behavior.focus_follows_mouse);
         self.animator.duration = self.config.animations.duration();
         self.animator.curve = self.config.animations.curve;
-        self.wm.set_options(self.config.layout.clone());
+        self.wm.set_options(self.config.tiling());
         self.dirty = true;
     }
 
@@ -333,8 +346,15 @@ impl App {
             }
             WindowEvent::DragEnd => self.on_drag_end(id),
             WindowEvent::Moved | WindowEvent::Cloaked => {
-                if let Some(m) = self.managed.get_mut(&id) {
-                    m.check_at(now + SETTLE);
+                let free = self.wm.is_floating(id) || self.drag.is_some_and(|(d, _)| d == id);
+                let Some(m) = self.managed.get_mut(&id) else { return };
+                m.check_at(now + SETTLE);
+                // The border cannot wait for that check.
+                if event == WindowEvent::Cloaked && m.hidden.is_none() {
+                    self.rings_due |= m.ring.take_if(|_| window::is_cloaked(id)).is_some();
+                } else if free && m.ring.is_some() && self.animator.current(id, now).is_none() {
+                    m.ring = window::frame_rect(id);
+                    self.rings_due = true;
                 }
             }
             _ => {}
@@ -526,6 +546,7 @@ impl App {
             m.check_at(now);
         }
         self.check_foreground(now);
+        borders::restack();
     }
 
     fn check_foreground(&mut self, now: Instant) {
@@ -593,8 +614,16 @@ impl App {
 
         let own_place =
             matches!(self.wm.fullscreen(id), Some(Fullscreen::Maximized | Fullscreen::App));
+        let floating = self.wm.is_floating(id);
         let Some(m) = self.managed.get_mut(&id) else { return };
         let Some(target) = m.target.filter(|_| !own_place) else { return };
+        // Around the window as it is, unless it is about to move.
+        let moving = frame != target && m.accepted != Some(frame) && !floating;
+        let ring = Some(if moving { target } else { frame });
+        if m.ring != ring {
+            m.ring = ring;
+            self.rings_due = true;
+        }
         if frame == target {
             m.attempts = 0;
         } else if self.wm.is_floating(id) && self.wm.fullscreen(id).is_none() {
@@ -611,6 +640,8 @@ impl App {
         } else if m.accepted != Some(frame) {
             log::debug!("{id:?} insists on {frame:?} instead of {target:?}");
             m.accepted = Some(frame);
+            m.ring = Some(frame);
+            self.rings_due = true;
         }
     }
 
@@ -722,6 +753,8 @@ impl App {
                 attempts: 0,
                 accepted: None,
                 border: None,
+                square: false,
+                ring: None,
                 marked_fullscreen: false,
             },
         );
@@ -742,6 +775,7 @@ impl App {
     fn unmanage(&mut self, id: WindowId) {
         let Some(m) = self.managed.remove(&id) else { return };
         log::info!("released {id:?}");
+        self.rings_due = true;
         self.animator.cancel(id);
         self.drag.take_if(|(d, _)| *d == id);
         if window::pid(id) == m.original.pid {
@@ -750,6 +784,7 @@ impl App {
                 session::restore(&self.shell, &[m.original]);
             } else {
                 let _ = window::set_border(id, window::DEFAULT_BORDER);
+                let _ = window::set_square(id, false);
             }
         }
         self.wm.remove_window(id);
@@ -914,6 +949,8 @@ impl App {
         }
         self.sync_focus(&placements);
         self.sync_borders();
+        self.publish_rings();
+        borders::restack();
     }
 
     fn other_monitors(&self, id: WindowId) -> Vec<Rect> {
@@ -939,7 +976,7 @@ impl App {
         let hidden = m.hidden;
         if p.self_placed() {
             self.animator.cancel(p.id);
-            m.target = None;
+            (m.target, m.ring) = (None, None);
             if let Some(Hidden::Offscreen(rect)) = hidden {
                 let _ = window::set_outer_rect(p.id, rect);
             }
@@ -967,10 +1004,14 @@ impl App {
             if let Err(e) = window::place(p.id, start, &m.margins) {
                 log::debug!("could not place {:?}: {e}", p.id);
             }
-            m.target = Some(p.rect);
+            (m.target, m.ring) = (Some(p.rect), Some(start));
             m.attempts = 0;
             m.accepted = None;
             m.check = Some(now + self.animator.duration + SETTLE);
+        }
+
+        if !p.self_placed() && m.ring.is_none() {
+            m.ring = m.target;
         }
 
         if hidden.is_some() {
@@ -1012,7 +1053,7 @@ impl App {
                 if self.animator.start(p.id, from, p.rect, now) {
                     let start = Rect { x: from.x, y: from.y, ..p.rect };
                     let _ = window::place(p.id, start, &m.margins);
-                    m.target = Some(p.rect);
+                    (m.target, m.ring) = (Some(p.rect), Some(start));
                     m.leaving = true;
                     return;
                 }
@@ -1027,7 +1068,7 @@ impl App {
         let bottom = self.wm.monitor_bounds().map(|b| b.bottom()).max().unwrap_or(0);
         let Some(m) = self.managed.get_mut(&id) else { return };
         m.leaving = false;
-        m.target = None;
+        (m.target, m.ring) = (None, None);
         m.changed = Instant::now();
 
         let may_cloak = self.config.behavior.hide_method == HideMethod::Auto
@@ -1086,10 +1127,17 @@ impl App {
         let focused = self.wm.focused_window();
         let border = &self.config.border;
         for (id, m) in &mut self.managed {
-            let color = match (border.enabled, focused == Some(*id)) {
-                (false, _) => window::DEFAULT_BORDER,
-                (true, true) => colorref(border.colors.active),
-                (true, false) => colorref(border.colors.inactive),
+            let square = border.enabled && border.radius == Some(0);
+            if m.square != square {
+                m.square = square;
+                let _ = window::set_square(*id, square);
+            }
+            let color = match (border.enabled, border.width, focused == Some(*id)) {
+                (false, ..) => window::DEFAULT_BORDER,
+                (true, 0, true) => colorref(border.colors.active.from),
+                (true, 0, false) => colorref(border.colors.inactive.from),
+                // We draw it ourselves.
+                (true, ..) => window::NO_BORDER,
             };
             if m.border.unwrap_or(window::DEFAULT_BORDER) == color {
                 continue;
@@ -1097,7 +1145,7 @@ impl App {
             m.border = Some(color);
             if let Err(e) = window::set_border(*id, color) {
                 if e.code() == E_INVALIDARG {
-                    log::info!("this version of Windows has no colored borders");
+                    log::info!("this version of Windows does not draw colored borders itself");
                     self.borders_supported = false;
                     return;
                 }
@@ -1105,10 +1153,38 @@ impl App {
         }
     }
 
+    /// Tells which windows have a border, and where they are.
+    fn publish_rings(&mut self) {
+        self.rings_due = false;
+        let options = &self.config.border;
+        let focused = self.wm.focused_window();
+        let border = |(id, m): (&WindowId, &Managed)| {
+            let frame = m.ring.filter(|_| m.hidden.is_none() && !self.wm.is_minimized(*id))?;
+            if self.wm.fullscreen(*id).is_some() {
+                return None;
+            }
+            let scale = self.wm.scale_for(*id)?;
+            let pixels = |length: u16| (f64::from(length) * scale).round() as i32;
+            let width = pixels(options.drawn_width());
+            let radius = pixels(options.radius.unwrap_or_else(window::corner_radius));
+            let colors = &options.colors;
+            (width > 0).then_some(Border {
+                window: *id,
+                ring: Ring { frame, width, radius },
+                paint: if focused == Some(*id) { colors.active } else { colors.inactive },
+                angle: options.angle,
+            })
+        };
+        let mut borders: Vec<Border> = self.managed.iter().filter_map(border).collect();
+        borders.sort_by_key(|b| b.window);
+        borders::show(borders);
+    }
+
     /// Draws one frame, then waits for the next one.
     fn animate(&mut self) {
         for frame in self.animator.tick(Instant::now()) {
-            let Some(m) = self.managed.get(&frame.id) else { continue };
+            let Some(m) = self.managed.get_mut(&frame.id) else { continue };
+            m.ring = Some(frame.rect);
             if frame.done && m.leaving {
                 self.hide(frame.id);
             } else if frame.done {
@@ -1117,6 +1193,7 @@ impl App {
                 let _ = window::slide(frame.id, frame.rect, &m.margins);
             }
         }
+        self.publish_rings();
         let start = Instant::now();
         // SAFETY: no preconditions. Returns at the next screen refresh.
         let synced = unsafe { DwmFlush() }.is_ok();
@@ -1135,8 +1212,13 @@ fn usable_monitors(bar: &BarOptions, shown: bool) -> Vec<MonitorInfo> {
     monitors
 }
 
-fn colorref(c: Color) -> u32 {
-    u32::from_le_bytes([c.r, c.g, c.b, 0])
+fn colorref(c: Rgba) -> u32 {
+    let Rgba { color: Color { r, g, b }, alpha } = c;
+    if alpha == 0 {
+        window::NO_BORDER
+    } else {
+        u32::from_le_bytes([r, g, b, 0])
+    }
 }
 
 /// Whether the user chose what opens files with this extension.

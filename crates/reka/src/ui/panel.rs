@@ -8,6 +8,7 @@ use windows::Win32::Graphics::Gdi::{AC_SRC_ALPHA, AC_SRC_OVER, BLENDFUNCTION};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
+use super::borders;
 use super::canvas::{Canvas, Surface};
 
 pub const CLASS: PCWSTR = w!("RekaBar");
@@ -20,25 +21,37 @@ const BLEND: BLENDFUNCTION = BLENDFUNCTION {
     AlphaFormat: AC_SRC_ALPHA as u8,
 };
 
+/// How a window behaves.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    /// Above every normal window, and can have the keyboard.
+    Focusable,
+    /// Above every normal window, for the mouse only.
+    Bar,
+    /// Among normal windows, which get the clicks through it.
+    Border,
+}
+
 pub struct Panel {
     pub hwnd: HWND,
+    kind: Kind,
     surface: Option<Surface>,
     visible: bool,
 }
 
 impl Panel {
-    /// Above every normal window. `focusable` ones can have the keyboard. The class must
-    /// be registered.
-    pub fn new(focusable: bool) -> Result<Self> {
-        let mut style = WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_TOPMOST;
-        if !focusable {
-            style |= WS_EX_NOACTIVATE;
-        }
+    /// The class that goes with the kind must be registered.
+    pub fn new(kind: Kind) -> Result<Self> {
+        let (style, class) = match kind {
+            Kind::Focusable => (WS_EX_TOPMOST, CLASS),
+            Kind::Bar => (WS_EX_TOPMOST | WS_EX_NOACTIVATE, CLASS),
+            Kind::Border => (WS_EX_TRANSPARENT | WS_EX_NOACTIVATE, borders::CLASS),
+        };
         // SAFETY: the class is registered. The window is destroyed on drop.
         let hwnd = unsafe {
             CreateWindowExW(
-                style,
-                CLASS,
+                style | WS_EX_LAYERED | WS_EX_TOOLWINDOW,
+                class,
                 w!("Reka"),
                 WS_POPUP,
                 0,
@@ -51,7 +64,7 @@ impl Panel {
                 None,
             )?
         };
-        Ok(Self { hwnd, surface: None, visible: false })
+        Ok(Self { hwnd, kind, surface: None, visible: false })
     }
 
     /// Draws the content, and puts the window there.
@@ -122,7 +135,15 @@ impl Panel {
         }
         self.visible = visible;
         // SAFETY: no pointers involved.
-        let _ = unsafe { ShowWindow(self.hwnd, if visible { SW_SHOWNOACTIVATE } else { SW_HIDE }) };
+        unsafe {
+            if visible && self.kind == Kind::Border {
+                // `ShowWindow` would put it in front of the others.
+                let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE;
+                let _ = SetWindowPos(self.hwnd, None, 0, 0, 0, 0, flags | SWP_SHOWWINDOW);
+            } else {
+                let _ = ShowWindow(self.hwnd, if visible { SW_SHOWNOACTIVATE } else { SW_HIDE });
+            }
+        }
     }
 }
 

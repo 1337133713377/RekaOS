@@ -11,6 +11,7 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 
 use reka_core::Action;
 
+use crate::ui::borders;
 use crate::{send, window, Event, WindowEvent};
 
 /// Broadcast when the taskbar is created.
@@ -29,7 +30,7 @@ pub fn listen() -> Result<()> {
         (EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND),
         (EVENT_SYSTEM_MOVESIZESTART, EVENT_SYSTEM_MOVESIZEEND),
         (EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MINIMIZEEND),
-        (EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE),
+        (EVENT_OBJECT_DESTROY, EVENT_OBJECT_REORDER),
         (EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_NAMECHANGE),
         (EVENT_OBJECT_CLOAKED, EVENT_OBJECT_UNCLOAKED),
     ];
@@ -82,6 +83,14 @@ unsafe extern "system" fn on_event(
     _: u32,
     _: u32,
 ) {
+    // Windows changed places in front of each other, according to their parent.
+    if event == EVENT_OBJECT_REORDER {
+        // SAFETY: no preconditions.
+        if h == unsafe { GetDesktopWindow() } {
+            borders::restack();
+        }
+        return;
+    }
     // Controls, cursors and carets send the same events as windows.
     if h.is_invalid() || object != OBJID_WINDOW.0 || child != CHILDID_SELF as i32 {
         return;

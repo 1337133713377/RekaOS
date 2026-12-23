@@ -19,7 +19,7 @@ use windows::Win32::UI::Shell::{
 use windows::Win32::UI::WindowsAndMessaging::WHEEL_DELTA;
 
 use super::canvas::{Align, Area, Canvas, Font, Text, Weight};
-use super::panel::Panel;
+use super::panel::{Kind, Panel};
 use super::{set_cursor, Place, WM_APPBAR};
 
 /// Around and between the boxes of the modules.
@@ -321,7 +321,7 @@ impl Bar {
     pub fn new(monitor: String) -> Result<Self> {
         Ok(Self {
             monitor,
-            panel: Panel::new(false)?,
+            panel: Panel::new(Kind::Bar)?,
             registered: false,
             docked: None,
             rect: Rect::default(),

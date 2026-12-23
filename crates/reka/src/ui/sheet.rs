@@ -9,7 +9,7 @@ use windows::core::{Error, Result};
 use windows::Win32::UI::Input::KeyboardAndMouse::{MapVirtualKeyW, MAPVK_VK_TO_CHAR};
 
 use super::canvas::{Align, Area, Canvas, Font, Text, Weight};
-use super::panel::Panel;
+use super::panel::{Kind, Panel};
 use super::{Input, Reaction, Spot, View};
 
 /// Free room around the window.
@@ -42,7 +42,7 @@ impl Sheet {
         let sections = sheet(&config.binds, &character);
         let layout = Layout::new(canvas, &sections, config, spot).ok_or_else(Error::empty)?;
         let rect = spot.work.centered(layout.size());
-        let mut panel = Panel::new(true)?;
+        let mut panel = Panel::new(Kind::Focusable)?;
         panel.paint(canvas, rect, layout.scale, Rgba::default(), |c| layout.draw(c, config))?;
         Ok(Self { panel, rect, sections })
     }

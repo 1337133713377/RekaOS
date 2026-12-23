@@ -205,6 +205,12 @@ impl Wm {
         self.monitor(&ws.monitor).map(|m| m.info.bounds)
     }
 
+    /// Scale of that monitor.
+    pub fn scale_for(&self, id: WindowId) -> Option<f64> {
+        let ws = self.workspaces.get(&self.windows.get(&id)?.workspace)?;
+        self.monitor(&ws.monitor).map(|m| m.info.scale)
+    }
+
     // ----- Monitors -----
 
     /// Updates the monitors, moving workspaces off the ones that disappeared and

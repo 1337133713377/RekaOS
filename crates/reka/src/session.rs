@@ -131,6 +131,7 @@ pub fn restore(shell: &Shell, windows: &[Original]) -> usize {
             }
         }
         let _ = window::set_border(w.id, window::DEFAULT_BORDER);
+        let _ = window::set_square(w.id, false);
         // The rectangle of a minimized window is not its real position.
         if window::is_minimized(w.id) {
             continue;

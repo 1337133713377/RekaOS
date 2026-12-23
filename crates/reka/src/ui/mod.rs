@@ -6,6 +6,7 @@
 //! them ever waits for this thread, and nothing here can block the window manager.
 
 pub mod bar;
+pub mod borders;
 pub mod canvas;
 pub mod decode;
 pub mod media;
@@ -189,7 +190,7 @@ pub fn start() -> std::io::Result<()> {
             let _ = done.send(());
         }
     })?;
-    Ok(())
+    borders::start()
 }
 
 /// Says where the bars go and what the window manager knows. No place, no bar.
@@ -220,6 +221,7 @@ pub fn has_panel() -> bool {
 
 /// Removes everything, and gives the room of the bars back.
 pub fn stop() {
+    borders::stop();
     let (sender, done) = mpsc::channel();
     shared().quit = Some(sender);
     if THREAD.load(Ordering::Acquire) == 0 {

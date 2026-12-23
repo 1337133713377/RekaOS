@@ -8,19 +8,21 @@ use std::collections::HashMap;
 use std::ffi::c_void;
 use std::mem::size_of;
 
-use reka_core::config::{Color, Rgba};
+use reka_core::config::{Color, Paint, Rgba};
 use reka_core::image::Image;
 use reka_core::{Rect, Size};
 use windows::core::{w, Result, HSTRING, PCWSTR};
 use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Direct2D::Common::{
-    D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_PIXEL_FORMAT, D2D_RECT_F, D2D_SIZE_U,
+    D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_GRADIENT_STOP, D2D1_PIXEL_FORMAT, D2D_RECT_F,
+    D2D_SIZE_U,
 };
 use windows::Win32::Graphics::Direct2D::{
     D2D1CreateFactory, ID2D1Bitmap, ID2D1DCRenderTarget, ID2D1Factory, ID2D1SolidColorBrush,
     D2D1_BITMAP_BRUSH_PROPERTIES, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, D2D1_BITMAP_PROPERTIES,
     D2D1_BRUSH_PROPERTIES, D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
-    D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_RENDER_TARGET_PROPERTIES,
+    D2D1_EXTEND_MODE_CLAMP, D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_GAMMA_2_2,
+    D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES, D2D1_RENDER_TARGET_PROPERTIES,
     D2D1_RENDER_TARGET_TYPE_SOFTWARE, D2D1_ROUNDED_RECT, D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE,
 };
 use windows::Win32::Graphics::DirectWrite::{
@@ -369,6 +371,43 @@ impl Canvas {
             self.brush.SetColor(&color(tint.into()));
             self.target.DrawRoundedRectangle(&rounded, &self.brush, width, None);
         }
+    }
+
+    /// The same, from one color to another across the whole area. The angle is in degrees:
+    /// 0 goes to the right, 90 to the bottom.
+    pub fn outline_gradient(
+        &self,
+        area: Area,
+        radius: f32,
+        width: f32,
+        paint: Paint,
+        angle: f32,
+    ) -> Result<()> {
+        // The colors reach the ends exactly in the corners.
+        let (y, x) = angle.to_radians().sin_cos();
+        let half = (area.w * x.abs() + area.h * y.abs()) / 2.0;
+        let middle = Vector2 { x: area.x + area.w / 2.0, y: area.y + area.h / 2.0 };
+        let end =
+            |side: f32| Vector2 { x: middle.x + side * x * half, y: middle.y + side * y * half };
+        let ends =
+            D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES { startPoint: end(-1.0), endPoint: end(1.0) };
+        let stops = [(0.0, paint.from), (1.0, paint.to)]
+            .map(|(position, c)| D2D1_GRADIENT_STOP { position, color: color(c) });
+
+        let area = area.inset(width / 2.0);
+        let radius = (radius - width / 2.0).max(0.0);
+        let rounded = D2D1_ROUNDED_RECT { rect: area.into(), radiusX: radius, radiusY: radius };
+        // SAFETY: called between `BeginDraw` and `EndDraw`, with valid structures.
+        unsafe {
+            let stops = self.target.CreateGradientStopCollection(
+                &stops,
+                D2D1_GAMMA_2_2,
+                D2D1_EXTEND_MODE_CLAMP,
+            )?;
+            let brush = self.target.CreateLinearGradientBrush(&ends, None, &stops)?;
+            self.target.DrawRoundedRectangle(&rounded, &brush, width, None);
+        }
+        Ok(())
     }
 
     /// Draws a picture over the whole area, with rounded corners.

@@ -173,44 +173,130 @@ impl<'de> Deserialize<'de> for Rgba {
     }
 }
 
-/// Colors left out come from the theme.
+/// From one color to another: `["#89b4fa", "#cba6f7"]`, or just one.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Paint {
+    pub from: Rgba,
+    pub to: Rgba,
+}
+
+impl From<Color> for Paint {
+    fn from(color: Color) -> Self {
+        Self { from: color.into(), to: color.into() }
+    }
+}
+
+impl<'de> Deserialize<'de> for Paint {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct Visitor;
+
+        impl<'de> serde::de::Visitor<'de> for Visitor {
+            type Value = Paint;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("a color, or a list of two")
+            }
+
+            fn visit_str<E: serde::de::Error>(self, s: &str) -> Result<Paint, E> {
+                let color = Rgba::try_from(s.to_owned()).map_err(E::custom)?;
+                Ok(Paint { from: color, to: color })
+            }
+
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut list: A,
+            ) -> Result<Paint, A::Error> {
+                let mut next = |index| {
+                    let missing = || serde::de::Error::invalid_length(index, &self);
+                    list.next_element::<Rgba>()?.ok_or_else(missing)
+                };
+                let paint = Paint { from: next(0)?, to: next(1)? };
+                match list.next_element::<Rgba>()? {
+                    None => Ok(paint),
+                    Some(_) => Err(serde::de::Error::invalid_length(3, &self)),
+                }
+            }
+        }
+
+        d.deserialize_any(Visitor)
+    }
+}
+
 #[derive(Clone, Debug, Deserialize)]
 #[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
 pub struct Border {
     pub enabled: bool,
-    active: Option<Color>,
-    inactive: Option<Color>,
+    /// In logical pixels. With 0, the thin border that Windows 11 draws itself.
+    pub width: u16,
+    /// Of the corners of the windows, in logical pixels.
+    pub radius: Option<u16>,
+    /// Of the gradient, in degrees: 0 goes to the right, 90 to the bottom.
+    pub angle: f32,
+    /// Colors left out come from the theme.
+    active: Option<Paint>,
+    inactive: Option<Paint>,
     #[serde(skip)]
     pub colors: BorderColors,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct BorderColors {
-    pub active: Color,
-    pub inactive: Color,
+    pub active: Paint,
+    pub inactive: Paint,
 }
 
 impl Default for Border {
     fn default() -> Self {
-        let mut border =
-            Self { enabled: true, active: None, inactive: None, colors: BorderColors::default() };
+        let mut border = Self {
+            enabled: true,
+            width: 3,
+            radius: None,
+            angle: 45.0,
+            active: None,
+            inactive: None,
+            colors: BorderColors::default(),
+        };
         border.apply(&Palette::default());
         border
     }
 }
 
 impl Border {
+    fn validate(&self) -> Result<(), String> {
+        if self.width > 20 {
+            return Err(format!("border.width: {} is more than 20", self.width));
+        }
+        if self.radius.is_some_and(|radius| radius > 50) {
+            return Err("border.radius: more than 50".into());
+        }
+        if !self.angle.is_finite() {
+            return Err("border.angle: not a number".into());
+        }
+        Ok(())
+    }
+
     fn forget_default_colors(&mut self) {
-        let default = Self::default().colors;
-        self.active.take_if(|c| *c == default.active);
-        self.inactive.take_if(|c| *c == default.inactive);
+        // As they were in the files that had them.
+        let default = Palette::default();
+        self.active.take_if(|paint| *paint == default.accent.into());
+        self.inactive.take_if(|paint| *paint == default.overlay.into());
     }
 
     fn apply(&mut self, theme: &Palette) {
+        let gradient = Paint { from: theme.accent.into(), to: theme.accent2.into() };
         self.colors = BorderColors {
-            active: self.active.unwrap_or(theme.accent),
-            inactive: self.inactive.unwrap_or(theme.overlay),
+            active: self.active.unwrap_or(gradient),
+            inactive: self.inactive.unwrap_or(theme.overlay.into()),
         };
+    }
+
+    /// Width of the border that we draw, in logical pixels.
+    pub fn drawn_width(&self) -> u16 {
+        if self.enabled {
+            self.width
+        } else {
+            0
+        }
     }
 }
 
@@ -257,6 +343,16 @@ impl Config {
     pub fn parse(text: &str) -> Result<Self, String> {
         let raw: RawConfig = toml::from_str(text).map_err(|e| e.to_string())?;
         raw.validate()
+    }
+
+    /// Options of the layouts, that leave room for the borders: gaps are between them.
+    pub fn tiling(&self) -> LayoutOptions {
+        let width = self.border.drawn_width();
+        LayoutOptions {
+            gaps_inner: self.layout.gaps_inner + 2 * width,
+            gaps_outer: self.layout.gaps_outer + width,
+            ..self.layout.clone()
+        }
     }
 
     /// Merges every rule matching the window; later rules win.
@@ -355,6 +451,7 @@ impl RawConfig {
             return Err("animations.duration-ms: must be at most 2000".into());
         }
         self.bar.validate()?;
+        self.border.validate()?;
         let theme = self.theme.palette();
         if self.version < VERSION {
             // They came with every color written down, which would hide the theme.
@@ -492,6 +589,9 @@ mod tests {
         assert_eq!(file.animations.curve, empty.animations.curve);
         assert_eq!(file.theme, empty.theme);
         assert_eq!(file.border.colors, empty.border.colors);
+        assert_eq!(file.border.width, empty.border.width);
+        assert_eq!(file.border.radius, empty.border.radius);
+        assert_eq!(file.border.angle, empty.border.angle);
         assert_eq!(file.bar, empty.bar);
         assert_eq!(file.behavior.focus_follows_mouse, empty.behavior.focus_follows_mouse);
         assert_eq!(file.behavior.hide_method, empty.behavior.hide_method);
@@ -511,7 +611,8 @@ mod tests {
         let nord = Theme::Nord.palette();
         let c = Config::parse("theme = 'nord'\n[bar]\naccent = '#010203'").unwrap();
         assert_eq!(c.theme, nord);
-        assert_eq!(c.border.colors, BorderColors { active: nord.accent, inactive: nord.overlay });
+        let active = Paint { from: nord.accent.into(), to: nord.accent2.into() };
+        assert_eq!(c.border.colors, BorderColors { active, inactive: nord.overlay.into() });
         assert_eq!(c.bar.colors.accent, Color { r: 1, g: 2, b: 3 });
         assert_eq!(c.bar.colors.foreground, nord.text);
         // Translucent parts stay so.
@@ -520,10 +621,22 @@ mod tests {
         // Older files have the default colors written down, but not on purpose.
         let old = "theme = 'nord'\n[border]\nactive = '#89b4fa'\ninactive = '#010203'";
         let c = Config::parse(old).unwrap();
-        assert_eq!(c.border.colors.active, nord.accent);
-        assert_eq!(c.border.colors.inactive, Color { r: 1, g: 2, b: 3 });
+        assert_eq!(c.border.colors.active, active);
+        assert_eq!(c.border.colors.inactive, Color { r: 1, g: 2, b: 3 }.into());
         let recent = Config::parse(&format!("version = {VERSION}\n{old}")).unwrap();
-        assert_eq!(recent.border.colors.active, Color { r: 0x89, g: 0xb4, b: 0xfa });
+        assert_eq!(recent.border.colors.active, Color { r: 0x89, g: 0xb4, b: 0xfa }.into());
+    }
+
+    #[test]
+    fn borders_have_their_own_room() {
+        let gaps = |text: &str| {
+            let options = Config::parse(text).unwrap().tiling();
+            (options.gaps_inner, options.gaps_outer)
+        };
+        let layout = "[layout]\ngaps-inner = 10\ngaps-outer = 5\n";
+        assert_eq!(gaps(&format!("{layout}[border]\nwidth = 4")), (18, 9));
+        assert_eq!(gaps(&format!("{layout}[border]\nwidth = 0")), (10, 5));
+        assert_eq!(gaps(&format!("{layout}[border]\nenabled = false")), (10, 5));
     }
 
     #[test]
@@ -610,6 +723,12 @@ mod tests {
             ("theme = 'blue'", "catppuccin-mocha"),
             ("[border]\nactive = 'red'", "red"),
             ("[border]\nactive = '#+12345'", "#+12345"),
+            ("[border]\nactive = ['#123456', 'red']", "red"),
+            ("[border]\nactive = ['#123456']", "list of two"),
+            ("[border]\nactive = ['#123456', '#123456', '#123456']", "list of two"),
+            ("[border]\nactive = 3", "a color"),
+            ("[border]\nwidth = 21", "21"),
+            ("[border]\nangle = nan", "angle"),
             ("[bar]\nheight = 5", "bar.height"),
             ("[bar]\nfont-size = 40", "bar.font-size"),
             ("[bar]\nfont-size = nan", "bar.font-size"),

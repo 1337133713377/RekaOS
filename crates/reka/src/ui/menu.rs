@@ -12,7 +12,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 
 use super::canvas::{Align, Area, Canvas, Font, Text, Weight};
-use super::panel::Panel;
+use super::panel::{Kind, Panel};
 use super::{key, Input, Live, Reaction, Spot, View};
 
 const PADDING: f32 = 6.0;
@@ -87,7 +87,7 @@ impl Menu {
         let size = layout.size(spot.scale);
         let distance = (DISTANCE * spot.scale).round() as i32;
         let mut menu = Self {
-            panel: Panel::new(true)?,
+            panel: Panel::new(Kind::Focusable)?,
             config: config.clone(),
             scale: spot.scale,
             rect: spot.work.popup(anchor, size, distance),
