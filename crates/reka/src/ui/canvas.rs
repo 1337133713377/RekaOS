@@ -3,7 +3,7 @@
 //! In software, on purpose: what Reka shows is small or rarely changes, and there is no
 //! device to lose when the graphics driver restarts.
 
-use std::cell::RefCell;
+use std::cell::{OnceCell, RefCell};
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::mem::size_of;
@@ -186,12 +186,59 @@ pub struct Text {
 pub struct Canvas {
     target: ID2D1DCRenderTarget,
     brush: ID2D1SolidColorBrush,
-    write: IDWriteFactory,
+    /// Opened for the first text. The borders of windows have none.
+    writer: OnceCell<Writer>,
+    /// By picture and size.
+    images: RefCell<HashMap<(u64, Size), ID2D1Bitmap>>,
+}
+
+/// What texts need.
+struct Writer {
+    factory: IDWriteFactory,
     icons: PCWSTR,
     /// By family, size in hundredths, and weight.
     formats: RefCell<HashMap<(String, u32, Weight), IDWriteTextFormat>>,
-    /// By picture and size.
-    images: RefCell<HashMap<(u64, Size), ID2D1Bitmap>>,
+}
+
+impl Writer {
+    fn new() -> Result<Self> {
+        // SAFETY: no preconditions.
+        let factory: IDWriteFactory = unsafe { DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)? };
+        // Windows 11, then Windows 10. The characters are the same.
+        let fluent = w!("Segoe Fluent Icons");
+        let icons = if has_font(&factory, fluent) { fluent } else { w!("Segoe MDL2 Assets") };
+        Ok(Self { factory, icons, formats: RefCell::default() })
+    }
+
+    fn create_format(
+        &self,
+        family: impl windows::core::Param<PCWSTR>,
+        size: f32,
+        weight: DWRITE_FONT_WEIGHT,
+    ) -> Result<IDWriteTextFormat> {
+        // SAFETY: strings are null-terminated. An unknown family is replaced by the
+        // system, as missing characters are.
+        unsafe {
+            let format = self.factory.CreateTextFormat(
+                family,
+                None,
+                weight,
+                DWRITE_FONT_STYLE_NORMAL,
+                DWRITE_FONT_STRETCH_NORMAL,
+                size,
+                w!(""),
+            )?;
+            format.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
+            format.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
+            let ellipsis = self.factory.CreateEllipsisTrimmingSign(&format)?;
+            let trimming = DWRITE_TRIMMING {
+                granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER,
+                ..Default::default()
+            };
+            format.SetTrimming(&trimming, &ellipsis)?;
+            Ok(format)
+        }
+    }
 }
 
 impl Canvas {
@@ -212,19 +259,16 @@ impl Canvas {
             // Subpixel rendering needs an opaque background.
             target.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
             let brush = target.CreateSolidColorBrush(&D2D1_COLOR_F::default(), None)?;
-            let write: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
-            // Windows 11, then Windows 10. The characters are the same.
-            let fluent = w!("Segoe Fluent Icons");
-            let icons = if has_font(&write, fluent) { fluent } else { w!("Segoe MDL2 Assets") };
-            Ok(Self {
-                target,
-                brush,
-                write,
-                icons,
-                formats: RefCell::default(),
-                images: RefCell::default(),
-            })
+            Ok(Self { target, brush, writer: OnceCell::new(), images: RefCell::default() })
         }
+    }
+
+    fn writer(&self) -> Result<&Writer> {
+        if let Some(writer) = self.writer.get() {
+            return Ok(writer);
+        }
+        let writer = Writer::new()?;
+        Ok(self.writer.get_or_init(|| writer))
     }
 
     /// Runs `draw` on a surface filled with one color. The surface may be larger than
@@ -279,9 +323,10 @@ impl Canvas {
         const UNLIMITED: f32 = 100_000.0;
         let text: Vec<u16> = text.encode_utf16().collect();
         let mut metrics = DWRITE_TEXT_METRICS::default();
+        let factory = &self.writer()?.factory;
         // SAFETY: `metrics` is writable.
         let layout = unsafe {
-            let layout = self.write.CreateTextLayout(&text, format, UNLIMITED, UNLIMITED)?;
+            let layout = factory.CreateTextLayout(&text, format, UNLIMITED, UNLIMITED)?;
             layout.GetMetrics(&mut metrics)?;
             layout
         };
@@ -303,7 +348,8 @@ impl Canvas {
 
     fn format(&self, family: &str, size: f32, weight: Weight) -> Result<IDWriteTextFormat> {
         let key = (family.to_owned(), (size * 100.0).round() as u32, weight);
-        if let Some(format) = self.formats.borrow().get(&key) {
+        let writer = self.writer()?;
+        if let Some(format) = writer.formats.borrow().get(&key) {
             return Ok(format.clone());
         }
         let weight = match weight {
@@ -311,42 +357,12 @@ impl Canvas {
             Weight::Bold => DWRITE_FONT_WEIGHT_SEMI_BOLD,
         };
         let format = if family.is_empty() {
-            self.create_format(self.icons, size, weight)?
+            writer.create_format(writer.icons, size, weight)?
         } else {
-            self.create_format(&HSTRING::from(family), size, weight)?
+            writer.create_format(&HSTRING::from(family), size, weight)?
         };
-        self.formats.borrow_mut().insert(key, format.clone());
+        writer.formats.borrow_mut().insert(key, format.clone());
         Ok(format)
-    }
-
-    fn create_format(
-        &self,
-        family: impl windows::core::Param<PCWSTR>,
-        size: f32,
-        weight: DWRITE_FONT_WEIGHT,
-    ) -> Result<IDWriteTextFormat> {
-        // SAFETY: strings are null-terminated. An unknown family is replaced by the
-        // system, as missing characters are.
-        unsafe {
-            let format = self.write.CreateTextFormat(
-                family,
-                None,
-                weight,
-                DWRITE_FONT_STYLE_NORMAL,
-                DWRITE_FONT_STRETCH_NORMAL,
-                size,
-                w!(""),
-            )?;
-            format.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
-            format.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
-            let ellipsis = self.write.CreateEllipsisTrimmingSign(&format)?;
-            let trimming = DWRITE_TRIMMING {
-                granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER,
-                ..Default::default()
-            };
-            format.SetTrimming(&trimming, &ellipsis)?;
-            Ok(format)
-        }
     }
 
     // ----- Drawing: only inside `draw` -----

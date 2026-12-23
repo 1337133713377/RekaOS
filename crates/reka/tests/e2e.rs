@@ -13,6 +13,7 @@ use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use reka::ipc::{self, Request, Response, Topic};
+use reka::monitors;
 use reka::wallpaper;
 use reka::window::{self, Class};
 use reka_core::config::DEFAULT_TOML;
@@ -198,6 +199,11 @@ impl Reka {
         let dir = std::env::temp_dir().join(format!("reka-e2e-{}-{name}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("config.toml"), config).unwrap();
+        // In a corner, away from windows: for Wine, the ones that slide under the mouse
+        // move it, as if the user did.
+        let corner = monitors::list()[0].bounds;
+        // SAFETY: no pointers involved.
+        let _ = unsafe { SetCursorPos(corner.right() - 1, corner.bottom() - 1) };
         let reka = Self { process: spawn(&dir), dir, _alone: alone };
         wait_until("reka to answer", || reka.ctl(&["get", "version"]).status.success());
         reka
@@ -1693,6 +1699,52 @@ fn calendar_and_power_menu() {
     reka.click_cell("power", 0);
     wait_until("no cup", || !awake());
     reka.wait_focus(&a);
+    reka.quit();
+}
+
+#[test]
+fn modules() {
+    let options = r#"[bar]
+        enabled = true
+        left = []
+        center = []
+        right = ["custom:hello", "custom:random", "custom:broken", "disk", "traffic", "clock"]
+        [bar.custom.hello]
+        command = "echo Hello&& echo again"
+        label = "Say"
+        click = "focus-workspace 3"
+        [bar.custom.random]
+        command = 'cmd /c "echo %RANDOM%"'
+        [bar.custom.broken]
+        command = "echo no& exit 1"
+        interval = 1"#;
+    let reka = Reka::start_with_config("modules", options);
+    let text = |module: &str| {
+        let cells = reka.cells(module);
+        cells.first().map(|cell| cell["text"].as_str().unwrap().to_owned())
+    };
+    let (hello, random) = ("custom:hello", "custom:random");
+    wait_equal("the text of the command", || text(hello), Some("Say Hello".into()));
+    wait_until("the other one", || text(random).is_some_and(|text| text.parse::<u16>().is_ok()));
+    // Clicking on it asks again, unless it has something else to do.
+    let before = text(random);
+    reka.click_cell(random, 0);
+    wait_until("another number", || text(random) != before);
+    reka.click_cell(hello, 0);
+    wait_until("workspace 3", || reka.get("workspaces")[0]["id"] == 3);
+    assert_eq!(text("custom:broken"), None);
+    assert!(reka.log().contains("bar.custom.broken: failed"), "{}", reka.log());
+
+    wait_until("the disk", || text("disk").is_some_and(|text| text.ends_with('o')));
+    wait_until("the traffic", || {
+        let rates = reka.cells("traffic");
+        rates.len() == 2 && rates.iter().all(|rate| rate["text"].as_str().unwrap().ends_with("o/s"))
+    });
+
+    // Only what is in the bar runs.
+    reka.configure(&options.replace("echo Hello", "echo Bye").replace("\"custom:random\", ", ""));
+    wait_equal("the new text", || text(hello), Some("Say Bye".into()));
+    assert_eq!(text(random), None);
     reka.quit();
 }
 

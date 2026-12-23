@@ -299,6 +299,9 @@ fn glyph(icon: &Icon) -> &'static str {
         Icon::Ethernet => "\u{e839}",
         Icon::Cellular => "\u{ec3b}",
         Icon::Offline => "\u{f384}",
+        Icon::Down => "\u{e74b}",
+        Icon::Up => "\u{e74a}",
+        Icon::Disk => "\u{eda2}",
         Icon::Battery(n) => level(&BATTERIES, *n),
         Icon::Charging(n) => level(&CHARGING, *n),
         Icon::Awake => "\u{ec32}",
@@ -576,7 +579,7 @@ impl Drop for Bar {
 
 #[cfg(test)]
 mod tests {
-    use reka_core::bar::{content, Screen, Song, Status};
+    use reka_core::bar::{content, Song};
     use reka_core::Size;
 
     use super::super::canvas::Surface;
@@ -592,7 +595,8 @@ mod tests {
         let reds = |cover: Option<&Arc<Image>>| {
             let id = cover.map(|cover| cover.id());
             let song = Song { title: "T".into(), cover: id, ..Song::default() };
-            let show = |m| content(m, &Screen::default(), &Status::default(), Some(&song), 0);
+            let (options, screen, status) = Default::default();
+            let show = |m| content(m, &options, &screen, &status, Some(&song), 0);
             let content = collect(&options, show);
             let (w, h) = (1000, options.thickness(1.0));
             let surface = Surface::new(Size { w, h }).unwrap();

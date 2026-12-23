@@ -96,11 +96,14 @@ font-size = 13
 #               (pas VLC 3) ; masqué quand il n'y en a aucun ; clic sur le titre :
 #               pochette, position dans le morceau et boutons
 #   cpu, memory clic : gestionnaire des tâches
+#   disk        place libre sur le disque ; clic : stockage
 #   network     clic : paramètres réseau
+#   traffic     débits de réception et d'envoi du réseau
 #   volume      clic : couper le son ; molette : régler ; clic droit : paramètres
 #   battery     masqué sur un PC sans batterie
 #   clock       date et heure ; clic : calendrier
 #   power       verrouiller, mettre en veille, redémarrer, éteindre
+#   custom:nom  ce qu'écrit une commande, voir plus bas
 left = ["workspaces", "window"]
 center = ["music"]
 right = ["cpu", "memory", "network", "volume", "battery", "clock", "power"]
@@ -113,6 +116,9 @@ window-icons = true
 time-format = "HH:mm"
 date-format = "ddd d MMM"
 
+# Disque du module disk.
+disk = "C:"
+
 # Pour remplacer les couleurs du thème. Deux chiffres de plus règlent l'opacité des deux
 # premières, de 00 (invisible) à ff.
 # background = "#11111b00"
@@ -121,6 +127,15 @@ date-format = "ddd d MMM"
 # muted = "#9399b2"
 # accent = "#89b4fa"
 # warning = "#f38ba8"
+
+# Un module à vous, à ajouter plus haut sous le nom "custom:meteo" : la première ligne
+# qu'écrit la commande, comme dans un terminal. Il est masqué si elle n'écrit rien ou échoue.
+# Un clic la relance, ou fait l'action de click s'il y en a une.
+# [bar.custom.meteo]
+# command = 'curl -s "https://wttr.in/Paris?format=%t"'
+# interval = 900
+# label = "Paris"
+# click = "spawn https://meteofrance.com"
 
 # Lanceur (Mod+D) : cherche les applications, les fenêtres ouvertes et les actions de Reka.
 # Il calcule aussi, ouvre les adresses et exécute les commandes.

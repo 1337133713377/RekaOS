@@ -10,8 +10,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     use reka::ui::canvas::{Canvas, Surface};
     use reka::ui::{calendar, menu, menus, player, sheet, themes, Spot};
     use reka_core::bar::{
-        content, Battery, Icon, Network, Scratchpad, Screen, Song, Space, Status, Timeline, Volume,
-        TICKS_PER_SECOND,
+        content, Battery, Disk, Icon, Network, Scratchpad, Screen, Song, Space, Status, Timeline,
+        Traffic, Volume, TICKS_PER_SECOND,
     };
     use reka_core::calendar::Date;
     use reka_core::config::Rgba;
@@ -62,17 +62,23 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let status = Status {
         cpu: Some(7),
         memory: Some(93),
+        disk: Some(Disk { free: 131 << 30, total: 476 << 30 }),
         network: Some(Network::Wifi(4)),
+        traffic: Some(Traffic { down: 13_500_000, up: 380_000 }),
         volume: Some(Volume { percent: 60, muted: false }),
         battery: Some(Battery { percent: 82, plugged: false }),
         clock: "mer. 23 déc.  21:07".into(),
+        custom: [("weather", "12° et pluie".to_owned())].into(),
     };
+    let modules = "[bar]\nright = ['custom:weather', 'disk', 'traffic', 'network', 'clock']\n\
+        [bar.custom.weather]\ncommand = 'x'\nlabel = 'Paris'";
     let solid = "[bar]\nbackground = '#11111b'\nposition = 'bottom'";
     let mut pictures: Vec<(String, String, i32, f64)> = vec![
         ("large".into(), String::new(), 1920, 1.0),
         ("scaled".into(), String::new(), 2400, 1.5),
         ("narrow".into(), String::new(), 1024, 1.0),
         ("solid".into(), solid.into(), 1600, 1.0),
+        ("modules".into(), modules.into(), 1280, 1.0),
     ];
     for theme in Theme::ALL {
         pictures.push((format!("theme-{theme}"), format!("theme = '{theme}'"), 1280, 1.0));
@@ -84,7 +90,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     for (name, text, width, scale) in pictures {
         let options = Config::parse(&text)?.bar;
-        let show = |module| content(module, &screen, &status, Some(&song), 0);
+        let show = |module| content(module, &options, &screen, &status, Some(&song), 0);
         let content = collect(&options, show);
         let surface = Surface::new(Size { w: width, h: options.thickness(scale) })?;
         let size = (width as f32 / scale as f32, surface.size().h as f32 / scale as f32);

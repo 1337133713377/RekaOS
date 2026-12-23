@@ -10,6 +10,7 @@ pub mod borders;
 pub mod calendar;
 pub mod canvas;
 pub mod catalog;
+pub mod commands;
 pub mod decode;
 pub mod launcher;
 pub mod media;
@@ -25,7 +26,7 @@ pub mod thumbnail;
 pub mod tray;
 
 use std::cell::{Cell, RefCell};
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::mem::{size_of, Discriminant};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::mpsc::{self, Sender};
@@ -56,6 +57,7 @@ use self::bar::{collect, Bar};
 use self::calendar::Calendar;
 use self::canvas::Canvas;
 use self::catalog::Catalog;
+use self::commands::Commands;
 use self::launcher::Launcher;
 use self::media::Playing;
 use self::menu::Menu;
@@ -199,6 +201,8 @@ struct Shared {
     /// Whether the taskbar of Windows must go away.
     hides_taskbar: bool,
     status: Status,
+    /// What the commands of the user say.
+    said: BTreeMap<&'static str, String>,
     playing: Option<Playing>,
     tints: Option<Tints>,
     /// Opens a panel, or closes it if it is already there.
@@ -230,6 +234,7 @@ fn shared() -> MutexGuard<'static, Shared> {
             places: Vec::new(),
             hides_taskbar: false,
             status: Status::default(),
+            said: BTreeMap::new(),
             playing: None,
             tints: None,
             toggle: None,
@@ -578,6 +583,7 @@ fn run() {
     let mut ui = Ui {
         status: status.inspect_err(complain).ok(),
         media: media.inspect_err(complain).ok(),
+        commands: Commands::default(),
         programs: programs.inspect_err(complain).ok(),
         prepared: false,
         asked: HashSet::new(),
@@ -650,6 +656,7 @@ struct Open {
 struct Ui {
     status: Option<Sender<status::Message>>,
     media: Option<Sender<media::Message>>,
+    commands: Commands,
     programs: Option<(Arc<Catalog>, Sender<catalog::Message>)>,
     /// Whether the list of programs is known, or will be soon.
     prepared: bool,
@@ -686,7 +693,8 @@ impl Ui {
             let (stages, steps) = (shared.stages.take(), std::mem::take(&mut shared.steps));
             let Shared { config, places, status, playing, .. } = &*shared;
             let (config, places) = (config.clone(), places.clone());
-            let (status, playing) = (status.clone(), playing.clone());
+            let status = Status { custom: shared.said.clone(), ..status.clone() };
+            let playing = playing.clone();
             let (hides_taskbar, tints) = (shared.hides_taskbar, shared.tints);
             (config, places, hides_taskbar, status, playing, tints, toggle, stages, steps)
         };
@@ -810,7 +818,8 @@ impl Ui {
         let (bar, options) = (&mut self.bars[index], &config.bar);
         bar.dock(place, options);
         let song = live.playing.map(|playing| &playing.song);
-        let content = collect(options, |module| content(module, screen, status, song, live.now));
+        let content =
+            collect(options, |module| content(module, options, screen, status, song, live.now));
         let programs = self.programs.as_ref();
         let picture = |icon: &Icon| match icon {
             Icon::Cover(_) => live.playing.and_then(|playing| playing.cover.clone()),
@@ -936,6 +945,8 @@ impl Ui {
                 if fading.is_some() {
                     view.panel().set_opacity(0);
                 }
+                // Before it takes the keyboard, for the window manager not to take it back.
+                shared().occupied = true;
                 view.show();
                 self.mouse = window::cursor();
                 window::focus(window::id(view.panel().hwnd));
@@ -1005,6 +1016,9 @@ impl Ui {
             self.prepare(config);
         }
         if !same {
+            self.commands.watch(wanted.as_ref().map(|config| &config.bar), |name, text| {
+                change(|shared| shared.said.entry(name).or_default(), text);
+            });
             self.tell_status(status::Message::Watch(wanted.clone()));
             self.watching = wanted;
         }
@@ -1113,6 +1127,7 @@ impl Ui {
             Some(Command::CloseWindow(id)) => send(Event::CloseWindow(id)),
             Some(Command::SendWindow(id, n)) => send(Event::SendWindow(id, n)),
             Some(Command::Copy(text)) => launch::copy(text),
+            Some(Command::Refresh(name)) => self.commands.refresh(name),
         }
     }
 }

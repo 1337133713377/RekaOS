@@ -1,7 +1,10 @@
 //! The status bar: its options, what each module shows, and where modules go. Reading
 //! the state of the system and drawing are up to the `reka` crate.
 
-use std::sync::Arc;
+use std::collections::BTreeMap;
+use std::fmt;
+use std::str::FromStr;
+use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
 
@@ -11,20 +14,118 @@ use crate::launcher::Launch;
 use crate::theme::Palette;
 use crate::wm::{MonitorInfo, WindowId};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Module {
     Workspaces,
     Window,
     Music,
     Cpu,
     Memory,
+    Disk,
     Network,
+    Traffic,
     Volume,
     Battery,
     Clock,
     Power,
+    /// Says what a command of the user does. This is its name in [`BarOptions::custom`].
+    Custom(&'static str),
 }
+
+/// Before the name of a module of the user.
+const CUSTOM: &str = "custom:";
+
+impl Module {
+    const KNOWN: [(&str, Self); 12] = [
+        ("workspaces", Self::Workspaces),
+        ("window", Self::Window),
+        ("music", Self::Music),
+        ("cpu", Self::Cpu),
+        ("memory", Self::Memory),
+        ("disk", Self::Disk),
+        ("network", Self::Network),
+        ("traffic", Self::Traffic),
+        ("volume", Self::Volume),
+        ("battery", Self::Battery),
+        ("clock", Self::Clock),
+        ("power", Self::Power),
+    ];
+}
+
+impl fmt::Display for Module {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Custom(name) => write!(f, "{CUSTOM}{name}"),
+            _ => {
+                let known = Self::KNOWN.iter().find(|(_, module)| module == self);
+                f.write_str(known.map_or("?", |(name, _)| name))
+            }
+        }
+    }
+}
+
+impl FromStr for Module {
+    type Err = String;
+
+    fn from_str(text: &str) -> Result<Self, String> {
+        if let Some(name) = text.strip_prefix(CUSTOM) {
+            return Ok(Self::Custom(lasting(name)));
+        }
+        let known = Self::KNOWN.iter().find(|(name, _)| *name == text);
+        known.map(|(_, module)| *module).ok_or_else(|| {
+            let names = Self::KNOWN.map(|(name, _)| name).join(", ");
+            format!("unknown module `{text}`, expected {names} or {CUSTOM}<name>")
+        })
+    }
+}
+
+/// The same text for the rest of the program. There are only a few of them, and each one is
+/// kept once.
+fn lasting(name: &str) -> &'static str {
+    static NAMES: Mutex<Vec<&str>> = Mutex::new(Vec::new());
+    let mut names = NAMES.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(known) = names.iter().find(|known| **known == name) {
+        return known;
+    }
+    let new = Box::leak(Box::<str>::from(name));
+    names.push(new);
+    new
+}
+
+impl Serialize for Module {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        s.collect_str(self)
+    }
+}
+
+impl<'de> Deserialize<'de> for Module {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        String::deserialize(d)?.parse().map_err(serde::de::Error::custom)
+    }
+}
+
+/// A module that runs a command, and shows the first line that it writes.
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "kebab-case")]
+pub struct Custom {
+    /// As in a terminal.
+    pub command: String,
+    /// In seconds.
+    #[serde(default = "minute")]
+    pub interval: u32,
+    /// Written before.
+    #[serde(default)]
+    pub label: String,
+    /// The action of a click. Without it, the command is run again.
+    pub click: Option<String>,
+}
+
+const fn minute() -> u32 {
+    60
+}
+
+/// Longest time between two runs of a command.
+const DAY: u32 = 24 * 60 * 60;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -50,6 +151,9 @@ pub struct BarOptions {
     pub left: Vec<Module>,
     pub center: Vec<Module>,
     pub right: Vec<Module>,
+    /// Drive whose free space is shown.
+    pub disk: String,
+    pub custom: BTreeMap<String, Custom>,
     /// Colors left out come from the theme.
     background: Option<Rgba>,
     module_background: Option<Rgba>,
@@ -93,6 +197,8 @@ impl Default for BarOptions {
                 Module::Clock,
                 Module::Power,
             ],
+            disk: "C:".into(),
+            custom: BTreeMap::new(),
             background: None,
             module_background: None,
             foreground: None,
@@ -122,8 +228,29 @@ impl BarOptions {
         let modules: Vec<Module> = self.modules().collect();
         for (i, module) in modules.iter().enumerate() {
             if modules[..i].contains(module) {
-                return Err(format!("bar: module {module:?} is listed twice"));
+                return Err(format!("bar: module {module} is listed twice"));
             }
+            if let Module::Custom(name) = module {
+                if !self.custom.contains_key(*name) {
+                    return Err(format!("bar: {module} needs a section [bar.custom.{name}]"));
+                }
+            }
+        }
+        for (name, custom) in &self.custom {
+            let fail = |what: &str| Err(format!("bar.custom.{name}.{what}"));
+            if custom.command.trim().is_empty() {
+                return fail("command: empty");
+            }
+            if !(1..=DAY).contains(&custom.interval) {
+                return fail(&format!("interval: not between 1 and {DAY} seconds"));
+            }
+            if let Some(Err(e)) = custom.click.as_ref().map(|click| click.parse::<Action>()) {
+                return fail(&format!("click: {e}"));
+            }
+        }
+        let is_letter = |c: char| c.is_ascii_alphabetic();
+        if !(self.disk.len() == 2 && self.disk.starts_with(is_letter) && self.disk.ends_with(':')) {
+            return Err(format!("bar.disk: `{}` is not a drive, such as C:", self.disk));
         }
         Ok(())
     }
@@ -229,9 +356,27 @@ pub struct Status {
     pub cpu: Option<u8>,
     pub memory: Option<u8>,
     pub network: Option<Network>,
+    pub traffic: Option<Traffic>,
+    pub disk: Option<Disk>,
     pub volume: Option<Volume>,
     pub battery: Option<Battery>,
     pub clock: String,
+    /// What the commands of the user say, by name.
+    pub custom: BTreeMap<&'static str, String>,
+}
+
+/// What goes through the network, in bytes per second.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Traffic {
+    pub down: u64,
+    pub up: u64,
+}
+
+/// In bytes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Disk {
+    pub free: u64,
+    pub total: u64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -344,6 +489,9 @@ pub enum Icon {
     Ethernet,
     Cellular,
     Offline,
+    Down,
+    Up,
+    Disk,
     /// From 0 to 10.
     Battery(u8),
     Charging(u8),
@@ -382,6 +530,8 @@ pub enum Command {
     Launch(Launch),
     /// Puts a text in the clipboard.
     Copy(String),
+    /// Runs the command of a module again.
+    Refresh(&'static str),
 }
 
 /// The smallest part of the bar that can be clicked.
@@ -426,11 +576,32 @@ impl Cell {
 const MOST_ICONS: usize = 5;
 const VOLUME_STEP: i8 = 5;
 const LOW_BATTERY: u8 = 15;
+/// Characters of a module of the user.
+const LONGEST_CUSTOM: usize = 60;
+
+/// Three digits at most, always as wide: this changes all the time.
+fn amount(bytes: u64) -> String {
+    const UNITS: [&str; 4] = ["ko", "Mo", "Go", "To"];
+    let mut value = bytes as f64 / 1024.0;
+    let mut unit = 0;
+    while value >= 999.5 && unit + 1 < UNITS.len() {
+        value /= 1024.0;
+        unit += 1;
+    }
+    let number = if unit > 0 && value < 9.95 {
+        format!("{value:.1}").replace('.', ",")
+    } else {
+        // As wide as a digit.
+        format!("{value:\u{2007}>3.0}")
+    };
+    format!("{number} {}", UNITS[unit])
+}
 
 /// What a module shows, or `None` when it has nothing to say. `now` is the time of the
 /// system clock.
 pub fn content(
     module: Module,
+    options: &BarOptions,
     screen: &Screen,
     status: &Status,
     song: Option<&Song>,
@@ -551,6 +722,26 @@ pub fn content(
             };
             group.cells.push(cell.on_click(open("ms-settings:network")));
         }
+        Module::Traffic => {
+            let Traffic { down, up } = status.traffic?;
+            for (icon, bytes) in [(Icon::Down, down), (Icon::Up, up)] {
+                let cell = Cell {
+                    text: vec![(format!("{}/s", amount(bytes)), Tone::Normal)],
+                    ..Cell::icon(icon, Tone::Muted)
+                };
+                group.cells.push(cell.on_click(open("ms-settings:network")));
+            }
+        }
+        Module::Disk => {
+            let Disk { free, total } = status.disk?;
+            let is_full = free < total / 10;
+            let tone = if is_full { Tone::Warning } else { Tone::Normal };
+            let cell = Cell {
+                text: vec![(amount(free).trim_start_matches('\u{2007}').to_owned(), tone)],
+                ..Cell::icon(Icon::Disk, tone)
+            };
+            group.cells.push(cell.on_click(open("ms-settings:storagesense")));
+        }
         Module::Volume => {
             let volume = status.volume?;
             let (icon, tone) = match (volume.muted, volume.percent) {
@@ -593,6 +784,24 @@ pub fn content(
             }
             let cell = Cell::icon(Icon::Power, Tone::Normal);
             group.cells.push(cell.on_click(Command::Run(Action::ShowPowerMenu)));
+        }
+        Module::Custom(name) => {
+            let custom = options.custom.get(name)?;
+            let mut text = one_line(status.custom.get(name)?);
+            if text.is_empty() {
+                return None;
+            }
+            if let Some((end, _)) = text.char_indices().nth(LONGEST_CUSTOM) {
+                text.truncate(end);
+                text.push('…');
+            }
+            let action = custom.click.as_ref().and_then(|click| click.parse().ok());
+            let mut cell = Cell::text(text, Tone::Normal);
+            if !custom.label.is_empty() {
+                cell.text.insert(0, (format!("{} ", custom.label), Tone::Muted));
+            }
+            group.cells.push(cell.on_click(action.map_or(Command::Refresh(name), Command::Run)));
+            group.right_click = Some(Command::Refresh(name));
         }
     }
     (!group.cells.is_empty()).then_some(group)
@@ -725,6 +934,16 @@ mod tests {
         }
     }
 
+    fn content(
+        module: Module,
+        screen: &Screen,
+        status: &Status,
+        song: Option<&Song>,
+        now: i64,
+    ) -> Option<Group> {
+        super::content(module, &BarOptions::default(), screen, status, song, now)
+    }
+
     fn show(module: Module, status: &Status, song: Option<&Song>) -> Option<Group> {
         content(module, &screen(), status, song, 0)
     }
@@ -740,10 +959,13 @@ mod tests {
             Module::Music,
             Module::Cpu,
             Module::Memory,
+            Module::Disk,
             Module::Network,
+            Module::Traffic,
             Module::Volume,
             Module::Battery,
             Module::Clock,
+            Module::Custom("nothing"),
         ] {
             assert_eq!(show(module, &status, None), None, "{module:?}");
         }
@@ -928,6 +1150,92 @@ mod tests {
             icon(Status { network, ..Status::default() }, Module::Network).unwrap().0
         };
         assert_eq!([0, 1, 2, 4, 5].map(wifi), [0, 0, 1, 3, 3].map(Icon::Wifi));
+    }
+
+    #[test]
+    fn modules_have_names() {
+        for (name, module) in Module::KNOWN {
+            assert_eq!((name.parse(), module.to_string().as_str()), (Ok(module), name));
+        }
+        let custom: Module = "custom:météo".parse().unwrap();
+        assert_eq!(
+            (custom, custom.to_string().as_str()),
+            (Module::Custom("météo"), "custom:météo")
+        );
+        assert!("Clock".parse::<Module>().is_err());
+        assert_eq!(lasting("a").as_ptr(), lasting(&String::from('a')).as_ptr());
+    }
+
+    #[test]
+    fn amounts_keep_their_width() {
+        const K: u64 = 1024;
+        for (bytes, expected) in [
+            (0, "\u{2007}\u{2007}0 ko"),
+            (600, "\u{2007}\u{2007}1 ko"),
+            (42 * K, "\u{2007}42 ko"),
+            (999 * K, "999 ko"),
+            // The next unit, instead of a fourth digit.
+            (1000 * K, "1,0 Mo"),
+            (1536 * K, "1,5 Mo"),
+            (K * K * 994 / 100, "9,9 Mo"),
+            (K * K * 996 / 100, "\u{2007}10 Mo"),
+            (321 * K * K * K, "321 Go"),
+            (5000 * K * K * K * K, "5000 To"),
+        ] {
+            assert_eq!(amount(bytes), expected, "{bytes}");
+        }
+    }
+
+    #[test]
+    fn network_and_disk() {
+        let traffic = Some(Traffic { down: 1_258_291, up: 40_960 });
+        let status = Status { traffic, ..Status::default() };
+        let group = show(Module::Traffic, &status, None).unwrap();
+        assert_eq!(text(&group), "1,2 Mo/s\u{2007}40 ko/s");
+        const GIGABYTE: u64 = 1 << 30;
+        let disk = |free| {
+            let disk = Some(Disk { free: free * GIGABYTE, total: 500 * GIGABYTE });
+            let status = Status { disk, ..Status::default() };
+            let group = show(Module::Disk, &status, None).unwrap();
+            (text(&group), group.cells[0].text[0].1)
+        };
+        assert_eq!(disk(120), ("120 Go".into(), Tone::Normal));
+        assert_eq!(disk(49), ("49 Go".into(), Tone::Warning));
+    }
+
+    #[test]
+    fn modules_of_the_user() {
+        let custom = |click: Option<&str>, label: &str| Custom {
+            command: "x".into(),
+            interval: 1,
+            label: label.into(),
+            click: click.map(Into::into),
+        };
+        let options = BarOptions {
+            custom: [
+                ("a".into(), custom(None, "")),
+                ("b".into(), custom(Some("show-binds"), "Paris")),
+                ("silent".into(), custom(None, "Never alone")),
+            ]
+            .into(),
+            ..BarOptions::default()
+        };
+        let texts = [("a", " 12° \r\nand more"), ("b", "13°"), ("silent", "\n")];
+        let texts = texts.map(|(name, text)| (name, text.to_owned())).into();
+        let status = Status { custom: texts, ..Status::default() };
+        let show = |name| {
+            super::content(Module::Custom(name), &options, &screen(), &status, None, 0)
+                .map(|group| (text(&group), group.cells[0].click.clone().unwrap()))
+        };
+        assert_eq!(show("a"), Some(("12° and more".into(), Command::Refresh("a"))));
+        assert_eq!(show("b"), Some(("Paris 13°".into(), Command::Run(Action::ShowBinds))));
+        assert_eq!((show("silent"), show("unknown")), (None, None));
+
+        // Other modules need some room too.
+        let custom = [("a", "é".repeat(100))].into();
+        let status = Status { custom, ..Status::default() };
+        let group = super::content(Module::Custom("a"), &options, &screen(), &status, None, 0);
+        assert_eq!(text(&group.unwrap()), "é".repeat(LONGEST_CUSTOM) + "…");
     }
 
     #[test]

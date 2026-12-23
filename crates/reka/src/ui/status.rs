@@ -1,11 +1,11 @@
-//! Processor, memory, network, volume, battery and clock.
+//! Processor, memory, disk, network, volume, battery and clock.
 
 use std::mem::size_of;
 use std::sync::mpsc::{self, RecvTimeoutError, Sender};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use reka_core::bar::{BarOptions, Battery, Module, Network, Status, Volume};
+use reka_core::bar::{BarOptions, Battery, Disk, Module, Network, Status, Traffic, Volume};
 use reka_core::Config;
 use windows::core::{implement, Result, HSTRING, PCWSTR};
 use windows::Networking::Connectivity::NetworkInformation;
@@ -20,6 +20,11 @@ use windows::Win32::Media::Audio::{
     eMultimedia, eRender, IMMDevice, IMMDeviceEnumerator, MMDeviceEnumerator,
     AUDIO_VOLUME_NOTIFICATION_DATA,
 };
+use windows::Win32::NetworkManagement::IpHelper::{
+    GetBestInterface, GetBestInterfaceEx, GetIfEntry2, MIB_IF_ROW2,
+};
+use windows::Win32::Networking::WinSock::{AF_INET6, IN6_ADDR, IN6_ADDR_0, SOCKADDR_IN6};
+use windows::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CoTaskMemFree, CLSCTX_ALL, COINIT_MULTITHREADED,
 };
@@ -46,7 +51,7 @@ pub fn start(publish: impl Fn(Status) + Send + 'static) -> std::io::Result<Sende
     std::thread::Builder::new().name("status".into()).spawn(move || {
         // SAFETY: first COM call of this thread.
         let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
-        let mut probe = Probe { notify, audio: None, times: None, ticks: 0 };
+        let mut probe = Probe { notify, audio: None, times: None, counters: None, ticks: 0 };
         let mut config: Option<Arc<Config>> = None;
         let mut status = Status::default();
         loop {
@@ -63,7 +68,9 @@ pub fn start(publish: impl Fn(Status) + Send + 'static) -> std::io::Result<Sende
                     Message::Watch(new) => {
                         config = new;
                         probe.ticks = 0;
-                        status = Status::default();
+                        // What takes time to measure stays there meanwhile.
+                        let Status { cpu, traffic, .. } = status;
+                        status = Status { cpu, traffic, ..Status::default() };
                     }
                     Message::ToggleMute => probe.control(|audio| audio.toggle_mute()),
                     Message::ChangeVolume(by) => probe.control(|audio| audio.change(by)),
@@ -93,6 +100,7 @@ struct Probe {
     notify: Sender<Message>,
     audio: Option<Audio>,
     times: Option<Times>,
+    counters: Option<Counters>,
     /// Seconds since the options changed. Slow things are read less often.
     ticks: u32,
 }
@@ -110,6 +118,8 @@ impl Probe {
                 Module::Memory if every(2) => status.memory = memory(),
                 Module::Battery if every(5) => status.battery = battery(),
                 Module::Network if every(5) => status.network = network(),
+                Module::Traffic if every(2) => status.traffic = self.traffic(status.traffic),
+                Module::Disk if every(10) => status.disk = disk(&options.disk),
                 _ => {}
             }
         }
@@ -124,6 +134,23 @@ impl Probe {
         let total = now.total.checked_sub(before.total).filter(|t| *t > 0)?;
         let idle = now.idle.saturating_sub(before.idle).min(total);
         Some(((total - idle) * 100 / total) as u8)
+    }
+
+    /// How much goes through the network, or what was known until there are two measures to
+    /// compare.
+    fn traffic(&mut self, known: Option<Traffic>) -> Option<Traffic> {
+        let before = std::mem::replace(&mut self.counters, Counters::now());
+        // Nothing when there is no network.
+        let (now, before) = (self.counters?, before);
+        let Some(before) = before.filter(|before| before.interface == now.interface) else {
+            return known;
+        };
+        let seconds = now.at.duration_since(before.at).as_secs_f64();
+        if seconds < 0.5 {
+            return known;
+        }
+        let rate = |before: u64, now: u64| (now.saturating_sub(before) as f64 / seconds) as u64;
+        Some(Traffic { down: rate(before.down, now.down), up: rate(before.up, now.up) })
     }
 
     fn volume(&mut self, check_device: bool) -> Option<Volume> {
@@ -221,6 +248,15 @@ fn memory() -> Option<u8> {
     Some(status.dwMemoryLoad.min(100) as u8)
 }
 
+/// Free for the user, who may not have all of it.
+fn disk(drive: &str) -> Option<Disk> {
+    let (mut free, mut total) = (0, 0);
+    let path = HSTRING::from(format!("{drive}\\"));
+    // SAFETY: the outputs are writable.
+    unsafe { GetDiskFreeSpaceExW(&path, Some(&mut free), Some(&mut total), None) }.ok()?;
+    Some(Disk { free, total })
+}
+
 // ----- Battery and network -----
 
 fn battery() -> Option<Battery> {
@@ -253,6 +289,45 @@ fn network() -> Option<Network> {
     } else {
         Network::Ethernet
     })
+}
+
+/// What went through an interface since it is there, in bytes.
+#[derive(Clone, Copy)]
+struct Counters {
+    interface: u32,
+    at: Instant,
+    down: u64,
+    up: u64,
+}
+
+impl Counters {
+    /// Of the interface that leads to the Internet. Nothing is sent to know which one it is.
+    fn now() -> Option<Self> {
+        // Any public address.
+        const SOMEWHERE: u32 = u32::from_ne_bytes([1, 1, 1, 1]);
+        const SOMEWHERE_ELSE: [u8; 16] =
+            [0x26, 0x06, 0x47, 0, 0x47, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x11, 0x11];
+        let mut row = MIB_IF_ROW2::default();
+        // SAFETY: the output is writable, and the address is one of the kinds that this
+        // function knows. The row says which interface it is about.
+        unsafe {
+            if GetBestInterface(SOMEWHERE, &mut row.InterfaceIndex) != 0 {
+                let address = SOCKADDR_IN6 {
+                    sin6_family: AF_INET6,
+                    sin6_addr: IN6_ADDR { u: IN6_ADDR_0 { Byte: SOMEWHERE_ELSE } },
+                    ..Default::default()
+                };
+                if GetBestInterfaceEx((&raw const address).cast(), &mut row.InterfaceIndex) != 0 {
+                    return None;
+                }
+            }
+            if GetIfEntry2(&mut row).is_err() {
+                return None;
+            }
+        }
+        let interface = row.InterfaceIndex;
+        Some(Self { interface, at: Instant::now(), down: row.InOctets, up: row.OutOctets })
+    }
 }
 
 // ----- Volume -----
