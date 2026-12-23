@@ -781,17 +781,193 @@ fn fuzz_config() -> ProptestConfig {
     config
 }
 
+/// The rectangles of all windows, by identifier.
+fn rects(wm: &mut Wm) -> Vec<(i64, Rect)> {
+    let mut all: Vec<_> = wm.arrange().into_iter().map(|p| (p.id.0, p.rect)).collect();
+    all.sort_by_key(|(id, _)| *id);
+    all
+}
+
+#[test]
+fn windows_return_to_their_place() {
+    for kind in ["scrolling", "dwindle"] {
+        let mut wm = single();
+        run(&mut wm, &format!("set-layout {kind}"));
+        for n in 1..=4 {
+            open(&mut wm, n);
+        }
+        run(&mut wm, "resize-width -20%, consume-or-expel-left, focus-left, resize-width +10%");
+        for n in 1..=4 {
+            wm.focus(id(n));
+            let before = rects(&mut wm);
+            wm.minimize(id(n));
+            check(&mut wm);
+            assert_eq!(rects(&mut wm).len(), 3);
+            wm.unminimize(id(n));
+            check(&mut wm);
+            assert_eq!((rects(&mut wm), wm.focused_window()), (before.clone(), Some(id(n))));
+            run(&mut wm, "toggle-floating, toggle-floating");
+            assert_eq!(rects(&mut wm), before, "{kind} {n}");
+        }
+        // Among those that are left, or like a new one.
+        wm.minimize(id(2));
+        wm.remove_window(id(1));
+        wm.unminimize(id(2));
+        check(&mut wm);
+        wm.minimize(id(3));
+        wm.remove_window(id(2));
+        wm.remove_window(id(4));
+        wm.unminimize(id(3));
+        check(&mut wm);
+        assert_eq!(visible(&mut wm), [3]);
+    }
+}
+
+#[test]
+fn the_previous_window() {
+    let mut wm = single();
+    open(&mut wm, 1);
+    run(&mut wm, "focus-window-last");
+    assert_eq!(wm.focused_window(), Some(id(1)));
+    open(&mut wm, 2);
+    run(&mut wm, "move-to-workspace 4, focus-window-last");
+    assert_eq!((wm.focused_window(), wm.focused_workspace()), (Some(id(1)), 1));
+    run(&mut wm, "focus-window-last");
+    assert_eq!((wm.focused_window(), wm.focused_workspace()), (Some(id(2)), 4));
+    // From an empty workspace, to the last one.
+    run(&mut wm, "focus-workspace 7, focus-window-last");
+    assert_eq!(wm.focused_window(), Some(id(2)));
+    wm.minimize(id(1));
+    run(&mut wm, "focus-window-last");
+    assert_eq!(wm.focused_window(), Some(id(2)));
+}
+
+#[test]
+fn columns_in_the_middle_and_expanded() {
+    let mut wm = single();
+    for n in 1..=3 {
+        open(&mut wm, n);
+    }
+    // Two columns fill the view.
+    assert_eq!(place(&mut wm, 3).rect, Rect::new(505, 10, 485, 540));
+    run(&mut wm, "center-window");
+    assert_eq!(place(&mut wm, 3).rect, Rect::new(257, 10, 485, 540));
+    // As long as it has the focus.
+    run(&mut wm, "focus-left");
+    assert_eq!(place(&mut wm, 2).rect.x, 10);
+    run(&mut wm, "focus-right");
+    assert_eq!(place(&mut wm, 3).rect.x, 505);
+
+    // The others that are in view keep their size.
+    run(&mut wm, "resize-width -30%");
+    let small = place(&mut wm, 3).rect;
+    run(&mut wm, "expand-column");
+    let rect = place(&mut wm, 3).rect;
+    assert!(rect.w > small.w);
+    assert_eq!((place(&mut wm, 2).rect.x, rect.right()), (10, 990));
+    let full = rects(&mut wm);
+    run(&mut wm, "expand-column");
+    assert_eq!(rects(&mut wm), full);
+    run(&mut wm, "reset-sizes");
+    assert_eq!(place(&mut wm, 3).rect, Rect::new(505, 10, 485, 540));
+
+    // Floating windows have their own middle.
+    open_floating(&mut wm, 4);
+    run(&mut wm, "center-window");
+    assert_eq!(place(&mut wm, 4).rect, Rect::new(350, 180, 300, 200));
+
+    run(&mut wm, "focus-workspace 2, set-layout dwindle");
+    open(&mut wm, 5);
+    open(&mut wm, 6);
+    let half = rects(&mut wm);
+    run(&mut wm, "resize-width +20%, center-window, expand-column");
+    assert_ne!(rects(&mut wm), half);
+    run(&mut wm, "reset-sizes");
+    assert_eq!(rects(&mut wm), half);
+}
+
+#[test]
+fn smart_gaps() {
+    let mut wm =
+        Wm::new(LayoutOptions { smart_gaps: true, ..options() }, vec![monitor("A", LEFT)]).unwrap();
+    let work = Rect { h: 560, ..LEFT };
+    open(&mut wm, 1);
+    // Half of the width is not everything.
+    assert!(!place(&mut wm, 1).bare);
+    run(&mut wm, "maximize-column");
+    let p = place(&mut wm, 1);
+    assert_eq!((p.rect, p.bare), (work, true));
+    open_floating(&mut wm, 2);
+    assert!(place(&mut wm, 1).bare && !place(&mut wm, 2).bare);
+    run(&mut wm, "switch-focus-floating, toggle-fullscreen");
+    assert_eq!((place(&mut wm, 1).rect, place(&mut wm, 1).bare), (LEFT, false));
+    run(&mut wm, "toggle-fullscreen, set-layout dwindle");
+    assert_eq!(place(&mut wm, 1).rect, work);
+    open(&mut wm, 3);
+    check(&mut wm);
+    assert!(!place(&mut wm, 1).bare);
+    assert_eq!(place(&mut wm, 1).rect, Rect::new(10, 10, 485, 540));
+}
+
 proptest! {
     #![proptest_config(fuzz_config())]
 
     #[test]
-    fn invariants_hold_after_anything(ops in prop::collection::vec(op(), 1..60)) {
+    fn leaving_and_coming_back_changes_nothing(
+        dwindle: bool,
+        actions in prop::collection::vec(prop::sample::select(vec![
+            "focus-left", "focus-right", "focus-up", "move-left", "move-down", "toggle-split",
+            "consume-or-expel-left", "consume-or-expel-right", "resize-width +10%",
+            "resize-height -10%", "maximize-column", "focus-column-first",
+        ]), 0..15),
+        opened in 2i64..7,
+        chosen in 1i64..7,
+    ) {
+        let mut wm = single();
+        run(&mut wm, if dwindle { "set-layout dwindle" } else { "set-layout scrolling" });
+        for n in 1..=opened {
+            open(&mut wm, n);
+            for action in actions.iter().skip(n as usize).step_by(opened as usize) {
+                run(&mut wm, action);
+            }
+        }
+        let n = chosen.min(opened);
+        wm.focus(id(n));
+        let order = wm.workspaces[&1].tiling.windows();
+        let before = rects(&mut wm);
+        for minimize in [true, false] {
+            if minimize {
+                wm.minimize(id(n));
+                check(&mut wm);
+                wm.unminimize(id(n));
+                check(&mut wm);
+            } else {
+                run(&mut wm, "toggle-floating, toggle-floating");
+            }
+            prop_assert_eq!(&wm.workspaces[&1].tiling.windows(), &order);
+            if dwindle {
+                for ((_, a), (_, b)) in before.iter().zip(rects(&mut wm)) {
+                    // Proportions are not exact.
+                    let close = |a: i32, b: i32| (a - b).abs() <= 1;
+                    prop_assert!(close(a.x, b.x) && close(a.y, b.y), "{a:?} {b:?}");
+                    prop_assert!(close(a.right(), b.right()) && close(a.bottom(), b.bottom()));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn invariants_hold_after_anything(
+        smart_gaps: bool,
+        ops in prop::collection::vec(op(), 1..60),
+    ) {
         let all = [
             monitor("A", LEFT),
             monitor("B", RIGHT),
             MonitorInfo { scale: 1.5, ..monitor("C", Rect::new(200, -900, 1600, 900)) },
         ];
-        let mut wm = wm(all.to_vec());
+        let options = LayoutOptions { smart_gaps, ..options() };
+        let mut wm = Wm::new(options, all.to_vec()).unwrap();
         for op in ops {
             match op {
                 Op::Open { id: n, floating, focus, workspace, min } => wm.add_window(NewWindow {

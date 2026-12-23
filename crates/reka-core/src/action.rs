@@ -19,6 +19,7 @@ pub enum Action {
     FocusMonitor(Direction),
     FocusWindow(WindowId),
     SwitchFocusFloating,
+    FocusWindowLast,
     // Moving windows
     Move(Direction),
     ConsumeOrExpelLeft,
@@ -27,6 +28,9 @@ pub enum Action {
     // Sizes and layout
     CycleWidth,
     MaximizeColumn,
+    ExpandColumn,
+    CenterWindow,
+    ResetSizes,
     ResizeWidth(f64),
     ResizeHeight(f64),
     ToggleSplit,
@@ -92,6 +96,7 @@ const SIMPLE: &[(&str, Action, &str)] = &[
         Action::SwitchFocusFloating,
         "passer des tuiles aux fenêtres flottantes",
     ),
+    ("focus-window-last", Action::FocusWindowLast, "revenir à la fenêtre précédente"),
     (
         "move-left",
         Action::Move(Left),
@@ -132,6 +137,17 @@ const SIMPLE: &[(&str, Action, &str)] = &[
     ),
     ("cycle-width", Action::CycleWidth, "largeur de colonne suivante (scrolling)"),
     ("maximize-column", Action::MaximizeColumn, "colonne en pleine largeur (scrolling)"),
+    (
+        "expand-column",
+        Action::ExpandColumn,
+        "élargir la colonne à la place libre de l'écran (scrolling)",
+    ),
+    (
+        "center-window",
+        Action::CenterWindow,
+        "centrer la colonne (scrolling) ou la fenêtre flottante",
+    ),
+    ("reset-sizes", Action::ResetSizes, "remettre les fenêtres du workspace à leur taille"),
     ("toggle-split", Action::ToggleSplit, "changer le sens de la découpe (dwindle)"),
     ("toggle-layout", Action::ToggleLayout, "changer la disposition du workspace"),
     ("toggle-floating", Action::ToggleFloating, "fenêtre flottante ou en tuile"),
@@ -237,6 +253,8 @@ impl Action {
                 | Self::MoveToMonitor(_)
                 | Self::CycleWidth
                 | Self::MaximizeColumn
+                | Self::ExpandColumn
+                | Self::CenterWindow
                 | Self::ResizeWidth(_)
                 | Self::ResizeHeight(_)
                 | Self::ToggleSplit

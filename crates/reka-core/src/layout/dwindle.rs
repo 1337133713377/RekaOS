@@ -1,6 +1,6 @@
 //! Hyprland-style layout: each new window splits the focused one in two.
 
-use super::{LayoutCtx, MAX_SHARE, MIN_SHARE};
+use super::{LayoutCtx, Place, MAX_SHARE, MIN_SHARE};
 use crate::geometry::{neighbor, Candidate, Direction, Rect, Size};
 use crate::wm::WindowId;
 
@@ -39,6 +39,24 @@ impl Node {
         match self {
             Self::Leaf(leaf) => (*leaf == id).then_some(self),
             Self::Split { first, second, .. } => first.leaf_mut(id).or_else(|| second.leaf_mut(id)),
+        }
+    }
+
+    /// The smallest subtree that has all of them. `None` if some are not there.
+    fn around(&mut self, ids: &[WindowId]) -> Option<&mut Node> {
+        let has_all = |node: &Node| !ids.is_empty() && ids.iter().all(|id| node.contains(*id));
+        if !has_all(self) {
+            return None;
+        }
+        let deeper = match self {
+            Self::Leaf(_) => None,
+            Self::Split { first, .. } if has_all(first) => Some(true),
+            Self::Split { second, .. } => has_all(second).then_some(false),
+        };
+        match (self, deeper) {
+            (Self::Split { first, .. }, Some(true)) => first.around(ids),
+            (Self::Split { second, .. }, Some(false)) => second.around(ids),
+            (node, _) => Some(node),
         }
     }
 
@@ -129,6 +147,65 @@ impl Dwindle {
 
     pub fn focused(&self) -> Option<WindowId> {
         self.focused
+    }
+
+    pub fn place_of(&self, id: WindowId) -> Option<Place> {
+        let mut node = self.root.as_ref()?;
+        while let Node::Split { horizontal, ratio, first, second } = node {
+            let in_first = first.contains(id);
+            let (own, other) = if in_first { (first, second) } else { (second, first) };
+            if matches!(**own, Node::Leaf(leaf) if leaf == id) {
+                let mut beside = Vec::new();
+                other.leaves(&mut beside);
+                let side = match (horizontal, in_first) {
+                    (true, true) => Direction::Left,
+                    (true, false) => Direction::Right,
+                    (false, true) => Direction::Up,
+                    (false, false) => Direction::Down,
+                };
+                if !in_first {
+                    beside.reverse();
+                }
+                let share = if in_first { *ratio } else { 1.0 - ratio };
+                return Some(Place { beside, side, share });
+            }
+            node = own;
+        }
+        None
+    }
+
+    pub fn put_back(&mut self, id: WindowId, place: &Place) -> bool {
+        let Some(root) = &mut self.root else { return false };
+        let there = place.beside.iter().copied().filter(|other| root.contains(*other));
+        let there: Vec<WindowId> = there.collect();
+        let Some(node) = root.around(&there) else { return false };
+        let old = Box::new(std::mem::replace(node, Node::Leaf(id)));
+        let new = Box::new(Node::Leaf(id));
+        let before = matches!(place.side, Direction::Left | Direction::Up);
+        let (first, second) = if before { (new, old) } else { (old, new) };
+        let ratio = if before { place.share } else { 1.0 - place.share };
+        *node = Node::Split { horizontal: place.side.is_horizontal(), ratio, first, second };
+        self.focused = Some(id);
+        true
+    }
+
+    /// Whether a single window takes all the room.
+    pub fn is_filled_by_one(&self) -> bool {
+        matches!(self.root, Some(Node::Leaf(_)))
+    }
+
+    /// Back to halves.
+    pub fn reset_sizes(&mut self) {
+        fn reset(node: &mut Node) {
+            if let Node::Split { ratio, first, second, .. } = node {
+                *ratio = 0.5;
+                reset(first);
+                reset(second);
+            }
+        }
+        if let Some(root) = &mut self.root {
+            reset(root);
+        }
     }
 
     pub fn focus(&mut self, id: WindowId) {

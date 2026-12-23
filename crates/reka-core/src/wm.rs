@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use crate::action::{Action, MAX_WORKSPACE};
 use crate::config::LayoutOptions;
 use crate::geometry::{gap_sq, neighbor, Candidate, Direction, Point, Rect, Size};
-use crate::layout::{LayoutCtx, LayoutKind, Tiling};
+use crate::layout::{LayoutCtx, LayoutKind, Place, Tiling};
 use crate::overview::{Actor, Scene, Stage};
 
 /// Opaque window handle (an `HWND` on Windows).
@@ -60,6 +60,8 @@ pub struct Placement {
     pub visibility: Visibility,
     pub floating: bool,
     pub fullscreen: Option<Fullscreen>,
+    /// Has all the room for itself, and neither gaps nor border.
+    pub bare: bool,
     /// Workspaces are one above the other: how much lower it is, seen from the one that its
     /// monitor shows. `None` if it cannot slide there.
     pub away: Option<i32>,
@@ -102,6 +104,8 @@ struct Window {
     float_rect: Rect,
     min_size: Size,
     share: f64,
+    /// Where it was when it stopped being a tile.
+    place: Option<Place>,
     fullscreen: Option<Fullscreen>,
     /// Value of [`Wm::clock`] when last focused.
     last_focus: u64,
@@ -454,6 +458,7 @@ impl Wm {
                 float_rect: new.rect,
                 min_size: new.min_size,
                 share: new.share.unwrap_or(self.options.default_column_width),
+                place: None,
                 fullscreen: None,
                 last_focus: 0,
             },
@@ -475,8 +480,10 @@ impl Wm {
 
     pub fn minimize(&mut self, id: WindowId) {
         if self.contains(id) && !self.is_minimized(id) {
+            let place = self.place_of(id);
             self.detach(id);
             if let Some(w) = self.windows.get_mut(&id) {
+                w.place = place;
                 w.minimized = true;
                 w.fullscreen = None;
             }
@@ -489,6 +496,24 @@ impl Wm {
             if let Some(w) = self.windows.get_mut(&id) {
                 w.minimized = false;
             }
+            self.put_back(id);
+        }
+    }
+
+    fn place_of(&self, id: WindowId) -> Option<Place> {
+        self.workspaces.get(&self.windows.get(&id)?.workspace)?.tiling.place_of(id)
+    }
+
+    /// Puts a window in the lists of its workspace, where it was if that means something.
+    fn put_back(&mut self, id: WindowId) {
+        let Some(w) = self.windows.get_mut(&id) else { return };
+        let (n, share, floating) = (w.workspace, w.share, w.floating);
+        // Floating windows keep it until they are tiles again.
+        let place = if floating { None } else { w.place.take() };
+        let tiling = self.workspaces.get_mut(&n).map(|ws| &mut ws.tiling);
+        if place.zip(tiling).is_some_and(|(place, tiling)| tiling.put_back(id, &place, share)) {
+            self.set_workspace_focus(n, id);
+        } else {
             self.attach(id, true);
         }
     }
@@ -781,15 +806,17 @@ impl Wm {
     fn toggle_floating(&mut self) {
         let Some(id) = self.focused_window() else { return };
         let work = self.monitors[self.focused_monitor].info.work;
+        let place = self.place_of(id);
         self.detach(id);
         if let Some(w) = self.windows.get_mut(&id) {
             w.floating = !w.floating;
             w.fullscreen = None;
             if w.floating {
                 w.float_rect = w.float_rect.fit_into(&work);
+                w.place = place;
             }
         }
-        self.attach(id, true);
+        self.put_back(id);
         self.touch(id);
     }
 
@@ -808,6 +835,16 @@ impl Wm {
                 }
             }
             Action::SwitchFocusFloating => self.switch_focus_floating(),
+            Action::FocusWindowLast => {
+                let current = self.focused_window();
+                let others = self
+                    .windows
+                    .iter()
+                    .filter(|(id, w)| Some(**id) != current && !w.minimized && w.last_focus > 0);
+                if let Some((id, _)) = others.max_by_key(|(_, w)| w.last_focus) {
+                    self.focus(*id);
+                }
+            }
             Action::Move(dir) => self.move_towards(dir),
             Action::ConsumeOrExpelLeft => self.with_scrolling(|l| l.consume_or_expel(false)),
             Action::ConsumeOrExpelRight => self.with_scrolling(|l| l.consume_or_expel(true)),
@@ -821,6 +858,33 @@ impl Wm {
                 self.with_scrolling(|l| l.cycle_width(&presets));
             }
             Action::MaximizeColumn => self.with_scrolling(|l| l.toggle_maximized()),
+            Action::ExpandColumn => {
+                let n = self.focused_workspace();
+                if self.tile_focused() {
+                    self.with_layout(n, |tiling, ctx| {
+                        if let Tiling::Scrolling(l) = tiling {
+                            l.expand(ctx);
+                        }
+                    });
+                }
+            }
+            Action::CenterWindow => {
+                let work = self.monitors[self.focused_monitor].info.work;
+                let floating = self.focused_window().filter(|id| self.is_floating(*id));
+                match floating.and_then(|id| self.windows.get_mut(&id)) {
+                    Some(w) => {
+                        let Rect { w: width, h: height, .. } = w.float_rect.fit_into(&work);
+                        w.float_rect = work.centered(Size { w: width, h: height });
+                    }
+                    None => self.with_scrolling(|l| l.center()),
+                }
+            }
+            Action::ResetSizes => {
+                let (n, share) = (self.focused_workspace(), self.options.default_column_width);
+                if let Some(ws) = self.workspaces.get_mut(&n) {
+                    ws.tiling.reset_sizes(share);
+                }
+            }
             Action::ResizeWidth(delta) => self.resize(true, delta),
             Action::ResizeHeight(delta) => self.resize(false, delta),
             Action::ToggleSplit => {
@@ -908,8 +972,9 @@ impl Wm {
         let ws = workspaces.get_mut(&n)?;
         let info = &monitors.iter().find(|m| m.info.id == ws.monitor)?.info;
         let px = |logical: u16| (f64::from(logical) * info.scale).round() as i32;
+        let bare = options.smart_gaps && ws.tiling.is_filled_by_one();
         let ctx = LayoutCtx {
-            area: info.work.inset(px(options.gaps_outer)),
+            area: if bare { info.work } else { info.work.inset(px(options.gaps_outer)) },
             gap: px(options.gaps_inner),
             center_focused: options.center_focused_column,
             center_single: options.center_single_column,
@@ -1063,6 +1128,7 @@ impl Wm {
             let Some(monitor) = self.monitor(&ws.monitor) else { continue };
             let bounds = monitor.info.bounds;
             let shown = monitor.active == n;
+            let bare = self.options.smart_gaps && ws.tiling.is_filled_by_one();
 
             let floats = ws.floating.iter().map(|id| (*id, Rect::default()));
             for (id, tile) in tiles.into_iter().chain(floats) {
@@ -1093,6 +1159,7 @@ impl Wm {
                     },
                     floating: w.floating,
                     fullscreen: w.fullscreen,
+                    bare: bare && !w.floating && w.fullscreen.is_none(),
                     away,
                 });
             }

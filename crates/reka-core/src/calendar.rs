@@ -179,7 +179,9 @@ mod tests {
             prop_assert_eq!(own[0].day, 1);
             prop_assert_ne!(own[own.len() - 1].plus(1).month, month);
             prop_assert!(weeks[0].contains(own[0]));
-            prop_assert_eq!(shown.plus(1).plus(-1).year, if shown.plus(1) == shown { year - 1 } else { year });
+            // There is nothing after the last one.
+            let next = shown.plus(1);
+            prop_assert!(next == shown || next.plus(-1) == shown);
         }
     }
 }

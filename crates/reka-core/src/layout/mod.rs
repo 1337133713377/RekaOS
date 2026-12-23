@@ -67,6 +67,17 @@ pub struct LayoutCtx<'a> {
     pub recency: &'a dyn Fn(WindowId) -> u64,
 }
 
+/// Where a window is among the others, to put it back there.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Place {
+    /// What is next to it, the closest first.
+    beside: Vec<WindowId>,
+    /// On which side of the others it is.
+    side: Direction,
+    /// Its part of the room that they take together.
+    share: f64,
+}
+
 /// Bounds for user-adjustable proportions.
 const MIN_SHARE: f64 = 0.1;
 const MAX_SHARE: f64 = 0.9;
@@ -132,6 +143,25 @@ impl Tiling {
         }
     }
 
+    /// Where a window is. `None` if there is nothing else.
+    pub fn place_of(&self, id: WindowId) -> Option<Place> {
+        dispatch!(self, l => l.place_of(id))
+    }
+
+    /// Puts a window back where it was, and focuses it. Returns false if none of the
+    /// windows that were around it are there.
+    pub fn put_back(&mut self, id: WindowId, place: &Place, share: f64) -> bool {
+        match self {
+            Self::Scrolling(l) => l.put_back(id, place, share),
+            Self::Dwindle(l) => l.put_back(id, place),
+        }
+    }
+
+    /// Whether a single window takes all the room.
+    pub fn is_filled_by_one(&self) -> bool {
+        dispatch!(self, l => l.is_filled_by_one())
+    }
+
     /// Removes a window. If it was focused, a neighbor takes the focus.
     pub fn remove(&mut self, id: WindowId, recency: &dyn Fn(WindowId) -> u64) {
         dispatch!(self, l => l.remove(id, recency));
@@ -174,6 +204,14 @@ impl Tiling {
         match self {
             Self::Scrolling(l) => l.resize_height(delta),
             Self::Dwindle(l) => l.resize(false, delta),
+        }
+    }
+
+    /// Back to the sizes of new windows, `share` being the width of columns.
+    pub fn reset_sizes(&mut self, share: f64) {
+        match self {
+            Self::Scrolling(l) => l.reset_sizes(share),
+            Self::Dwindle(l) => l.reset_sizes(),
         }
     }
 

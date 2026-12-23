@@ -54,9 +54,9 @@ const CLOAK_DELAY: Duration = Duration::from_millis(500);
 /// A window hidden on another workspace got the focus: time to find out why.
 const JUMP_DELAY: Duration = Duration::from_millis(30);
 /// After the focused window went away, the system chooses another one: for this long, a new
-/// foreground window is not what the user wants.
-const FALLBACK_DELAY: Duration = Duration::from_millis(250);
-/// The same as long as nobody touches the keyboard nor the mouse: the system may be slow.
+/// foreground window is not what the user wants, unless Alt+Tab or the like chose it.
+const FALLBACK_DELAY: Duration = Duration::from_millis(400);
+/// The same as long as nobody uses the mouse either: the system may be slow.
 const LONGEST_FALLBACK_DELAY: Duration = Duration::from_secs(1);
 /// The foreground window is about to change: when to look again, the first time.
 const FOREGROUND_DELAY: Duration = Duration::from_millis(10);
@@ -478,8 +478,9 @@ impl App {
         }
         self.focus_lost.is_some_and(|when| {
             let elapsed = now.duration_since(when);
-            elapsed < FALLBACK_DELAY
-                || elapsed < LONGEST_FALLBACK_DELAY && window::is_idle_since(when)
+            let chosen = window::chosen_since(when);
+            elapsed < FALLBACK_DELAY && !chosen.chord
+                || elapsed < LONGEST_FALLBACK_DELAY && !chosen.any
         })
     }
 
@@ -1367,7 +1368,8 @@ impl App {
         let focused = self.wm.focused_window();
         let border = &self.config.border;
         for (id, m) in &mut self.managed {
-            let square = border.enabled && border.radius == Some(0);
+            let is_bare = m.last.is_some_and(|p| p.bare);
+            let square = is_bare || border.enabled && border.radius == Some(0);
             if m.square != square {
                 m.square = square;
                 let _ = window::set_square(*id, square);
@@ -1400,7 +1402,7 @@ impl App {
         let focused = self.wm.focused_window();
         let border = |(id, m): (&WindowId, &Managed)| {
             let frame = m.ring.filter(|_| m.hidden.is_none() && !self.wm.is_minimized(*id))?;
-            if self.wm.fullscreen(*id).is_some() {
+            if self.wm.fullscreen(*id).is_some() || m.last.is_some_and(|p| p.bare) {
                 return None;
             }
             let scale = self.wm.scale_for(*id)?;

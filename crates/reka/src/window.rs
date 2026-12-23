@@ -34,6 +34,8 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use windows::Win32::UI::Shell::PropertiesSystem::{IPropertyStore, SHGetPropertyStoreForWindow};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
+use crate::keyboard;
+
 pub fn hwnd(id: WindowId) -> HWND {
     HWND(id.0 as usize as *mut c_void)
 }
@@ -524,16 +526,29 @@ pub fn wait_for_frame() {
 /// When we last sent an input, on the clock of the system.
 static INJECTED: AtomicU32 = AtomicU32::new(0);
 
-/// Whether nobody touched the keyboard nor the mouse since then, as far as we know.
-pub fn is_idle_since(when: Instant) -> bool {
+/// Whether somebody may have chosen a window since then, from the keyboard for `chord`, and
+/// in any way for `any`.
+pub struct Chosen {
+    pub chord: bool,
+    pub any: bool,
+}
+
+pub fn chosen_since(when: Instant) -> Chosen {
     /// The clock of the inputs is not precise.
     const TICK: u32 = 32;
     let mut last = LASTINPUTINFO { cbSize: size_of::<LASTINPUTINFO>() as u32, dwTime: 0 };
     // SAFETY: `last` is writable, and its size is given.
     let (known, now) = unsafe { (GetLastInputInfo(&mut last).as_bool(), GetTickCount()) };
-    let is_ours = last.dwTime.wrapping_sub(INJECTED.load(Ordering::Relaxed)) <= TICK;
-    let age = now.wrapping_sub(last.dwTime).saturating_add(TICK);
-    known && (is_ours || when.elapsed() <= Duration::from_millis(age.into()))
+    let is_later = |time: u32| {
+        let age = now.wrapping_sub(time).saturating_add(TICK);
+        when.elapsed() > Duration::from_millis(age.into())
+    };
+    let (chord, key) = keyboard::last_times();
+    let chord = is_later(chord);
+    // Ours, or the last key of the shortcut that closed a window.
+    let is_harmless = |time: u32| last.dwTime.wrapping_sub(time) <= TICK;
+    let harmless = is_harmless(INJECTED.load(Ordering::Relaxed)) || is_harmless(key);
+    Chosen { chord, any: chord || !known || !harmless && is_later(last.dwTime) }
 }
 
 fn set_foreground(h: HWND) -> bool {

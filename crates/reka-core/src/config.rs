@@ -39,6 +39,9 @@ const NEW_BINDS: &[(u32, &[&str])] = &[
             "Mod+Shift+WheelDown",
             "Mod+Shift+B",
             "Mod+Shift+P",
+            "Mod+Shift+C",
+            "Mod+Ctrl+F",
+            "Mod+Tab",
         ],
     ),
 ];
@@ -86,6 +89,8 @@ pub struct LayoutOptions {
     pub preset_column_widths: Vec<f64>,
     pub center_focused_column: CenterFocused,
     pub center_single_column: bool,
+    /// Whether a window that fills its workspace has neither gaps nor border.
+    pub smart_gaps: bool,
 }
 
 impl Default for LayoutOptions {
@@ -98,6 +103,7 @@ impl Default for LayoutOptions {
             preset_column_widths: vec![1.0 / 3.0, 0.5, 2.0 / 3.0],
             center_focused_column: CenterFocused::Never,
             center_single_column: false,
+            smart_gaps: false,
         }
     }
 }

@@ -51,7 +51,7 @@ modifier la configuration, de suspendre les raccourcis et de lancer Reka avec Wi
 | --- | --- |
 | `Win+F1` | aide-mémoire des raccourcis |
 | `Win+D` | lanceur |
-| `Win+O` | vue d'ensemble |
+| `Win+O` ou `Win+Tab` | vue d'ensemble |
 | `Win+Entrée` | ouvrir Windows Terminal |
 | `Win+Q` | fermer la fenêtre |
 | `Win+flèches` | changer de fenêtre, ou d'écran au bord |
@@ -60,6 +60,8 @@ modifier la configuration, de suspendre les raccourcis et de lancer Reka avec Wi
 | `Win+Maj+Début` / `Fin` | empiler dans la colonne voisine, ou en sortir |
 | `Win+C` | largeur suivante : ⅓, ½, ⅔ |
 | `Win+F` / `Win+Maj+F` | colonne en pleine largeur / plein écran |
+| `Win+Ctrl+F` | élargir la colonne à la place libre |
+| `Win+Maj+C` | centrer la colonne, ou la fenêtre flottante |
 | `Win+T` | fenêtre flottante ou en tuile |
 | `Win+Maj+T` | passer des tuiles aux fenêtres flottantes |
 | `Win+Y` | changer de disposition |

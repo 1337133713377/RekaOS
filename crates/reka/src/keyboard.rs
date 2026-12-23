@@ -5,7 +5,7 @@
 
 use std::cell::RefCell;
 use std::mem::size_of;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, RwLock};
 
 use reka_core::keys::{is_modifier, Binds, Grabber, KeyCombo, KeyEvent, Mods, Verdict};
@@ -24,6 +24,12 @@ use crate::{mouse, send, ui, Event};
 
 static BINDS: RwLock<Option<Arc<Binds>>> = RwLock::new(None);
 static SUSPENDED: AtomicBool = AtomicBool::new(false);
+
+/// When the system was last given a combination of Alt or Super, on its own clock. This is
+/// how one chooses a window from the keyboard, with Alt+Tab for example.
+static LAST_CHORD: AtomicU32 = AtomicU32::new(0);
+/// The same for any other key, pressed or released.
+static LAST_KEY: AtomicU32 = AtomicU32::new(0);
 
 /// Marks the input we inject, to recognize it in the hook. Spells "REKA".
 const SIGNATURE: usize = 0x5245_4B41;
@@ -89,8 +95,17 @@ unsafe extern "system" fn hook(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRE
         // SAFETY: with this code, the system guarantees a valid structure.
         let key = unsafe { &*(lparam.0 as *const KBDLLHOOKSTRUCT) };
         let down = matches!(wparam.0 as u32, WM_KEYDOWN | WM_SYSKEYDOWN);
-        if key.dwExtraInfo != SIGNATURE && on_key(key.vkCode, down, key.time) {
-            return LRESULT(1);
+        if key.dwExtraInfo != SIGNATURE {
+            if on_key(key.vkCode, down, key.time) {
+                LAST_KEY.store(key.time, Ordering::Relaxed);
+                return LRESULT(1);
+            }
+            let mods = mods();
+            let is_chord = down
+                && (mods.alt || mods.logo)
+                && u8::try_from(key.vkCode).is_ok_and(|vk| !is_modifier(vk));
+            let last = if is_chord { &LAST_CHORD } else { &LAST_KEY };
+            last.store(key.time, Ordering::Relaxed);
         }
     }
     // SAFETY: the arguments are the ones we received.
@@ -131,6 +146,11 @@ fn on_key(vk: u32, down: bool, time: u32) -> bool {
             true
         }
     }
+}
+
+/// The times of the last keys that chose a window, or did not, on the clock of the system.
+pub fn last_times() -> (u32, u32) {
+    (LAST_CHORD.load(Ordering::Relaxed), LAST_KEY.load(Ordering::Relaxed))
 }
 
 pub fn toggle_suspended() {

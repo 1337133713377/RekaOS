@@ -48,6 +48,9 @@ center-focused-column = "never"
 # Centre la colonne quand elle est seule sur le workspace.
 center-single-column = false
 
+# Ni espaces ni contour autour d'une fenêtre qui occupe à elle seule tout son workspace.
+smart-gaps = false
+
 [animations]
 enabled = true
 duration-ms = 180
@@ -149,6 +152,7 @@ mode = "ignore"
 [binds]
 "Mod+D" = "show-launcher"
 "Mod+O" = "show-overview"
+"Mod+Tab" = "show-overview"
 "Mod+Return" = "spawn wt.exe"
 "Mod+Q" = "close-window"
 
@@ -177,6 +181,7 @@ mode = "ignore"
 "Mod+Ctrl+Up" = "resize-height -5%"
 "Mod+Ctrl+Down" = "resize-height +5%"
 "Mod+C" = "cycle-width"
+"Mod+Shift+C" = "center-window"
 
 # À la souris, sans viser la barre de titre ni un bord
 "Mod+MouseLeft" = "mouse-move"
@@ -185,6 +190,7 @@ mode = "ignore"
 
 # État et disposition
 "Mod+F" = "maximize-column"
+"Mod+Ctrl+F" = "expand-column"
 "Mod+Shift+F" = "toggle-fullscreen"
 "Mod+T" = "toggle-floating"
 "Mod+Shift+T" = "switch-focus-floating"

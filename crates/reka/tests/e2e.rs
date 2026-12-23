@@ -1618,9 +1618,9 @@ fn window_icons() {
     reka.wait_focus(&a);
     reka.wait_in_place(&a);
 
-    // It came back next to the one that had the focus.
+    // It came back where it was.
     let middle = [MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP];
-    click_with(rect(&icons()[1]), middle);
+    click_with(rect(&icons()[0]), middle);
     wait_until("the window to close", || !window::exists(a.id));
     wait_equal("one icon", || icons().len(), 1);
     reka.quit();
@@ -1763,6 +1763,37 @@ fn border(w: &Window) -> Option<Rect> {
     };
     let edges = [top.bottom() == left.y, left.bottom() == bottom.y, right.right() == top.right()];
     edges.iter().all(|e| *e).then(|| Rect::new(top.x, top.y, top.w, bottom.bottom() - top.y))
+}
+
+#[test]
+fn layout_details() {
+    let config = CONFIG.replace("[layout]", "[layout]\nsmart-gaps = true");
+    let reka = Reka::start_with_config("details", &config);
+    let work = reka.monitor().1;
+    let a = Window::tile(1);
+    reka.wait_in_place(&a);
+    reka.run("maximize-column");
+    wait_equal("all the room", || a.frame(), work);
+    wait_until("no border", || border(&a).is_none());
+    let b = Window::tile(2);
+    reka.wait_in_place(&b);
+    wait_until("a border again", || border(&b).is_some());
+    reka.run("reset-sizes");
+    let before = (reka.wait_in_place(&a), reka.wait_in_place(&b));
+    assert!(before.0.x < before.1.x);
+
+    // Coming back from the taskbar, a window takes its place.
+    show(&a, SW_SHOWMINNOACTIVE);
+    wait_until("the window to be minimized", || reka.rect(&a).is_none());
+    show(&a, SW_RESTORE);
+    wait_equal("the same places", || (a.frame(), b.frame()), before);
+    reka.run("center-window");
+    wait_until("the middle", || (a.frame().center().x - work.center().x).abs() <= 1);
+    reka.run("focus-right");
+    wait_equal("the same places again", || (a.frame(), b.frame()), before);
+    reka.run("focus-window-last");
+    reka.wait_focus(&a);
+    reka.quit();
 }
 
 #[test]

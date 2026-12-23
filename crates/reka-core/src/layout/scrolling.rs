@@ -2,7 +2,7 @@
 //!
 //! Opening a window never resizes the others; the view scrolls instead.
 
-use super::{CenterFocused, LayoutCtx, MAX_SHARE, MIN_SHARE};
+use super::{CenterFocused, LayoutCtx, Place, MAX_SHARE, MIN_SHARE};
 use crate::geometry::{split_lengths, Direction, Rect};
 use crate::wm::WindowId;
 
@@ -66,6 +66,8 @@ pub struct Scrolling {
     active: usize,
     /// Position of the left edge of the view on the strip, in pixels.
     view: i32,
+    /// Window whose column stays in the middle, as long as it is the active one.
+    centered: Option<WindowId>,
 }
 
 impl Scrolling {
@@ -88,6 +90,30 @@ impl Scrolling {
     pub fn own_share(&self, id: WindowId) -> Option<f64> {
         let col = &self.columns[self.find(id)?.0];
         (col.tiles.len() == 1).then_some(col.share)
+    }
+
+    pub fn place_of(&self, id: WindowId) -> Option<Place> {
+        let (c, t) = self.find(id)?;
+        let tiles = &self.columns[c].tiles;
+        let column = |c: usize| self.columns.get(c).map(|col| col.tiles[col.active].id);
+        let (other, side) = match (t.checked_sub(1), tiles.get(1), c.checked_sub(1)) {
+            (Some(above), ..) => (tiles[above].id, Direction::Down),
+            (None, Some(below), _) => (below.id, Direction::Up),
+            (None, None, Some(left)) => (column(left)?, Direction::Right),
+            (None, None, None) => (column(1)?, Direction::Left),
+        };
+        Some(Place { beside: vec![other], side, share: 0.5 })
+    }
+
+    pub fn put_back(&mut self, id: WindowId, place: &Place, share: f64) -> bool {
+        let there = place.beside.iter().find(|other| self.find(**other).is_some());
+        there.map(|other| self.insert_beside(id, *other, place.side, share)).is_some()
+    }
+
+    /// Whether a single window takes all the room.
+    pub fn is_filled_by_one(&self) -> bool {
+        let is_full = |col: &Column| col.maximized || col.share > 1.0 - 1e-6;
+        matches!(&self.columns[..], [col] if col.tiles.len() == 1 && is_full(col))
     }
 
     pub fn focus(&mut self, id: WindowId) {
@@ -173,8 +199,11 @@ impl Scrolling {
         };
         let x: i32 = widths[..self.active].iter().map(|w| w + ctx.gap).sum();
         let centered = x - (ctx.area.w - w) / 2;
+        let tiles = &self.columns[self.active].tiles;
+        self.centered = self.centered.filter(|id| tiles.iter().any(|t| t.id == *id));
 
         self.view = match ctx.center_focused {
+            _ if self.centered.is_some() => centered,
             CenterFocused::Always => centered,
             CenterFocused::Never if ctx.center_single && widths.len() == 1 => centered,
             CenterFocused::Never => {
@@ -254,6 +283,39 @@ impl Scrolling {
         self.columns[target].insert(end, id);
         self.columns.remove(c);
         self.active = if right { c } else { target };
+    }
+
+    /// Keeps the active column in the middle, until another one is.
+    pub fn center(&mut self) {
+        self.centered = self.focused();
+    }
+
+    /// Gives the active column the room that the other ones in view leave free.
+    pub fn expand(&mut self, ctx: &LayoutCtx) {
+        let widths: Vec<i32> = self.columns.iter().map(|c| c.width(ctx)).collect();
+        self.scroll_to_active(&widths, ctx);
+        let (mut x, mut start, mut others) = (0, None, 0);
+        for (c, w) in widths.iter().enumerate() {
+            if x >= self.view && x + w <= self.view + ctx.area.w {
+                start = start.or(Some(x));
+                others += if c == self.active { 0 } else { w + ctx.gap };
+            }
+            x += w + ctx.gap;
+        }
+        if let (Some(start), Some(col)) = (start, self.columns.get_mut(self.active)) {
+            col.set_width(ctx.area.w - others, ctx);
+            self.view = start;
+            self.centered = None;
+        }
+    }
+
+    /// Back to the sizes of new columns.
+    pub fn reset_sizes(&mut self, share: f64) {
+        for col in &mut self.columns {
+            col.share = share.clamp(MIN_SHARE, 1.0);
+            col.maximized = false;
+            col.tiles.iter_mut().for_each(|tile| tile.weight = 1.0);
+        }
     }
 
     pub fn toggle_maximized(&mut self) {
