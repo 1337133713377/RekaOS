@@ -42,7 +42,16 @@ jobs:
       # Real windows on a real desktop: one test at a time.
       - run: cargo build --locked -p reka --example testwin
       - run: cargo test --locked -p reka --test e2e -- --test-threads=1 --show-output
-      - run: cargo build --locked --release -p reka --bins
+      # Again, with the very programs that are published.
+      - run: cargo build --locked --release -p reka --bins --example testwin
+      - run: cargo test --locked --release -p reka --test e2e -- --test-threads=1 --show-output
+      - name: Check that nothing needs to be installed
+        shell: bash
+        run: |
+          for exe in target/release/reka.exe target/release/rekactl.exe; do
+            grep -aqi 'kernel32\.dll' "$exe" # The search works.
+            if grep -aoiE '(vcruntime|msvcp)[0-9_]+\.dll' "$exe"; then exit 1; fi
+          done
       - uses: actions/upload-artifact@v4
         if: matrix.os == 'windows-2025'
         with:

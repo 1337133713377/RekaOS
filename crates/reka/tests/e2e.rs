@@ -365,6 +365,8 @@ fn workspaces_hide_and_show() {
 
     reka.run("move-to-workspace-silent 2");
     reka.wait_hidden(&b);
+    // Through Explorer, unless there is none.
+    assert_eq!(window::is_cloaked(b.id), !is_wine());
     reka.wait_focus(&a);
     reka.run("focus-workspace 2");
     reka.wait_in_place(&b);
@@ -726,18 +728,24 @@ fn spawn_unprivileged(dir: &Path) -> OwnedHandle {
     unsafe { OwnedHandle::from_raw_handle(process.hProcess.0) }
 }
 
+fn is_wine() -> bool {
+    // SAFETY: this module is always loaded.
+    unsafe {
+        let ntdll = GetModuleHandleW(w!("ntdll.dll")).unwrap();
+        GetProcAddress(ntdll, s!("wine_get_version")).is_some()
+    }
+}
+
 /// Whether windows are protected from less privileged programs here: the tests must
 /// run as administrator, and Wine does not implement this.
 fn can_test_privileges() -> bool {
     // SAFETY: every output is writable and its size is given.
     unsafe {
-        let ntdll = GetModuleHandleW(w!("ntdll.dll")).unwrap();
-        let wine = GetProcAddress(ntdll, s!("wine_get_version")).is_some();
         let (mut token, mut elevated, mut size) = (HANDLE::default(), 0u32, 0);
         OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token).unwrap();
         let output = Some((&raw mut elevated).cast());
         GetTokenInformation(token, TokenElevation, output, 4, &mut size).unwrap();
-        !wine && elevated != 0
+        !is_wine() && elevated != 0
     }
 }
 

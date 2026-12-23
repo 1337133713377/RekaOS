@@ -87,6 +87,9 @@ Wayland. Reka déplace les fenêtres, il ne les dessine pas. En conséquence :
   lieu d'être coupée.
 - Une application lancée en administrateur ne peut être gérée que si Reka l'est aussi.
   Quand elle a le focus, les raccourcis ne marchent pas non plus.
+- Une fenêtre qui s'ouvre sans que Windows lui donne le premier plan (une application
+  lente à démarrer pendant que vous écrivez ailleurs, par exemple) prend sa place dans
+  les tuiles, mais pas le focus. Elle peut donc attendre hors de la vue.
 - `Win+L` verrouille toujours la session : Windows ne laisse personne l'intercepter.
 - Les bureaux virtuels de Windows (`Win+Tab`) font double emploi. Une fenêtre envoyée sur
   un autre bureau virtuel est oubliée par Reka jusqu'à son retour.
