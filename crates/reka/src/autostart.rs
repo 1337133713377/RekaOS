@@ -5,7 +5,7 @@ use std::io;
 use windows::core::{w, HSTRING, PCWSTR};
 use windows::Win32::Foundation::ERROR_FILE_NOT_FOUND;
 use windows::Win32::System::Registry::{
-    RegDeleteKeyValueW, RegSetKeyValueW, HKEY_CURRENT_USER, REG_SZ,
+    RegDeleteKeyValueW, RegGetValueW, RegSetKeyValueW, HKEY_CURRENT_USER, REG_SZ, RRF_RT_REG_SZ,
 };
 
 const KEY: PCWSTR = w!(r"Software\Microsoft\Windows\CurrentVersion\Run");
@@ -27,6 +27,14 @@ pub fn enable(exe: &std::path::Path) -> io::Result<()> {
         )
     };
     Ok(status.ok()?)
+}
+
+pub fn is_enabled() -> bool {
+    // SAFETY: both strings are null-terminated constants. Only asks whether there is
+    // a value.
+    let status =
+        unsafe { RegGetValueW(HKEY_CURRENT_USER, KEY, NAME, RRF_RT_REG_SZ, None, None, None) };
+    status.is_ok()
 }
 
 pub fn disable() -> io::Result<()> {

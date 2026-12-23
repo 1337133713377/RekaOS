@@ -20,7 +20,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WM_SYSKEYDOWN,
 };
 
-use crate::{listener, send, Event};
+use crate::{listener, send, ui, Event};
 
 static BINDS: RwLock<Option<Arc<Binds>>> = RwLock::new(None);
 static SUSPENDED: AtomicBool = AtomicBool::new(false);
@@ -101,8 +101,7 @@ fn on_key(vk: u32, down: bool, time: u32) -> bool {
             }
             match action {
                 Some(Action::ToggleBinds) => {
-                    SUSPENDED.store(!suspended, Ordering::Relaxed);
-                    log::info!("key bindings {}", if suspended { "resumed" } else { "suspended" });
+                    toggle_suspended();
                 }
                 Some(action) => send(Event::Action(action)),
                 None => {}
@@ -112,9 +111,15 @@ fn on_key(vk: u32, down: bool, time: u32) -> bool {
     }
 }
 
-/// Toggling from `rekactl` rather than from the keyboard.
 pub fn toggle_suspended() {
-    SUSPENDED.fetch_xor(true, Ordering::Relaxed);
+    let suspended = !SUSPENDED.fetch_xor(true, Ordering::Relaxed);
+    log::info!("key bindings {}", if suspended { "suspended" } else { "resumed" });
+    ui::wake();
+}
+
+/// Whether every key goes to applications.
+pub fn is_suspended() -> bool {
+    SUSPENDED.load(Ordering::Relaxed)
 }
 
 fn is_down(key: VIRTUAL_KEY) -> bool {

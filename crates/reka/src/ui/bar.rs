@@ -377,6 +377,12 @@ impl Bar {
         self.hits.iter().find(|hit| hit.rect.contains(p)).copied()
     }
 
+    /// The part of the screen that a point of the bar belongs to.
+    pub fn area(&self, p: Point) -> Rect {
+        let hit = self.at(p).map_or(Rect::new(p.x, p.y, 1, 1), |hit| hit.rect);
+        Rect { x: self.rect.x + hit.x, y: self.rect.y, h: self.rect.h, ..hit }
+    }
+
     pub fn hover(&mut self, at: Option<Point>) {
         let hit = at.and_then(|p| self.at(p)).map(|hit| (hit.group, hit.cell));
         let clickable = hit.is_some_and(|(group, cell)| {

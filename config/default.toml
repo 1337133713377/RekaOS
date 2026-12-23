@@ -20,6 +20,10 @@ theme = "catppuccin-mocha"
 # Commandes lancées au démarrage de Reka.
 startup = []
 
+# Icône près de l'horloge de Windows, avec un menu. Un clic droit sur les workspaces de la
+# barre ouvre le même.
+tray-icon = true
+
 [layout]
 # Disposition des nouveaux workspaces :
 #   "scrolling"  colonnes sur une bande horizontale infinie, comme niri
@@ -64,7 +68,7 @@ font = "Segoe UI"
 font-size = 13
 
 # Modules, de gauche à droite dans chaque zone. Retirez ceux dont vous ne voulez pas.
-#   workspaces  clic : y aller ; molette : précédent, suivant
+#   workspaces  clic : y aller ; molette : précédent, suivant ; clic droit : menu
 #   window      titre de la fenêtre active
 #   music       tout lecteur qui s'annonce à Windows : Spotify, navigateurs...
 #               (pas VLC 3) ; masqué quand il n'y en a aucun

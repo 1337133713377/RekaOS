@@ -18,7 +18,7 @@ use reka_core::config::DEFAULT_TOML;
 use reka_core::{Point, Rect, WindowId};
 use serde_json::{json, Value};
 use windows::core::{s, w, HSTRING, PCWSTR};
-use windows::Win32::Foundation::{HANDLE, RECT, WAIT_OBJECT_0};
+use windows::Win32::Foundation::{HANDLE, LPARAM, RECT, WAIT_OBJECT_0, WPARAM};
 use windows::Win32::Security::*;
 use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 use windows::Win32::System::Threading::*;
@@ -788,6 +788,14 @@ fn system_work_area() -> Rect {
 
 /// Clicks for real, wherever that lands.
 fn click(rect: Rect) {
+    click_with(rect, [MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP]);
+}
+
+fn right_click(rect: Rect) {
+    click_with(rect, [MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP]);
+}
+
+fn click_with(rect: Rect, events: [MOUSE_EVENT_FLAGS; 2]) {
     let p = rect.center();
     let button = |flags| INPUT {
         r#type: INPUT_MOUSE,
@@ -797,7 +805,7 @@ fn click(rect: Rect) {
     unsafe {
         SetCursorPos(p.x, p.y).unwrap();
         std::thread::sleep(Duration::from_millis(50));
-        for flags in [MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP] {
+        for flags in events {
             SendInput(&[button(flags)], size_of::<INPUT>() as i32);
             std::thread::sleep(Duration::from_millis(30));
         }
@@ -832,7 +840,103 @@ impl Reka {
     }
 
     fn click_cell(&self, module: &str, index: usize) {
-        click(serde_json::from_value(self.cells(module)[index]["rect"].clone()).unwrap());
+        click(rect(&self.cells(module)[index]));
+    }
+
+    fn wait_panel(&self, name: &str) -> Value {
+        wait(name, || Some(self.get("panel")).filter(|panel| panel["panel"] == name))
+    }
+
+    fn wait_no_panel(&self) {
+        wait_until("the panel to close", || self.get("panel").is_null());
+    }
+}
+
+/// Where a part of the interface is on the screen.
+fn rect(part: &Value) -> Rect {
+    serde_json::from_value(part["rect"].clone()).unwrap()
+}
+
+#[test]
+fn menu() {
+    let reka = Reka::start_with_bar("menu", WITH_BAR);
+    let a = Window::tile(1);
+    reka.wait_in_place(&a);
+    reka.wait_focus(&a);
+
+    // What the notification area does when the icon is clicked.
+    let (bounds, work) = reka.monitor();
+    let click_icon = || {
+        let at = (bounds.right() - 200) & 0xFFFF | (bounds.bottom() - 10) << 16;
+        // SAFETY: the class name is null-terminated, and no pointer is sent.
+        unsafe {
+            let tray = FindWindowW(w!("RekaTray"), None).unwrap();
+            PostMessageW(
+                Some(tray),
+                WM_APP + 2,
+                WPARAM(at as usize),
+                LPARAM(WM_CONTEXTMENU as isize),
+            )
+        }
+        .unwrap();
+        reka.wait_panel("menu")
+    };
+    let row = |menu: &Value, label: &str| {
+        let rows = menu["rows"].as_array().unwrap();
+        rows.iter().find(|row| row["label"] == label).unwrap().clone()
+    };
+    let menu = click_icon();
+    assert!(work.contains_rect(&rect(&menu)), "{menu}");
+    let bar = row(&menu, "Barre d'état");
+    assert_eq!((&bar["checked"], &bar["keys"]), (&json!(true), &json!("Win+B")));
+    click(rect(&bar));
+    wait_until("no bar", || reka.bar().is_none());
+    reka.wait_no_panel();
+    reka.wait_focus(&a);
+
+    // With the keyboard. One panel replaces the other, which must not close it.
+    assert_eq!(row(&click_icon(), "Barre d'état")["checked"], false);
+    press(&[VK_DOWN]);
+    wait_until("the first row", || reka.get("panel")["rows"][0]["selected"] == true);
+    press(&[VK_RETURN]);
+    reka.wait_panel("binds");
+    stays("the cheat sheet", || reka.get("panel")["panel"] == "binds");
+    press(&[VK_ESCAPE]);
+    reka.wait_no_panel();
+    reka.wait_focus(&a);
+
+    // From the bar.
+    reka.run("toggle-bar");
+    wait_until("the bar", || !reka.cells("workspaces").is_empty());
+    right_click(rect(&reka.cells("workspaces")[0]));
+    let menu = reka.wait_panel("menu");
+    assert!(rect(&menu).y >= reka.monitor().1.y, "{menu}");
+    press(&[VK_ESCAPE]);
+    reka.wait_no_panel();
+    reka.wait_focus(&a);
+
+    // Suspended bindings are hard to miss, and easy to resume.
+    reka.run("toggle-binds");
+    let suspended = || reka.texts("workspaces").contains(&"Raccourcis suspendus".into());
+    wait_until("the warning", suspended);
+    reka.click_cell("workspaces", 0);
+    wait_until("the end of the warning", || !suspended());
+    reka.quit();
+}
+
+#[test]
+fn autostart() {
+    if std::env::var_os("CI").is_none() {
+        eprintln!("skipped: changes the settings of the user");
+        return;
+    }
+    let _alone = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    assert!(!reka::autostart::is_enabled());
+    reka::autostart::enable(Path::new(r"C:\some where\reka.exe")).unwrap();
+    assert!(reka::autostart::is_enabled());
+    for _ in 0..2 {
+        reka::autostart::disable().unwrap();
+        assert!(!reka::autostart::is_enabled());
     }
 }
 

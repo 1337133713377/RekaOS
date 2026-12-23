@@ -74,7 +74,7 @@ impl View for Sheet {
 }
 
 /// What a key types on the current keyboard.
-fn character(vk: u8) -> Option<char> {
+pub fn character(vk: u8) -> Option<char> {
     // SAFETY: no pointers involved. The highest bit marks dead keys.
     let typed = unsafe { MapVirtualKeyW(vk.into(), MAPVK_VK_TO_CHAR) } & 0x7FFF_FFFF;
     char::from_u32(typed).filter(|c| *c != '\0')

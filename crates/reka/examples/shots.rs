@@ -8,11 +8,9 @@ fn main() {}
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     use reka::ui::bar::{collect, draw};
     use reka::ui::canvas::{Canvas, Surface};
-    use reka::ui::sheet::Layout;
-    use reka::ui::Spot;
+    use reka::ui::{menu, sheet, tray, Spot};
     use reka_core::bar::{content, Battery, Network, Screen, Song, Status, Volume};
     use reka_core::config::Rgba;
-    use reka_core::sheet::sheet;
     use reka_core::theme::Theme;
     use reka_core::{Config, Rect, Size};
 
@@ -22,6 +20,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         workspaces: vec![1, 2, 3, 9],
         active: 2,
         title: "Reka — gestionnaire de fenêtres pour Windows".into(),
+        suspended: false,
     };
     let song = Song {
         title: "Résumé — 夜に駆ける 🎵".into(),
@@ -73,11 +72,23 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     ] {
         let config = Config::default();
         let spot = Spot { work: Rect::new(0, 0, width, height), scale };
-        let sections = sheet(&config.binds, &|_| None);
-        let layout = Layout::new(&canvas, &sections, &config, spot).ok_or("no layout")?;
+        let sections = reka_core::sheet::sheet(&config.binds, &|_| None);
+        let layout = sheet::Layout::new(&canvas, &sections, &config, spot).ok_or("no layout")?;
         let surface = Surface::new(layout.size())?;
         canvas.draw(&surface, layout.scale, Rgba::default(), |c| layout.draw(c, &config))?;
         save(name, &surface)?;
+    }
+
+    for theme in ["catppuccin-mocha", "rose-pine-dawn"] {
+        let config = Config::parse(&format!("theme = '{theme}'"))?;
+        let items = tray::items(&config, true);
+        let layout = menu::Layout::new(&canvas, &items, &config);
+        let surface = Surface::new(layout.size(1.5))?;
+        canvas.draw(&surface, 1.5, Rgba::default(), |canvas| {
+            layout.draw(canvas, &items, Some(1), &config);
+            Ok(())
+        })?;
+        save(&format!("menu-{theme}"), &surface)?;
     }
     Ok(())
 }

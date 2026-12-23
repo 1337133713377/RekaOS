@@ -28,7 +28,8 @@ use windows::Win32::Foundation::E_INVALIDARG;
 use windows::Win32::Graphics::Dwm::DwmFlush;
 use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
 use windows::Win32::UI::Shell::{
-    ShellExecuteExW, SEE_MASK_FLAG_NO_UI, SEE_MASK_NOASYNC, SHELLEXECUTEINFOW,
+    AssocQueryStringW, ShellExecuteExW, ASSOCF_INIT_IGNOREUNKNOWN, ASSOCSTR_EXECUTABLE,
+    SEE_MASK_FLAG_NO_UI, SEE_MASK_NOASYNC, SHELLEXECUTEINFOW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AllowSetForegroundWindow, MessageBoxW, ASFW_ANY, MB_ICONERROR, MB_OK, MB_SETFOREGROUND,
@@ -280,11 +281,12 @@ impl App {
             Event::ExplorerRestarted => self.on_explorer_restarted(),
             Event::Action(action) => self.act(&action),
             Event::MouseOver(id) => self.on_mouse_over(id),
-            // Unless the user already went somewhere else.
-            Event::PanelClosed if window::foreground().is_none_or(window::is_ours) => {
-                (self.refocus, self.dirty) = (true, true);
+            Event::PanelClosed => {
+                // Unless the user already went somewhere else, including another panel.
+                if !ui::has_panel() && window::foreground().is_none_or(window::is_ours) {
+                    (self.refocus, self.dirty) = (true, true);
+                }
             }
-            Event::PanelClosed => {}
             Event::Request(request, reply) => {
                 let response = self.answer(request);
                 // The client may have given up.
@@ -781,6 +783,12 @@ impl App {
                     }
                 }
                 Action::Spawn(command) => self.spawn(command),
+                Action::OpenConfig => {
+                    // Files of this kind may have no editor.
+                    let path = self.config_path.display();
+                    let editor = if has_program_for("toml") { "" } else { "notepad.exe " };
+                    self.spawn(&format!("{editor}\"{path}\""));
+                }
                 Action::ReloadConfig => self.reload(),
                 Action::ToggleBinds => keyboard::toggle_suspended(),
                 Action::ToggleBar => {
@@ -1128,6 +1136,25 @@ fn usable_monitors(bar: &BarOptions, shown: bool) -> Vec<MonitorInfo> {
 
 fn colorref(c: Color) -> u32 {
     u32::from_le_bytes([c.r, c.g, c.b, 0])
+}
+
+/// Whether the user chose what opens files with this extension.
+fn has_program_for(extension: &str) -> bool {
+    let extension = HSTRING::from(format!(".{extension}"));
+    let mut length = 0;
+    // SAFETY: the strings are null-terminated. Without a buffer, only the length is
+    // written, and the call succeeds with S_FALSE if there is a program.
+    let result = unsafe {
+        AssocQueryStringW(
+            ASSOCF_INIT_IGNOREUNKNOWN,
+            ASSOCSTR_EXECUTABLE,
+            &extension,
+            None,
+            None,
+            &mut length,
+        )
+    };
+    result.is_ok() && length > 0
 }
 
 /// Launches a program, a document or a URL, like the Run dialog.

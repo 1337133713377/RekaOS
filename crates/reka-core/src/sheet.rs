@@ -133,6 +133,7 @@ fn families(binds: &Binds) -> Vec<Family> {
         many(WORKSPACES, directions(MoveWorkspaceToMonitor), "Envoyer sur un autre écran"),
         one(REKA, ShowBinds),
         one(REKA, ToggleBar),
+        one(REKA, OpenConfig),
         one(REKA, ReloadConfig),
         one(REKA, ToggleBinds),
         one(REKA, Quit),
@@ -159,6 +160,19 @@ fn program_name(command: &str) -> String {
         "chrome" | "firefox" | "discord" | "spotify" | "code" => capitalized(stem),
         _ => stem.to_owned(),
     }
+}
+
+/// The keys that run an action, such as `Win+Maj+E`.
+pub fn shortcut(
+    binds: &Binds,
+    action: &Action,
+    character: &dyn Fn(u8) -> Option<char>,
+) -> Option<String> {
+    let combos = binds.iter().filter(|(_, a)| *a == action).map(|(combo, _)| combo);
+    let combo = combos.min_by_key(|combo| (combo.mods, combo.vk))?;
+    let mut keys = names(combo.mods);
+    keys.push(key_name(combo.vk, character));
+    Some(keys.join("+"))
 }
 
 // ----- Names of the keys -----
@@ -352,6 +366,15 @@ mod tests {
             ("Win+:", "Quitter Reka et remettre les fenêtres en place"),
         ];
         assert_eq!(rows, expected.map(|(keys, label)| (keys.to_owned(), label.to_owned())));
+    }
+
+    #[test]
+    fn shortcut_of_an_action() {
+        let binds = binds(&[("Mod+Shift+E", "quit"), ("Mod+X", "quit"), ("Mod+B", "toggle-bar")]);
+        let keys = |action: Action| shortcut(&binds, &action, &|_| None);
+        assert_eq!(keys(Action::Quit).as_deref(), Some("Win+X"));
+        assert_eq!(keys(Action::ToggleBar).as_deref(), Some("Win+B"));
+        assert_eq!(keys(Action::ReloadConfig), None);
     }
 
     #[test]

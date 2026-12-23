@@ -754,6 +754,7 @@ impl Wm {
             Action::MoveWorkspaceToMonitor(dir) => self.move_workspace_to_monitor(dir),
             Action::CloseWindow
             | Action::Spawn(_)
+            | Action::OpenConfig
             | Action::ReloadConfig
             | Action::ToggleBinds
             | Action::ToggleBar

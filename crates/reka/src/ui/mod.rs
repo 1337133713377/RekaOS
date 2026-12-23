@@ -8,9 +8,11 @@
 pub mod bar;
 pub mod canvas;
 pub mod media;
+pub mod menu;
 pub mod panel;
 pub mod sheet;
 pub mod status;
+pub mod tray;
 
 use std::cell::{Cell, RefCell};
 use std::mem::size_of;
@@ -20,7 +22,7 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
 use reka_core::bar::{content, Command, Module, Screen, Song, Status};
-use reka_core::{Config, Point, Rect, WindowId};
+use reka_core::{Config, MonitorInfo, Point, Rect, WindowId};
 use serde_json::{json, Value};
 use windows::core::{w, Error, Result};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
@@ -29,15 +31,17 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::{GetCurrentThreadId, INFINITE};
 use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows::Win32::UI::Input::KeyboardAndMouse::{TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT};
-use windows::Win32::UI::Shell::ABN_POSCHANGED;
+use windows::Win32::UI::Shell::{ABN_POSCHANGED, NINF_KEY, NIN_SELECT};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 use self::bar::{collect, Bar};
 use self::canvas::Canvas;
+use self::menu::Menu;
 use self::panel::Panel;
 use self::sheet::Sheet;
+use self::tray::Tray;
 use crate::keyboard::VK_NOTHING;
-use crate::{send, session, window, Event};
+use crate::{keyboard, monitors, send, session, window, Event};
 
 /// One monitor, for [`publish`].
 #[derive(Clone, Debug, PartialEq)]
@@ -67,6 +71,14 @@ pub struct Spot {
 trait View {
     fn panel(&self) -> &Panel;
     fn handle(&mut self, input: Input) -> Reaction;
+    /// Draws it again if something changed.
+    fn refresh(&mut self, _: &Canvas) -> Result<()> {
+        Ok(())
+    }
+    /// For the mouse cursor.
+    fn is_clickable(&self, _: Point) -> bool {
+        false
+    }
     /// For `rekactl get panel`.
     fn describe(&self) -> Value;
 }
@@ -91,6 +103,8 @@ struct Shared {
     song: Option<Song>,
     /// Opens a panel, or closes it if it is already there.
     toggle: Option<(Overlay, Spot)>,
+    /// A panel has, or will soon have, the keyboard.
+    occupied: bool,
     /// Told once everything is cleaned up.
     quit: Option<Sender<()>>,
     /// What is displayed, for `rekactl get bar` and `rekactl get panel`.
@@ -110,6 +124,7 @@ fn shared() -> MutexGuard<'static, Shared> {
             status: Status::default(),
             song: None,
             toggle: None,
+            occupied: false,
             quit: None,
             view: json!([]),
             panel_view: Value::Null,
@@ -118,8 +133,8 @@ fn shared() -> MutexGuard<'static, Shared> {
     SHARED.get_or_init(new).lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// Makes the thread look at the shared state.
-fn wake() {
+/// Makes the thread look at the shared state again. Never waits.
+pub fn wake() {
     let thread = THREAD.load(Ordering::Acquire);
     if thread != 0 {
         // SAFETY: no pointers involved. Fails only if the thread is gone.
@@ -174,6 +189,12 @@ pub fn toggle(overlay: Overlay, spot: Spot) {
     wake();
 }
 
+/// Whether a panel has the keyboard, or is about to.
+pub fn has_panel() -> bool {
+    let shared = shared();
+    shared.occupied || shared.toggle.is_some()
+}
+
 /// Removes everything, and gives the room of the bars back.
 pub fn stop() {
     let (sender, done) = mpsc::channel();
@@ -201,6 +222,9 @@ pub fn panel_view() -> Value {
 // ----- Messages -----
 
 const WM_APPBAR: u32 = WM_APP + 1;
+const WM_TRAY: u32 = WM_APP + 2;
+/// Like [`NIN_SELECT`], with the keyboard.
+const NIN_KEYSELECT: u32 = NIN_SELECT | NINF_KEY;
 
 /// Points are in pixels from the corner of the window.
 #[derive(Clone, Copy, Debug)]
@@ -218,6 +242,8 @@ enum Input {
     Close,
     /// Other bars moved.
     Rearrange,
+    /// The icon in the notification area was clicked, at this point of the screen.
+    Tray(Point),
     ExplorerRestarted,
 }
 
@@ -258,6 +284,10 @@ unsafe extern "system" fn on_message(h: HWND, message: u32, w: WPARAM, l: LPARAM
         WM_CLOSE => note(Input::Close),
         WM_APPBAR if w.0 as u32 == ABN_POSCHANGED => note(Input::Rearrange),
         WM_APPBAR => {}
+        WM_TRAY if matches!(l.0 as u32 & 0xFFFF, WM_CONTEXTMENU | NIN_SELECT | NIN_KEYSELECT) => {
+            note(Input::Tray(Point { x: i32::from(w.0 as i16), y: i32::from((w.0 >> 16) as i16) }));
+        }
+        WM_TRAY => {}
         m if m == TASKBAR_CREATED.get() && m != 0 => note(Input::ExplorerRestarted),
         // SAFETY: the arguments are the ones we received.
         _ => return unsafe { DefWindowProcW(h, message, w, l) },
@@ -292,13 +322,15 @@ fn run() {
     unsafe {
         let _ = PeekMessageW(&mut message, None, 0, 0, PM_NOREMOVE);
         TASKBAR_CREATED.set(RegisterWindowMessageW(w!("TaskbarCreated")));
-        let class = WNDCLASSW {
-            lpfnWndProc: Some(on_message),
-            hInstance: GetModuleHandleW(None).unwrap_or_default().into(),
-            lpszClassName: panel::CLASS,
-            ..Default::default()
-        };
-        RegisterClassW(&class);
+        for name in [panel::CLASS, tray::CLASS] {
+            let class = WNDCLASSW {
+                lpfnWndProc: Some(on_message),
+                hInstance: GetModuleHandleW(None).unwrap_or_default().into(),
+                lpszClassName: name,
+                ..Default::default()
+            };
+            RegisterClassW(&class);
+        }
         THREAD.store(GetCurrentThreadId(), Ordering::Release);
     }
     let status = status::start(|status| change(|s| &mut s.status, status));
@@ -308,10 +340,13 @@ fn run() {
         status: status.inspect_err(complain).ok(),
         media: media.inspect_err(complain).ok(),
         watching: None,
+        tray: Tray::new().inspect_err(|e| log::error!("no notification icon: {e}")).ok(),
+        tray_due: None,
         canvas: None,
         bars: Vec::new(),
         saved: Vec::new(),
         open: None,
+        mouse: Point::default(),
         error: String::new(),
     };
     while ui.refresh() {
@@ -327,6 +362,7 @@ fn run() {
         }
     }
     ui.open = None;
+    ui.tray = None;
     ui.bars.clear();
     ui.save();
 }
@@ -344,6 +380,8 @@ fn wait(deadline: Option<Instant>) {
 
 /// Time given to the window manager to focus another window, before a panel closes.
 const CLOSE_DELAY: Duration = Duration::from_millis(200);
+/// Between two attempts at adding the notification icon.
+const TRAY_DELAY: Duration = Duration::from_secs(2);
 
 struct Open {
     view: Box<dyn View>,
@@ -356,11 +394,16 @@ struct Ui {
     media: Option<Sender<media::Message>>,
     /// What the two other threads were told about.
     watching: Option<Arc<Config>>,
+    tray: Option<Tray>,
+    /// When to try again to put the icon in the notification area.
+    tray_due: Option<Instant>,
     canvas: Option<Canvas>,
     bars: Vec<Bar>,
     /// Those that the crash recovery knows about.
     saved: Vec<WindowId>,
     open: Option<Open>,
+    /// Last known position of the mouse while a panel is open.
+    mouse: Point,
     /// Last drawing error, to log it once.
     error: String,
 }
@@ -374,13 +417,20 @@ impl Ui {
                 return false;
             }
             let toggle = shared.toggle.take();
+            shared.occupied |= toggle.is_some();
             let Shared { config, places, status, song, .. } = &*shared;
             (config.clone(), places.clone(), status.clone(), song.clone(), toggle)
         };
         self.watch(&config, !places.is_empty());
+        let suspended = keyboard::is_suspended();
+        if let Some(tray) = &mut self.tray {
+            let again = tray.refresh(config.tray_icon, suspended);
+            self.tray_due = again.then(|| Instant::now() + TRAY_DELAY);
+        }
         self.bars.retain(|bar| places.iter().any(|p| p.monitor == bar.monitor));
         for place in &places {
-            if let Err(e) = self.refresh_bar(place, &config, &status, song.as_ref()) {
+            let screen = Screen { suspended, ..place.screen.clone() };
+            if let Err(e) = self.refresh_bar(place, &screen, &config, &status, song.as_ref()) {
                 self.fail(&e);
             }
         }
@@ -390,17 +440,30 @@ impl Ui {
         }
         let now = Instant::now();
         self.open.take_if(|open| open.closing.is_some_and(|when| now >= when));
+        if let Err(e) = self.refresh_panel() {
+            self.fail(&e);
+        }
 
         let mut shared = shared();
         shared.view = self.bars.iter().map(Bar::describe).collect();
         let open = self.open.as_ref().filter(|open| open.closing.is_none());
+        shared.occupied = open.is_some();
         shared.panel_view = open.map_or(Value::Null, |open| open.view.describe());
         true
     }
 
     /// When to refresh even if nothing happens.
     fn deadline(&self) -> Option<Instant> {
-        self.open.as_ref()?.closing
+        let closing = self.open.as_ref().and_then(|open| open.closing);
+        closing.into_iter().chain(self.tray_due).min()
+    }
+
+    fn refresh_panel(&mut self) -> Result<()> {
+        self.canvas()?;
+        match (&mut self.open, &self.canvas) {
+            (Some(open), Some(canvas)) if open.closing.is_none() => open.view.refresh(canvas),
+            _ => Ok(()),
+        }
     }
 
     fn canvas(&mut self) -> Result<&Canvas> {
@@ -413,6 +476,7 @@ impl Ui {
     fn refresh_bar(
         &mut self,
         place: &Place,
+        screen: &Screen,
         config: &Arc<Config>,
         status: &Status,
         song: Option<&Song>,
@@ -430,7 +494,7 @@ impl Ui {
         self.save();
         let (bar, options) = (&mut self.bars[index], &config.bar);
         bar.dock(place, options);
-        let content = collect(options, |module| content(module, &place.screen, status, song));
+        let content = collect(options, |module| content(module, screen, status, song));
         let drawn = match &self.canvas {
             Some(canvas) => bar.draw(canvas, content, config),
             None => Ok(()),
@@ -468,13 +532,33 @@ impl Ui {
         let opened = self.canvas().and_then(|canvas| match overlay {
             Overlay::Sheet => Sheet::open(canvas, spot, config),
         });
+        self.show(opened);
+    }
+
+    fn show(&mut self, opened: Result<impl View + 'static>) {
         match opened {
             Ok(view) => {
+                self.mouse = window::cursor();
                 window::focus(window::id(view.panel().hwnd));
                 self.open = Some(Open { view: Box::new(view), closing: None });
             }
             Err(e) => self.fail(&e),
         }
+    }
+
+    /// Opens the menu of Reka next to an area of the screen.
+    fn open_menu(&mut self, anchor: Rect) {
+        let monitors = monitors::list();
+        let distance = |m: &&MonitorInfo| m.bounds.distance_sq(anchor.center());
+        let Some(monitor) = monitors.iter().min_by_key(distance) else { return };
+        let spot = Spot { work: monitor.work, scale: monitor.scale };
+        let (config, has_bar) = {
+            let shared = shared();
+            (shared.config.clone(), !shared.places.is_empty())
+        };
+        let items = tray::items(&config, has_bar);
+        let menu = self.canvas().and_then(|c| Menu::open(c, spot, anchor, items, &config));
+        self.show(menu);
     }
 
     /// Closing the active window would let the system choose the next one: the window
@@ -483,6 +567,8 @@ impl Ui {
         if let Some(open) = self.open.as_mut().filter(|open| open.closing.is_none()) {
             open.view.panel().set_opacity(0);
             open.closing = Some(Instant::now() + CLOSE_DELAY);
+            // Before the window manager looks at it.
+            shared().occupied = false;
             send(Event::PanelClosed);
         }
     }
@@ -520,24 +606,37 @@ impl Ui {
 
     fn handle(&mut self, window: HWND, input: Input) {
         if let Some(open) = self.open.as_mut().filter(|o| o.view.panel().hwnd == window) {
+            if let Input::Hover(at) = input {
+                set_cursor(window, open.view.is_clickable(at));
+                // The system also says so when something moves under a still mouse, which
+                // must not undo what the keyboard selected.
+                if std::mem::replace(&mut self.mouse, window::cursor()) == self.mouse {
+                    return;
+                }
+            }
             let reaction = match input {
                 Input::Deactivated => return self.open = None,
                 Input::Close => Reaction::CLOSE,
                 _ => open.view.handle(input),
             };
-            if let Input::Hover(_) = input {
-                set_cursor(window, false);
-            }
-            self.run(reaction.run);
             if reaction.close {
                 self.close_panel();
             }
+            return self.run(reaction.run, Rect::default());
+        }
+        if let Some(tray) = self.tray.as_mut().filter(|tray| tray.hwnd == window) {
+            match input {
+                Input::Tray(at) => self.open_menu(Rect::new(at.x, at.y, 1, 1)),
+                Input::ExplorerRestarted => {
+                    tray.forget();
+                    self.bars.iter_mut().for_each(Bar::forget_place);
+                }
+                _ => {}
+            }
             return;
         }
-        match input {
-            Input::Rearrange => return self.bars.iter_mut().for_each(Bar::rearrange),
-            Input::ExplorerRestarted => return self.bars.iter_mut().for_each(Bar::forget_place),
-            _ => {}
+        if let Input::Rearrange = input {
+            return self.bars.iter_mut().for_each(Bar::rearrange);
         }
         let Some(bar) = self.bars.iter_mut().find(|bar| bar.panel.hwnd == window) else { return };
         let command = match input {
@@ -554,10 +653,15 @@ impl Ui {
             }
             _ => None,
         };
-        self.run(command);
+        let anchor = match input {
+            Input::Click(at) | Input::RightClick(at) => bar.area(at),
+            _ => Rect::default(),
+        };
+        self.run(command, anchor);
     }
 
-    fn run(&self, command: Option<Command>) {
+    /// `anchor` is what was clicked.
+    fn run(&mut self, command: Option<Command>, anchor: Rect) {
         match command {
             None => {}
             Some(Command::Run(action)) => send(Event::Action(action)),
@@ -568,6 +672,8 @@ impl Ui {
             Some(Command::ChangeVolume(by)) => {
                 self.tell_status(status::Message::ChangeVolume(by));
             }
+            Some(Command::SetAutostart(on)) => tray::set_autostart(on),
+            Some(Command::ShowMenu) => self.open_menu(anchor),
         }
     }
 }

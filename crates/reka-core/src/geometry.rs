@@ -85,6 +85,18 @@ impl Rect {
         Rect::new(self.x + (self.w - w) / 2, self.y + (self.h - h) / 2, w, h)
     }
 
+    /// Where a window of this size opens next to `anchor`, inside `self`: below it, or
+    /// above when it is in the lower half.
+    pub fn popup(&self, anchor: Rect, size: Size, gap: i32) -> Rect {
+        let x = anchor.center().x - size.w / 2;
+        let y = if anchor.center().y < self.center().y {
+            anchor.bottom() + gap
+        } else {
+            anchor.y - gap - size.h
+        };
+        Rect::new(x, y, size.w, size.h).fit_into(&self.inset(gap))
+    }
+
     /// Squared distance from a point to the closest pixel of the rectangle.
     pub fn distance_sq(&self, p: Point) -> i64 {
         let dx = i64::from((self.x - p.x).max(p.x - (self.right() - 1)).max(0));
@@ -206,6 +218,19 @@ pub fn split_lengths(total: i32, weights: &[f64], mins: &[i32]) -> Vec<i32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn popups_open_next_to_their_anchor() {
+        let screen = Rect::new(100, 0, 1000, 800);
+        let size = Size { w: 200, h: 300 };
+        let under = screen.popup(Rect::new(500, 0, 40, 40), size, 10);
+        assert_eq!(under, Rect::new(420, 50, 200, 300));
+        let over = screen.popup(Rect::new(1080, 790, 20, 20), size, 10);
+        assert_eq!(over, Rect::new(890, 480, 200, 300));
+        // Never larger than the screen.
+        let huge = screen.popup(Rect::new(0, 0, 1, 1), Size { w: 5000, h: 5000 }, 10);
+        assert_eq!(huge, screen.inset(10));
+    }
 
     #[test]
     fn split_is_exact_and_even() {

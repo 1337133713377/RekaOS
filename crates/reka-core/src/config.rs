@@ -50,6 +50,7 @@ pub struct Config {
     pub rules: Vec<Rule>,
     pub binds: Binds,
     pub startup: Vec<String>,
+    pub tray_icon: bool,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -292,6 +293,8 @@ struct RawConfig {
     theme: Theme,
     #[serde(default)]
     startup: Vec<String>,
+    #[serde(default = "yes")]
+    tray_icon: bool,
     #[serde(default)]
     layout: LayoutOptions,
     #[serde(default)]
@@ -321,6 +324,10 @@ struct RawRule {
 
 const fn first_version() -> u32 {
     1
+}
+
+const fn yes() -> bool {
+    true
 }
 
 /// In the place of an action, leaves the keys to Windows.
@@ -374,6 +381,7 @@ impl RawConfig {
             rules,
             binds,
             startup: self.startup,
+            tray_icon: self.tray_icon,
         })
     }
 

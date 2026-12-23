@@ -44,6 +44,7 @@ pub enum Action {
     MoveWorkspaceToMonitor(Direction),
     // Session
     Spawn(String),
+    OpenConfig,
     ReloadConfig,
     ToggleBar,
     ToggleBinds,
@@ -136,6 +137,7 @@ const SIMPLE: &[(&str, Action, &str)] = &[
         Action::MoveWorkspaceToMonitor(Down),
         "envoyer le workspace sur l'écran du dessous",
     ),
+    ("open-config", Action::OpenConfig, "modifier la configuration"),
     ("reload-config", Action::ReloadConfig, "relire la configuration"),
     ("toggle-bar", Action::ToggleBar, "afficher ou masquer la barre"),
     ("toggle-binds", Action::ToggleBinds, "suspendre ou reprendre tous les autres raccourcis"),

@@ -181,6 +181,8 @@ pub struct Screen {
     pub active: u8,
     /// Title of the focused window of the workspace.
     pub title: String,
+    /// The key bindings are.
+    pub suspended: bool,
 }
 
 /// What the system says. Unavailable things are `None`, and not shown.
@@ -271,6 +273,10 @@ pub enum Command {
     ToggleMute,
     /// In percentage points.
     ChangeVolume(i8),
+    /// Whether to start Reka with the session.
+    SetAutostart(bool),
+    /// Opens the menu of Reka.
+    ShowMenu,
 }
 
 /// The smallest part of the bar that can be clicked.
@@ -338,6 +344,12 @@ pub fn content(
 
     match module {
         Module::Workspaces => {
+            if screen.suspended {
+                let cell = Cell::icon(Icon::Pause, Tone::Warning);
+                let text = vec![("Raccourcis suspendus".into(), Tone::Warning)];
+                let click = Some(Command::Run(Action::ToggleBinds));
+                group.cells.push(Cell { text, click, ..cell });
+            }
             let go = |n: u8| Command::Run(Action::FocusWorkspace(n));
             for n in &screen.workspaces {
                 let active = *n == screen.active;
@@ -354,6 +366,7 @@ pub fn content(
             let higher = screen.workspaces.iter().filter(|n| **n > screen.active).min();
             group.wheel_up = lower.copied().map(go);
             group.wheel_down = higher.copied().map(go);
+            group.right_click = Some(Command::ShowMenu);
         }
         Module::Window => {
             let title = one_line(&screen.title);
@@ -361,6 +374,7 @@ pub fn content(
                 group.cells.push(Cell::text(title, Tone::Normal));
             }
             group.elastic = true;
+            group.right_click = Some(Command::ShowMenu);
         }
         Module::Music => {
             let song = song?;
@@ -534,7 +548,13 @@ mod tests {
     use crate::geometry::Rect;
 
     fn screen() -> Screen {
-        Screen { focused: true, workspaces: vec![1, 2, 5], active: 2, title: "Bloc-notes".into() }
+        Screen {
+            focused: true,
+            workspaces: vec![1, 2, 5],
+            active: 2,
+            title: "Bloc-notes".into(),
+            suspended: false,
+        }
     }
 
     fn show(module: Module, status: &Status, song: Option<&Song>) -> Option<Group> {
@@ -580,6 +600,12 @@ mod tests {
         let group = content(Module::Workspaces, &last, &Status::default(), None).unwrap();
         assert_eq!((group.wheel_up, group.wheel_down), (go(2), None));
         assert_eq!(group.cells[2].highlight, Highlight::Soft);
+
+        // Bindings that do nothing would be puzzling otherwise.
+        let suspended = Screen { suspended: true, ..screen() };
+        let group = content(Module::Workspaces, &suspended, &Status::default(), None).unwrap();
+        assert_eq!(group.cells.len(), 4);
+        assert_eq!(group.cells[0].click, Some(Command::Run(Action::ToggleBinds)));
     }
 
     #[test]

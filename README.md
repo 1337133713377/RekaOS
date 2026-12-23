@@ -29,14 +29,13 @@ Control est activé.
 [`rekactl.exe`](https://github.com/1337133713377/RekaOS/releases/latest/download/rekactl.exe)
 est facultatif : c'est la ligne de commande. Gardez-le dans le même dossier.
 
-```powershell
-.\rekactl.exe autostart on   # lance Reka à chaque ouverture de session
-```
-
 Pour compiler soi-même, avec [Rust](https://rustup.rs) : `cargo build --release`. Les deux
 exécutables arrivent dans `target\release`.
 
-**Pour quitter : `Win+Maj+E`**, ou `rekactl quit`.
+**Pour quitter : `Win+Maj+E`**, ou `Quitter Reka` dans le menu de l'icône près de l'horloge.
+
+Ce menu, qui s'ouvre aussi d'un clic droit sur les workspaces de la barre, permet de
+modifier la configuration, de suspendre les raccourcis et de lancer Reka avec Windows.
 
 ## Raccourcis par défaut
 
@@ -75,7 +74,7 @@ en dessous. Elle s'efface devant les jeux et les vidéos en plein écran.
 
 | Module | Souris |
 | --- | --- |
-| Workspaces | clic : y aller ; molette : précédent, suivant |
+| Workspaces | clic : y aller ; molette : précédent, suivant ; clic droit : menu de Reka |
 | Musique | précédent, lecture ou pause, suivant |
 | Volume | clic : couper le son ; molette : régler ; clic droit : paramètres |
 | Processeur, mémoire | clic : gestionnaire des tâches |
