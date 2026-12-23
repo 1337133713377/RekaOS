@@ -68,8 +68,12 @@ pub fn recover(shell: &Shell) -> usize {
 
 /// Makes every window visible again, where it was before we managed it.
 pub fn restore(shell: &Shell, windows: &[Original]) -> usize {
-    let alive: Vec<&Original> =
-        windows.iter().filter(|w| window::exists(w.id) && window::pid(w.id) == w.pid).collect();
+    let same = |w: &&Original| {
+        window::exists(w.id)
+            && window::pid(w.id) == w.pid
+            && window::process_start(w.id) == w.process_start
+    };
+    let alive: Vec<&Original> = windows.iter().filter(same).collect();
     for w in &alive {
         if window::is_cloaked(w.id) {
             if let Err(e) = shell.set_cloaked(w.id, false) {

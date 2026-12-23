@@ -13,13 +13,14 @@ use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use reka::window::{self, Class};
-use reka_core::{Rect, WindowId};
-use serde_json::Value;
+use reka_core::{Point, Rect, WindowId};
+use serde_json::{json, Value};
 use windows::core::{s, w, HSTRING, PCWSTR};
 use windows::Win32::Foundation::{HANDLE, WAIT_OBJECT_0};
 use windows::Win32::Security::*;
 use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 use windows::Win32::System::Threading::*;
+use windows::Win32::UI::Accessibility::NotifyWinEvent;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
@@ -105,7 +106,17 @@ impl Window {
 
     fn tile(n: i32) -> Self {
         let offset = n * 30;
-        Self::open(&format!("T{n}"), Rect::new(100 + offset, 100 + offset, 400, 300), &[])
+        let rect = Rect::new(100 + offset, 100 + offset, 400, 300);
+        Self::open(&format!("T{n}"), rect, &[]).focused()
+    }
+
+    /// Windows gives the focus to what the user launches, but not always to what a
+    /// background program like this one does.
+    fn focused(self) -> Self {
+        let granted = window::foreground() == Some(self.id);
+        eprintln!("{} opened, focused by the system: {granted}", window::title(self.id));
+        wait_until("the new window to get the focus", || window::focus(self.id));
+        self
     }
 
     fn frame(&self) -> Rect {
@@ -266,9 +277,7 @@ impl Reka {
 
 impl Drop for Reka {
     fn drop(&mut self) {
-        if std::thread::panicking() {
-            eprintln!("----- reka.log -----\n{}", self.log());
-        }
+        eprintln!("----- reka.log -----\n{}", self.log());
         self.kill();
         // Let the watchdog finish before the next test.
         std::thread::sleep(Duration::from_millis(300));
@@ -461,7 +470,8 @@ fn window_states() {
 
     // Large minimum sizes push the neighbors instead of overlapping them.
     let wide = work.w * 3 / 4;
-    let c = Window::open("T3", Rect::new(0, 0, wide, 300), &[&format!("min={wide}")]);
+    let min = format!("min={wide}");
+    let c = Window::open("T3", Rect::new(0, 0, wide, 300), &[&min]).focused();
     let frame = reka.wait_in_place(&c);
     assert!(frame.w > work.w / 2, "{frame:?}");
     reka.quit();
@@ -500,6 +510,90 @@ fn everything_returns_to_its_place() {
     }
     reka.kill();
     wait_until("everything restored after a crash", in_place);
+}
+
+#[test]
+fn recovery_does_not_mistake_windows() {
+    let (a, b) = (Window::tile(1), Window::tile(2));
+    let (rect_a, rect_b) = (a.frame(), b.frame());
+    let elsewhere = Rect::new(333, 222, 444, 333);
+    let original = |w: &Window, process_start: Option<u64>| {
+        json!({
+            "id": w.id.0,
+            "pid": w.process.id(),
+            "process_start": process_start,
+            "rect": elsewhere,
+            "maximized": false,
+        })
+    };
+    let start = |w: &Window| window::process_start(w.id).unwrap();
+    // As if the second window had been given the handle and the process identifier of
+    // one that existed before a reboot.
+    let session = json!({
+        "owner_pid": 0,
+        "windows": [original(&a, Some(start(&a))), original(&b, Some(start(&b) - 1))],
+    });
+
+    let reka = Reka::start_with("recovery", |dir| {
+        // Reka must not manage them, to see the recovery alone.
+        std::fs::write(dir.join("config.toml"), "[[rules]]\nmode = 'ignore'\ntitle = ''").unwrap();
+        std::fs::create_dir_all(dir.join("reka")).unwrap();
+        std::fs::write(dir.join("reka").join("session.json"), session.to_string()).unwrap();
+        Reka::command(env!("CARGO_BIN_EXE_reka"), dir).spawn().unwrap().into()
+    });
+    wait_until("the first window to be put back", || window::outer_rect(a.id) == Some(elsewhere));
+    assert_ne!(a.frame(), rect_a);
+    stays("the second window does not move", || b.frame() == rect_b);
+    reka.quit();
+}
+
+/// Windows sends no event, or loses it, and Reka notices nevertheless.
+#[test]
+fn missed_events_are_caught_up() {
+    let reka = Reka::start("missed");
+    let (_, work) = reka.monitor();
+    let a = Window::tile(1);
+    let left = reka.wait_in_place(&a);
+
+    // A drag that never ends.
+    // SAFETY: no pointers involved.
+    unsafe {
+        let window = OBJID_WINDOW.0;
+        NotifyWinEvent(EVENT_SYSTEM_MOVESIZESTART, window::hwnd(a.id), window, CHILDID_SELF as i32);
+    }
+    let b = Window::tile(2);
+    reka.wait_in_place(&b);
+    reka.run("move-left");
+    wait_until("the windows to swap", || reka.rect(&b) == Some(left));
+    reka.wait_in_place(&a);
+    reka.wait_in_place(&b);
+
+    // A window that becomes suitable without a word.
+    let c = Window::open("T3", Rect::new(50, 50, 0, 0), &["popup"]);
+    stays("an empty window is not managed", || reka.state(&c).is_none());
+    window::set_outer_rect(c.id, Rect::new(50, 50, 300, 200)).unwrap();
+    wait_until("the window to be managed", || reka.state(&c).is_some());
+    reka.wait_in_place(&c);
+    c.close();
+    reka.wait_in_place(&a);
+
+    // A hidden window brought back by the system, when a monitor is unplugged for
+    // example. Cloaked windows are immune.
+    let config = format!("{CONFIG}\n[behavior]\nhide-method = \"offscreen\"");
+    std::fs::write(reka.dir.join("config.toml"), config).unwrap();
+    reka.run("reload-config");
+    reka.run("focus-workspace 5");
+    for w in [&a, &b] {
+        reka.wait_hidden(w);
+        assert!(!window::is_cloaked(w.id));
+    }
+    window::move_outer_to(a.id, Point { x: work.x + 50, y: work.y + 50 }).unwrap();
+    wait_until("the window to come back", || reka.on_screen(&a));
+    reka.wait_hidden(&a);
+    reka.run("focus-workspace 1");
+    reka.wait_in_place(&a);
+    reka.wait_in_place(&b);
+    reka.quit();
 }
 
 #[test]

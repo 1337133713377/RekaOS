@@ -18,7 +18,10 @@ use windows::Win32::System::Threading::{
     GetCurrentProcessId, GetProcessTimes, OpenProcess, QueryFullProcessImageNameW,
     PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
 };
-use windows::Win32::UI::Input::KeyboardAndMouse::{IsWindowEnabled, SendInput, INPUT, INPUT_MOUSE};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetAsyncKeyState, IsWindowEnabled, SendInput, INPUT, INPUT_MOUSE, VK_LBUTTON, VK_MBUTTON,
+    VK_RBUTTON,
+};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 pub fn hwnd(id: WindowId) -> HWND {
@@ -143,6 +146,34 @@ pub fn is_minimized(id: WindowId) -> bool {
 pub fn is_maximized(id: WindowId) -> bool {
     // SAFETY: plain query.
     unsafe { IsZoomed(hwnd(id)) }.as_bool()
+}
+
+/// Whether the system considers that the application stopped responding.
+pub fn is_hung(id: WindowId) -> bool {
+    // SAFETY: plain query.
+    unsafe { IsHungAppWindow(hwnd(id)) }.as_bool()
+}
+
+/// Whether the user is moving or resizing the window, with the mouse or not.
+pub fn is_being_dragged(id: WindowId) -> bool {
+    let mut info =
+        GUITHREADINFO { cbSize: size_of::<GUITHREADINFO>() as u32, ..Default::default() };
+    // SAFETY: `info` is writable and its size is set.
+    let in_loop = unsafe {
+        let thread = GetWindowThreadProcessId(hwnd(id), None);
+        thread != 0
+            && GetGUIThreadInfo(thread, &mut info).is_ok()
+            && info.flags.contains(GUI_INMOVESIZE)
+    };
+    // Some applications move their window on their own.
+    in_loop || mouse_button_down()
+}
+
+pub fn mouse_button_down() -> bool {
+    [VK_LBUTTON, VK_RBUTTON, VK_MBUTTON]
+        .into_iter()
+        // SAFETY: no preconditions. The sign bit tells whether the button is down.
+        .any(|button| unsafe { GetAsyncKeyState(i32::from(button.0)) } < 0)
 }
 
 fn dwm_attribute<T: Copy + Default>(id: WindowId, attribute: DWMWINDOWATTRIBUTE) -> Option<T> {

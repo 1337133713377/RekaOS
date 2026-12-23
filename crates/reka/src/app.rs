@@ -414,6 +414,11 @@ impl App {
         for m in self.managed.values_mut().filter(|m| m.hidden.is_none()) {
             m.target = None;
         }
+        // Including, maybe, the hidden ones.
+        let now = Instant::now();
+        for m in self.managed.values_mut() {
+            m.check_at(now);
+        }
         self.dirty = true;
     }
 
@@ -455,6 +460,15 @@ impl App {
 
     /// Catches up with whatever happened without us being told.
     fn sweep(&mut self, now: Instant) {
+        if let Some((id, _)) = self.drag.filter(|(id, _)| !window::is_being_dragged(*id)) {
+            self.on_drag_end(id);
+        }
+        self.refused.retain(|id| window::exists(*id));
+        for id in window::all() {
+            if !self.managed.contains_key(&id) {
+                self.manage(id, Target::Focused, false);
+            }
+        }
         for m in self.managed.values_mut() {
             m.check_at(now);
         }
@@ -490,7 +504,16 @@ impl App {
                 }
                 return;
             }
-            Some(_) => return,
+            Some(Hidden::Cloaked) => return,
+            Some(Hidden::Offscreen(_)) => {
+                let astray = window::outer_rect(id)
+                    .is_some_and(|r| self.wm.monitor_bounds().any(|b| r.intersects(&b)));
+                // Requests would pile up in an application that does not respond.
+                if astray && !window::is_hung(id) {
+                    self.hide(id);
+                }
+                return;
+            }
             None if cloaked => {
                 if now.duration_since(m.changed) < CLOAK_DELAY {
                     m.check_at(m.changed + CLOAK_DELAY);
@@ -651,7 +674,9 @@ impl App {
         } else if maximized {
             self.wm.set_self_fullscreen(id, Some(Fullscreen::Maximized));
         }
-        log::info!("managing {id:?} {exe} [{class_name}] floating={floating} {title:?}");
+        log::info!(
+            "managing {id:?} {exe} [{class_name}] floating={floating} focus={focus} {title:?}"
+        );
         self.dirty = true;
         true
     }

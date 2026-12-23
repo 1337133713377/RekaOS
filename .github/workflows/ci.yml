@@ -41,7 +41,7 @@ jobs:
       - run: cargo test --locked --workspace --lib --bins
       # Real windows on a real desktop: one test at a time.
       - run: cargo build --locked -p reka --example testwin
-      - run: cargo test --locked -p reka --test e2e -- --test-threads=1
+      - run: cargo test --locked -p reka --test e2e -- --test-threads=1 --show-output
       - run: cargo build --locked --release -p reka --bins
       - uses: actions/upload-artifact@v4
         if: matrix.os == 'windows-2025'

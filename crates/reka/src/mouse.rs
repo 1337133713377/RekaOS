@@ -6,10 +6,6 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetAsyncKeyState, VK_LBUTTON, VK_MBUTTON, VK_RBUTTON,
-};
-
 use crate::{send, window, Event};
 
 static ENABLED: AtomicBool = AtomicBool::new(false);
@@ -35,7 +31,7 @@ fn run() {
         // Only react to actual mouse movement: windows also slide under a still
         // cursor when the focus changes from the keyboard.
         let now = window::cursor();
-        if now == position || button_down() {
+        if now == position || window::mouse_button_down() {
             continue;
         }
         position = now;
@@ -47,11 +43,4 @@ fn run() {
             }
         }
     }
-}
-
-fn button_down() -> bool {
-    [VK_LBUTTON, VK_RBUTTON, VK_MBUTTON]
-        .into_iter()
-        // SAFETY: no preconditions. The sign bit tells whether the button is down.
-        .any(|button| unsafe { GetAsyncKeyState(i32::from(button.0)) } < 0)
 }

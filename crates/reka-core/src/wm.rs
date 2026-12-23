@@ -544,6 +544,9 @@ impl Wm {
         let still = |a: i32, b: i32| (a - b).abs() <= SLACK;
         let anchored = |a1, b1, a2, b2| still(a1, b1) || still(a2, b2);
         let same_size = still(before.w, after.w) && still(before.h, after.h);
+        if same_size && still(before.x, after.x) && still(before.y, after.y) {
+            return; // Canceled, wherever the cursor ended up.
+        }
         if !same_size
             && anchored(before.x, after.x, before.right(), after.right())
             && anchored(before.y, after.y, before.bottom(), after.bottom())

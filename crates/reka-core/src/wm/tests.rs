@@ -477,6 +477,10 @@ fn dragging() {
     wm.drag_end(id(2), before, moved(before.x + 20, 30), here);
     assert_eq!(place(&mut wm, 2).rect, before);
 
+    // Canceled with Escape, with the cursor over 1: nothing moves.
+    wm.drag_end(id(2), before, before, Point { x: 20, y: 280 });
+    assert_eq!(wm.workspaces[&1].tiling.windows(), [id(1), id(2)]);
+
     // Dropped on the left part of 1: goes before it.
     wm.drag_end(id(2), before, moved(5, 40), Point { x: 20, y: 280 });
     check(&mut wm);
