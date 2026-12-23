@@ -8,7 +8,7 @@ use std::sync::mpsc::Sender;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use reka_core::bar::Command;
+use reka_core::bar::{one_line, Command};
 use reka_core::image::Image;
 use reka_core::keys::Mods;
 use reka_core::overview::{
@@ -466,18 +466,20 @@ impl Painter<'_> {
         let alpha = (far * 255.0) as u8;
         let line = Area::new(card.x, card.y - TITLE as f32, card.w, TITLE as f32 - 4.0);
         let side = 22.0;
-        let badge = Area::new(line.x, line.y + (line.h - side) / 2.0, side, side);
-        let number = scene.number.to_string();
-        let bold = self.font(1.0, Weight::Bold);
-        let number = canvas.text(&number, bold);
+        let name = one_line(&self.config.workspace_name(scene.number));
+        let name = canvas.text(&name, self.font(1.0, Weight::Bold));
+        let wide = name.as_ref().map_or(0.0, |name| name.width + 14.0);
+        // Names can be long, and there is more to say.
+        let badge_width = wide.min(line.w / 3.0).max(side);
+        let badge = Area::new(line.x, line.y + (line.h - side) / 2.0, badge_width, side);
         let (back, front) =
             if is_chosen { (theme.accent, theme.base) } else { (theme.overlay, theme.text) };
         canvas.fill(badge, 6.0, back.alpha(alpha));
-        if let Some(number) = number {
-            canvas.write(&number, badge, Align::Center, front.alpha(alpha));
+        if let Some(name) = name {
+            canvas.write(&name, badge, Align::Center, front.alpha(alpha));
         }
 
-        let mut rest = Area { x: badge.right() + 10.0, w: line.w - side - 10.0, ..line };
+        let mut rest = Area { x: badge.right() + 10.0, w: line.w - badge.w - 10.0, ..line };
         let count = match scene.windows.len() {
             0 | 1 => String::new(),
             count => format!("{count} fenêtres"),

@@ -1597,7 +1597,9 @@ fn status_bar() {
 
 #[test]
 fn window_icons() {
-    let reka = Reka::start_with_bar("icons", WITH_BAR);
+    let config =
+        format!("[workspaces.5]\nname = 'web'\n[workspaces.7]\npersistent = true\n{WITH_BAR}");
+    let reka = Reka::start_with_bar("icons", &config);
     let (a, b) = (Window::tile(1), Window::tile(2));
     reka.wait_focus(&b);
     let icons = || {
@@ -1613,7 +1615,7 @@ fn window_icons() {
 
     // From another workspace, and out of the taskbar.
     reka.run("focus-workspace 5");
-    wait_until("workspace 5", || reka.workspaces() == ["1", "5"]);
+    wait_equal("the workspaces", || reka.workspaces().join(" "), "1 web 7".into());
     click(rect(&icons()[1]));
     reka.wait_focus(&b);
     show(&a, SW_SHOWMINNOACTIVE);
@@ -1775,8 +1777,11 @@ fn border(w: &Window) -> Option<Rect> {
 fn scratchpad() {
     let reka = Reka::start_with_bar("scratchpad", WITH_BAR);
     let work = reka.monitor().1;
-    let [a, b, c] = [1, 2, 3].map(Window::tile);
-    reka.wait_focus(&c);
+    let [a, b, c] = [1, 2, 3].map(|n| {
+        let w = Window::tile(n);
+        reka.wait_focus(&w);
+        w
+    });
     let float = Rect::new(work.x + 40, work.y + 40, 260, 160);
     let d = Window::open("F4", float, &[]).focused();
     reka.wait_focus(&d);

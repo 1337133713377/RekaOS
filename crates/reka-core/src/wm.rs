@@ -169,6 +169,9 @@ impl Wm {
 
     pub fn set_options(&mut self, options: LayoutOptions) {
         self.options = options;
+        let infos: Vec<_> = self.monitors.iter().map(|m| m.info.clone()).collect();
+        self.create_persistent_workspaces(&infos);
+        self.prune_workspaces();
     }
 
     // ----- Queries -----
@@ -281,7 +284,19 @@ impl Wm {
             return false;
         }
 
+        self.create_persistent_workspaces(&infos);
         let old = std::mem::take(&mut self.monitors);
+        // They go back to the monitor that was chosen for them, but only when these change.
+        let same =
+            old.len() == infos.len() && old.iter().zip(&infos).all(|(m, i)| m.info.id == i.id);
+        if !same {
+            for (n, ws) in &mut self.workspaces {
+                let chosen = self.options.monitor_of(*n).and_then(|index| infos.get(index));
+                if let Some(info) = chosen {
+                    ws.home.clone_from(&info.id);
+                }
+            }
+        }
         let old_focus = old.get(self.focused_monitor).map(|m| m.info.id.clone());
         let present = |id: &str| infos.iter().any(|m| m.id == id);
         let fallback = infos[0].id.clone();
@@ -313,7 +328,7 @@ impl Wm {
                 .filter(|n| on_it(self, n));
             let active = kept
                 .or_else(|| self.most_recent_workspace_on(&info.id))
-                .unwrap_or_else(|| self.create_empty_workspace(&info.id));
+                .unwrap_or_else(|| self.first_workspace(self.monitors.len(), &info.id));
             self.monitors.push(Monitor { info, active });
         }
         self.focused_monitor = old_focus
@@ -359,10 +374,26 @@ impl Wm {
             .workspaces
             .keys()
             .copied()
-            .filter(|n| !self.has_windows(*n) && !self.is_shown(*n))
+            .filter(|n| !self.has_windows(*n) && !self.is_shown(*n) && !self.is_persistent(*n))
             .collect();
         for n in dead {
             self.workspaces.remove(&n);
+        }
+    }
+
+    fn is_persistent(&self, n: u8) -> bool {
+        self.options.workspaces.get(&n).is_some_and(|ws| ws.persistent)
+    }
+
+    fn create_persistent_workspaces(&mut self, monitors: &[MonitorInfo]) {
+        let wanted: Vec<u8> = (1..=MAX_WORKSPACE)
+            .filter(|n| self.is_persistent(*n) && !self.workspaces.contains_key(n))
+            .collect();
+        for n in wanted {
+            let chosen = self.options.monitor_of(n).and_then(|index| monitors.get(index));
+            if let Some(info) = chosen.or(monitors.first()) {
+                self.create_workspace(n, &info.id);
+            }
         }
     }
 
@@ -374,13 +405,16 @@ impl Wm {
         self.workspaces
             .iter()
             .filter(|(n, ws)| **n != SCRATCHPAD && ws.monitor == monitor && !self.is_shown(**n))
-            .map(|(n, _)| *n)
-            .max_by_key(|n| (last_use(*n), std::cmp::Reverse(*n)))
+            .filter_map(|(n, _)| Some((last_use(*n)?, *n)))
+            .max()
+            .map(|(_, n)| n)
     }
 
     fn create_workspace(&mut self, n: u8, monitor: &str) {
         // A window alone takes all of the scratchpad.
-        let layout = if n == SCRATCHPAD { LayoutKind::Dwindle } else { self.options.default };
+        let chosen = self.options.workspaces.get(&n).and_then(|ws| ws.layout);
+        let default = if n == SCRATCHPAD { LayoutKind::Dwindle } else { self.options.default };
+        let layout = chosen.unwrap_or(default);
         self.workspaces.insert(
             n,
             Workspace {
@@ -393,17 +427,42 @@ impl Wm {
         );
     }
 
-    fn create_empty_workspace(&mut self, monitor: &str) -> u8 {
-        let free = |n: &u8| !self.workspaces.contains_key(n);
-        let n = (1..u8::MAX).find(free).unwrap_or(u8::MAX);
-        self.create_workspace(n, monitor);
+    /// What a monitor shows when none of its workspaces was ever used: the first one meant
+    /// for it, or the first one meant for no other.
+    fn first_workspace(&mut self, index: usize, monitor: &str) -> u8 {
+        let is_free = |n: &u8| match self.workspaces.get(n) {
+            Some(ws) => ws.monitor == monitor && !self.is_shown(*n) && !self.has_windows(*n),
+            None => true,
+        };
+        let first = |wanted: &dyn Fn(Option<usize>) -> bool| {
+            let is_wanted = |n: &u8| wanted(self.options.monitor_of(*n)) && is_free(n);
+            (1..=MAX_WORKSPACE).find(is_wanted)
+        };
+        let n = first(&|chosen| chosen == Some(index))
+            .or_else(|| first(&|chosen| chosen.is_none()))
+            // With so many monitors that there is no other choice.
+            .unwrap_or_else(|| (1..u8::MAX).find(is_free).unwrap_or(u8::MAX));
+        if !self.workspaces.contains_key(&n) {
+            self.create_workspace(n, monitor);
+        }
         n
     }
 
-    /// Creates the workspace on the focused monitor if it does not exist.
+    /// The first number after this one that is not used, nor meant for another monitor.
+    fn free_workspace(&self, after: u8, index: usize) -> Option<u8> {
+        (after + 1..=MAX_WORKSPACE).find(|n| {
+            !self.workspaces.contains_key(n)
+                && self.options.monitor_of(*n).is_none_or(|chosen| chosen == index)
+        })
+    }
+
+    /// Creates the workspace if it does not exist: on the monitor chosen for it, or on the
+    /// focused one.
     fn ensure_workspace(&mut self, n: u8) {
         if !self.workspaces.contains_key(&n) {
-            let monitor = self.monitors[self.focused_monitor].info.id.clone();
+            let chosen = self.options.monitor_of(n).and_then(|index| self.monitors.get(index));
+            let monitor = chosen.unwrap_or(&self.monitors[self.focused_monitor]);
+            let monitor = monitor.info.id.clone();
             self.create_workspace(n, &monitor);
         }
     }
@@ -470,8 +529,8 @@ impl Wm {
         let next = if forward {
             here.find(|n| *n > current).or_else(|| {
                 // Past the last one, open a new workspace, unless this one is empty.
-                let free = |n: &u8| !self.workspaces.contains_key(n);
-                self.has_windows(current).then(|| (current..=MAX_WORKSPACE).find(free)).flatten()
+                let next = || self.free_workspace(current, self.focused_monitor);
+                self.has_windows(current).then(next).flatten()
             })
         } else {
             here.take_while(|n| *n < current).last()
@@ -499,7 +558,7 @@ impl Wm {
         self.monitors[target].active = n;
         self.monitors[from].active = self
             .most_recent_workspace_on(&from_info.id)
-            .unwrap_or_else(|| self.create_empty_workspace(&from_info.id));
+            .unwrap_or_else(|| self.first_workspace(from, &from_info.id));
         self.focused_monitor = target;
         self.prune_workspaces();
     }
@@ -1314,8 +1373,7 @@ impl Wm {
             let mut workspaces: Vec<Scene> =
                 self.workspaces.iter().filter(|(n, ws)| here(**n, ws)).map(scene).collect();
             if let Some(last) = workspaces.last().filter(|last| !last.windows.is_empty()) {
-                let is_free = |n: &u8| !self.workspaces.contains_key(n);
-                let next = (last.number..=MAX_WORKSPACE).find(is_free);
+                let next = self.free_workspace(last.number, index);
                 let next = next.filter(|_| index == self.focused_monitor);
                 let empty = |number| Scene { number, active: false, windows: Vec::new() };
                 workspaces.extend(next.map(empty));
@@ -1383,6 +1441,7 @@ impl Wm {
                 .iter()
                 .map(|(n, ws)| WorkspaceState {
                     id: *n,
+                    name: self.options.workspaces.get(n).and_then(|ws| ws.name.clone()),
                     monitor: ws.monitor.clone(),
                     layout: ws.tiling.kind(),
                     active: self.is_shown(*n),
@@ -1436,7 +1495,9 @@ pub struct MonitorState {
 
 #[derive(Clone, Debug, Serialize)]
 pub struct WorkspaceState {
+    /// 0 is the scratchpad.
     pub id: u8,
+    pub name: Option<String>,
     pub monitor: String,
     pub layout: LayoutKind,
     pub active: bool,

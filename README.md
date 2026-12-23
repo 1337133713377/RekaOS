@@ -7,8 +7,8 @@ Un gestionnaire de fenêtres en tuiles pour Windows 10 et 11, dans l'esprit de
   - `scrolling`, comme niri : des colonnes sur une bande horizontale infinie. Ouvrir
     une fenêtre ne redimensionne jamais les autres, la vue défile.
   - `dwindle`, comme Hyprland : chaque fenêtre coupe la précédente en deux.
-- **Workspaces** numérotés et dynamiques, répartis sur les écrans. Débrancher un écran
-  déplace les siens, le rebrancher les lui rend.
+- **Workspaces** dynamiques, avec un nom si on veut, répartis sur les écrans. Débrancher un
+  écran déplace les siens, le rebrancher les lui rend.
 - **Clavier d'abord**, avec la touche Windows. Fonctionne en AZERTY.
 - **Souris** : `Win` + clic déplace ou redimensionne une fenêtre depuis n'importe où, en
   montrant où elle ira. `Win` + molette change de workspace. Focus au survol en option.

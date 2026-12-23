@@ -152,6 +152,18 @@ mode = "ignore"
 # workspace = 9
 # column-width = 0.66667
 
+# Un workspace peut avoir un nom, affiché à la place de son numéro, sa propre disposition et
+# un écran attitré : 1 est le principal, les autres suivent de gauche à droite. Avec
+# persistent = true, il reste dans la barre même vide.
+# [workspaces.1]
+# name = "web"
+#
+# [workspaces.9]
+# name = "musique"
+# layout = "dwindle"
+# monitor = 2
+# persistent = true
+
 # Pour rendre des touches à Windows : "Mod+B" = "none".
 [binds]
 "Mod+D" = "show-launcher"

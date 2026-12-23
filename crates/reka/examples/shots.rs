@@ -22,7 +22,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let screen = Screen {
         focused: true,
         workspaces: [(1, 2), (2, 3), (3, 7), (9, 0)]
-            .map(|(number, windows)| Space { number, windows: (0..windows).map(app).collect() })
+            .map(|(number, windows)| Space {
+                number,
+                name: if number == 3 { "musique".into() } else { number.to_string() },
+                windows: (0..windows).map(app).collect(),
+            })
             .to_vec(),
         active: 2,
         scratchpad: Some(Scratchpad { open: false, windows: vec![app(5)] }),

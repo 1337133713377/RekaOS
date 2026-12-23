@@ -95,6 +95,29 @@ pub struct LayoutOptions {
     pub smart_gaps: bool,
     /// Part of the screen that the scratchpad takes, in both directions.
     pub scratchpad_size: f64,
+    /// They have their own section.
+    #[serde(skip)]
+    pub workspaces: BTreeMap<u8, WorkspaceOptions>,
+}
+
+impl LayoutOptions {
+    /// The position of the monitor chosen for a workspace, if there is one.
+    pub fn monitor_of(&self, n: u8) -> Option<usize> {
+        self.workspaces.get(&n)?.monitor.map(|monitor| usize::from(monitor) - 1)
+    }
+}
+
+/// What is decided in advance about one workspace.
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+#[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
+pub struct WorkspaceOptions {
+    /// Shown instead of its number.
+    pub name: Option<String>,
+    pub layout: Option<LayoutKind>,
+    /// The main one is the first, and the others follow from left to right.
+    pub monitor: Option<u8>,
+    /// Whether it exists even without any window.
+    pub persistent: bool,
 }
 
 impl Default for LayoutOptions {
@@ -109,6 +132,7 @@ impl Default for LayoutOptions {
             center_single_column: false,
             smart_gaps: false,
             scratchpad_size: 0.8,
+            workspaces: BTreeMap::new(),
         }
     }
 }
@@ -417,6 +441,12 @@ impl Config {
         }
     }
 
+    /// What a workspace is called: its number, without a name.
+    pub fn workspace_name(&self, n: u8) -> String {
+        let named = self.layout.workspaces.get(&n).and_then(|ws| ws.name.clone());
+        named.unwrap_or_else(|| n.to_string())
+    }
+
     /// Merges every rule matching the window; later rules win.
     pub fn rules_for(&self, exe: &str, class: &str, title: &str) -> RuleOutcome {
         let mut out = RuleOutcome::default();
@@ -457,6 +487,9 @@ struct RawConfig {
     hide_taskbar: bool,
     #[serde(default)]
     layout: LayoutOptions,
+    /// By number.
+    #[serde(default)]
+    workspaces: BTreeMap<String, WorkspaceOptions>,
     #[serde(default)]
     animations: Animations,
     #[serde(default)]
@@ -496,11 +529,27 @@ const fn yes() -> bool {
 const NO_ACTION: &str = "none";
 
 const MAX_GAP: u16 = 500;
+/// Longest name of a workspace. There are other things in the bar.
+const MAX_NAME: usize = 40;
 
 impl RawConfig {
     fn validate(mut self) -> Result<Config, String> {
         let binds = self.binds()?;
-        let layout = self.layout;
+        let mut layout = self.layout;
+        for (number, options) in self.workspaces {
+            let n = number.parse().ok().filter(|n| (1..=MAX_WORKSPACE).contains(n));
+            let n = n.ok_or_else(|| {
+                format!("workspaces.{number}: not a number between 1 and {MAX_WORKSPACE}")
+            })?;
+            let length = options.name.as_ref().map(|name| name.trim().chars().count());
+            if length.is_some_and(|length| !(1..=MAX_NAME).contains(&length)) {
+                return Err(format!("workspaces.{number}.name: not 1 to {MAX_NAME} characters"));
+            }
+            if options.monitor == Some(0) {
+                return Err(format!("workspaces.{number}.monitor: the first one is 1"));
+            }
+            layout.workspaces.insert(n, options);
+        }
         for (name, gap) in [("gaps-inner", layout.gaps_inner), ("gaps-outer", layout.gaps_outer)] {
             if gap > MAX_GAP {
                 return Err(format!("layout.{name}: {gap} is too large (at most {MAX_GAP})"));
@@ -841,6 +890,10 @@ mod tests {
             ("[[rules]]\nexe = '('", "rules[0]"),
             ("[[rules]]\nexe = 'a'\nworkspace = 100", "workspace 100"),
             ("[layout]\nscratchpad-size = 1.5", "layout.scratchpad-size"),
+            ("[workspaces.0]\nname = 'a'", "workspaces.0"),
+            ("[workspaces.web]\nname = 'a'", "workspaces.web"),
+            ("[workspaces.1]\nname = ' '", "workspaces.1.name"),
+            ("[workspaces.1]\nmonitor = 0", "workspaces.1.monitor"),
             ("[binds]\n'Mod+A' = 'nope'", "nope"),
             ("[binds]\n'Mod+L' = 'focus-right'", "Win+L"),
             ("[binds]\n'Mod+A' = 'quit'\n'Super+A' = 'quit'", "bound twice"),

@@ -201,6 +201,8 @@ pub struct Screen {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Space {
     pub number: u8,
+    /// The same as its number, without another name.
+    pub name: String,
     /// Those that are displayed as icons.
     pub windows: Vec<App>,
 }
@@ -473,7 +475,7 @@ pub fn content(
                     (true, false) => Highlight::Soft,
                     (true, true) => Highlight::Strong,
                 };
-                let cell = Cell::text(n.to_string(), tone).on_click(go(n));
+                let cell = Cell::text(one_line(&space.name), tone).on_click(go(n));
                 group.cells.push(Cell { highlight, ..cell });
                 group.cells.extend(icons(&space.windows, active));
             }
@@ -714,7 +716,9 @@ mod tests {
     fn screen() -> Screen {
         Screen {
             focused: true,
-            workspaces: [1, 2, 5].map(|number| Space { number, windows: Vec::new() }).to_vec(),
+            workspaces: [(1, "1"), (2, "web"), (5, "5")]
+                .map(|(number, name)| Space { number, name: name.into(), windows: Vec::new() })
+                .to_vec(),
             active: 2,
             title: "Bloc-notes".into(),
             ..Screen::default()
@@ -755,6 +759,8 @@ mod tests {
             group.cells.iter().map(|c| c.click.clone()).collect::<Vec<_>>(),
             [go(1), go(2), go(5)]
         );
+        let texts: Vec<_> = group.cells.iter().map(|c| c.text[0].0.as_str()).collect();
+        assert_eq!(texts, ["1", "web", "5"]);
         let highlights: Vec<_> = group.cells.iter().map(|c| c.highlight).collect();
         assert_eq!(highlights, [Highlight::None, Highlight::Strong, Highlight::None]);
         assert_eq!((group.wheel_up, group.wheel_down), (go(1), go(5)));

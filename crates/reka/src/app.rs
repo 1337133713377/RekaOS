@@ -1136,7 +1136,8 @@ impl App {
                 if workspace.id == SCRATCHPAD {
                     screen.scratchpad = Some(Scratchpad { open: workspace.active, windows });
                 } else {
-                    screen.workspaces.insert(0, Space { number: workspace.id, windows });
+                    let (number, name) = (workspace.id, self.config.workspace_name(workspace.id));
+                    screen.workspaces.insert(0, Space { number, name, windows });
                 }
                 if workspace.active {
                     screen.title = workspace.focused_window.map(window::title).unwrap_or_default();

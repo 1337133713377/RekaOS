@@ -1,6 +1,7 @@
 use proptest::prelude::*;
 
 use super::*;
+use crate::config::{Config, WorkspaceOptions};
 use crate::geometry::Edges;
 
 const LEFT: Rect = Rect::new(0, 0, 1000, 600);
@@ -98,7 +99,8 @@ fn check(wm: &mut Wm) {
     let mut listed = Vec::new();
     for (n, ws) in &wm.workspaces {
         assert!(wm.monitor(&ws.monitor).is_some(), "workspace {n} on a missing monitor");
-        assert!(wm.has_windows(*n) || wm.monitors.iter().any(|m| m.active == *n));
+        let is_shown = wm.monitors.iter().any(|m| m.active == *n);
+        assert!(wm.has_windows(*n) || is_shown || wm.is_persistent(*n));
         if *n == SCRATCHPAD && wm.scratchpad_open {
             assert!(ws.focus.is_some());
             assert_eq!(ws.monitor, wm.monitors[wm.focused_monitor].info.id);
@@ -274,6 +276,72 @@ fn any_window_can_be_sent_away() {
     wm.send(id(1), 200, true);
     assert_eq!((workspace_of(&wm, 1), wm.focused_workspace()), (1, 1));
     check(&mut wm);
+}
+
+/// Options with sections for workspaces.
+fn options_with(sections: &str) -> LayoutOptions {
+    let layout = Config::parse(sections).unwrap().layout;
+    LayoutOptions { workspaces: layout.workspaces, ..options() }
+}
+
+#[test]
+fn workspaces_are_chosen_in_advance() {
+    let sections = "
+        [workspaces.1]
+        monitor = 2
+        [workspaces.2]
+        monitor = 4
+        [workspaces.3]
+        persistent = true
+        layout = 'dwindle'
+        [workspaces.4]
+        persistent = true
+        monitor = 2
+        [workspaces.5]
+        monitor = 3
+    ";
+    let there = |wm: &Wm| {
+        let all = wm.workspaces.iter().map(|(n, ws)| (*n, ws.monitor.clone()));
+        all.map(|(n, monitor)| format!("{n}{monitor}")).collect::<Vec<_>>().join(" ")
+    };
+    let shown = |wm: &Wm| wm.monitors.iter().map(|m| m.active).collect::<Vec<_>>();
+    let mut wm = Wm::new(options_with(sections), two_monitors()).unwrap();
+    // Each one has the first one meant for it, or for nobody.
+    assert_eq!((there(&wm).as_str(), shown(&wm)), ("1B 3A 4B", vec![3, 1]));
+    assert_eq!(wm.workspaces[&3].tiling.kind(), LayoutKind::Dwindle);
+    run(&mut wm, "focus-workspace 4");
+    assert_eq!((there(&wm).as_str(), shown(&wm)), ("3A 4B", vec![3, 4]));
+    run(&mut wm, "focus-workspace 2");
+    // Its monitor is not there: on the one that has the focus.
+    assert_eq!((there(&wm).as_str(), shown(&wm)), ("2B 3A 4B", vec![3, 2]));
+
+    // The next one after the last is not one meant for another monitor.
+    run(&mut wm, "focus-workspace 3");
+    open(&mut wm, 1);
+    run(&mut wm, "focus-workspace-next");
+    assert_eq!(wm.focused_workspace(), 6);
+    assert_eq!(wm.stages()[0].workspaces.iter().map(|s| s.number).collect::<Vec<_>>(), [3, 6]);
+
+    // Without its monitor, it goes to the other one, and comes back with it.
+    wm.set_monitors(vec![monitor("A", LEFT)]);
+    check(&mut wm);
+    assert_eq!(there(&wm), "3A 4A 6A");
+    wm.set_monitors(two_monitors());
+    check(&mut wm);
+    assert_eq!(there(&wm), "1B 3A 4B 6A");
+    // It can still be moved by hand.
+    run(&mut wm, "focus-workspace 4, move-workspace-to-monitor-left");
+    wm.set_monitors(two_monitors());
+    check(&mut wm);
+    assert!(there(&wm).contains("4A"), "{}", there(&wm));
+
+    // They change with the configuration.
+    wm.set_options(options_with("[workspaces.9]\npersistent = true"));
+    check(&mut wm);
+    assert!(there(&wm).ends_with("9A"), "{}", there(&wm));
+    wm.set_options(options());
+    check(&mut wm);
+    assert!(!there(&wm).contains('9'), "{}", there(&wm));
 }
 
 #[test]
@@ -895,7 +963,15 @@ enum Op {
     },
     Monitors(u8),
     Send(i64, u8, bool),
+    Options(BTreeMap<u8, WorkspaceOptions>),
     Act(Action),
+}
+
+fn workspaces() -> impl Strategy<Value = BTreeMap<u8, WorkspaceOptions>> {
+    let options = (prop::option::of(1u8..5), any::<bool>()).prop_map(|(monitor, persistent)| {
+        WorkspaceOptions { monitor, persistent, ..WorkspaceOptions::default() }
+    });
+    prop::collection::btree_map(1u8..8, options, 0..5)
 }
 
 fn action() -> impl Strategy<Value = Action> {
@@ -927,6 +1003,7 @@ fn op() -> impl Strategy<Value = Op> {
             .prop_map(|(id, dx, dy, dw, x, y)| Op::Drag { id, dx, dy, dw, x, y }),
         1 => (0u8..8).prop_map(Op::Monitors),
         2 => (id.clone(), 0u8..6, any::<bool>()).prop_map(|(id, n, follow)| Op::Send(id, n, follow)),
+        1 => workspaces().prop_map(Op::Options),
         10 => action().prop_map(Op::Act),
     ]
 }
@@ -1118,6 +1195,7 @@ proptest! {
     #[test]
     fn invariants_hold_after_anything(
         smart_gaps: bool,
+        workspaces in workspaces(),
         ops in prop::collection::vec(op(), 1..60),
     ) {
         let all = [
@@ -1125,8 +1203,9 @@ proptest! {
             monitor("B", RIGHT),
             MonitorInfo { scale: 1.5, ..monitor("C", Rect::new(200, -900, 1600, 900)) },
         ];
-        let options = LayoutOptions { smart_gaps, ..options() };
-        let mut wm = Wm::new(options, all.to_vec()).unwrap();
+        let options = LayoutOptions { smart_gaps, workspaces, ..options() };
+        let mut wm = Wm::new(options.clone(), all.to_vec()).unwrap();
+        check(&mut wm);
         for op in ops {
             match op {
                 Op::Open { id: n, floating, focus, workspace, min } => wm.add_window(NewWindow {
@@ -1178,6 +1257,9 @@ proptest! {
                     wm.set_monitors(some.collect());
                 }
                 Op::Send(n, to, follow) => wm.send(id(n), to, follow),
+                Op::Options(workspaces) => {
+                    wm.set_options(LayoutOptions { workspaces, ..options.clone() });
+                }
                 Op::Act(action) => { wm.run(&action); }
             }
             check(&mut wm);
