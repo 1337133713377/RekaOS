@@ -18,6 +18,7 @@ pub mod launcher;
 pub mod layout;
 pub mod mixer;
 pub mod overview;
+pub mod playhead;
 pub mod ring;
 pub mod sheet;
 pub mod spectrum;

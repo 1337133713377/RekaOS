@@ -152,8 +152,9 @@ en dessous. Elle s'efface devant les jeux et les vidéos en plein écran.
 « Rester éveillé », dans ce dernier menu, empêche l'écran de s'éteindre et l'ordinateur de se
 mettre en veille. Une tasse apparaît alors dans la barre : un clic dessus y met fin.
 
-Le lecteur (`Win+M`) montre la pochette et la position dans le morceau, où un clic permet de
-se déplacer. Au clavier : espace pour la pause, flèches pour changer de morceau.
+Le lecteur (`Win+M`) montre la pochette et la position dans le morceau, qui se change d'un
+clic ou en la faisant glisser. Au clavier : espace pour la pause, flèches pour changer de
+morceau.
 
 Pendant la musique, de petites barres suivent les graves et les aigus à côté du titre. Elles
 viennent du son lui-même, qui n'est écouté que pendant ce temps, et jamais enregistré.

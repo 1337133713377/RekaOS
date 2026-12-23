@@ -2152,6 +2152,18 @@ fn music() {
     wait_until("the song to go on", || position() > before);
     click(rect(&player["parts"]["progress"]));
     wait_until("the middle of the song", || (98..120).contains(&position()));
+    // Held by the mouse, it waits.
+    let track = rect(&player["parts"]["progress"]);
+    let at = |percent: i32| Point { x: track.x + track.w * percent / 100, y: track.center().y };
+    move_mouse(at(50), at(50));
+    send_mouse(MOUSEEVENTF_LEFTDOWN, 0);
+    move_mouse(at(50), at(80));
+    wait_until("the position under the mouse", || (158..=161).contains(&position()));
+    let held = position();
+    stays("held by the mouse", || position() == held);
+    send_mouse(MOUSEEVENTF_LEFTUP, 0);
+    stays("the song goes on from there", || (held..held + 20).contains(&position()));
+    wait_until("the song to move", || position() > held);
     press(&[VK_SPACE]);
     wait_until("a pause from the keyboard", || song("playing") == false);
     let before = position();

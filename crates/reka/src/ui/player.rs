@@ -2,8 +2,9 @@
 
 use std::sync::Arc;
 
-use reka_core::bar::{duration, one_line, Command, Song};
+use reka_core::bar::{duration, one_line, Command, Song, TICKS_PER_SECOND};
 use reka_core::image::Image;
+use reka_core::playhead::Playhead;
 use reka_core::theme::{legible, readable};
 use reka_core::{Config, Point, Rect, Size};
 use serde_json::{json, Map, Value};
@@ -59,6 +60,7 @@ pub struct Player {
     cover: Option<Arc<Image>>,
     now: i64,
     hovered: Option<Part>,
+    head: Playhead,
     /// What the drawing shows: the song, the elapsed time, and what is under the mouse.
     drawn: Option<(Option<Song>, Option<i64>, Option<Part>)>,
 }
@@ -82,6 +84,7 @@ impl Player {
             cover: None,
             now: 0,
             hovered: None,
+            head: Playhead::default(),
             drawn: None,
         };
         player.refresh(canvas, live)?;
@@ -105,13 +108,17 @@ impl Player {
             Part::Previous => Some(Command::PreviousSong),
             Part::Toggle => Some(Command::PlayPause),
             Part::Next => Some(Command::NextSong),
-            Part::Progress => {
-                let length = self.song.as_ref()?.timeline?.length;
-                let area = track(self.scale as f32);
-                let part = f64::from(at.x - area.x) / f64::from(area.w.max(1));
-                Some(Command::Seek((length as f64 * part.clamp(0.0, 1.0)) as i64))
-            }
+            // Already followed since the button is down.
+            Part::Progress => None,
         }
+    }
+
+    /// The position in the song under the mouse.
+    fn position_at(&self, at: Point) -> Option<i64> {
+        let length = self.song.as_ref()?.timeline?.length;
+        let area = track(self.scale as f32);
+        let part = f64::from(at.x - area.x) / f64::from(area.w.max(1));
+        Some((length as f64 * part.clamp(0.0, 1.0)) as i64)
     }
 }
 
@@ -141,15 +148,17 @@ impl View for Player {
     fn refresh(&mut self, canvas: &Canvas, live: &Live) -> Result<()> {
         self.now = live.now;
         self.song = live.playing.map(|playing| playing.song.clone());
+        self.head.adjust(self.song.as_mut(), self.now);
         self.cover = live.playing.and_then(|playing| playing.cover.clone());
         let elapsed = self.song.as_ref().and_then(|song| song.position(self.now));
-        let seconds = elapsed.map(|ticks| ticks / reka_core::bar::TICKS_PER_SECOND);
-        let look = Some((self.song.clone(), seconds, self.hovered));
+        let seconds = elapsed.map(|ticks| ticks / TICKS_PER_SECOND);
+        let hovered = if self.head.is_held() { Some(Part::Progress) } else { self.hovered };
+        let look = Some((self.song.clone(), seconds, hovered));
         if look != self.drawn {
             let (song, cover) = (self.song.as_ref(), self.cover.as_deref());
             let background = Default::default();
             self.panel.paint(canvas, self.rect, self.scale, background, |canvas| {
-                draw(canvas, song, cover, self.now, self.hovered, &self.config);
+                draw(canvas, song, cover, self.now, hovered, &self.config);
                 Ok(())
             })?;
             self.drawn = look;
@@ -171,7 +180,19 @@ impl View for Player {
                 self.hovered = None;
                 None
             }
-            Input::Click(at) => self.click(at),
+            Input::Press(at) => {
+                let is_there = self.part(at) == Some(Part::Progress);
+                self.head.hold(self.position_at(at).filter(|_| is_there));
+                None
+            }
+            Input::Drag(at) if self.head.is_held() => {
+                self.head.hold(self.position_at(at));
+                None
+            }
+            Input::Click(at) => match self.head.release(self.now) {
+                Some(to) => Some(Command::Seek(to)),
+                None => self.click(at),
+            },
             Input::Key(vk, _) => match key(vk) {
                 VK_ESCAPE => return Reaction::CLOSE,
                 VK_SPACE | VK_RETURN => Some(Command::PlayPause),
@@ -185,7 +206,7 @@ impl View for Player {
     }
 
     fn is_clickable(&self, at: Point) -> bool {
-        self.part(at).is_some()
+        self.head.is_held() || self.part(at).is_some()
     }
 
     fn describe(&self) -> Value {
