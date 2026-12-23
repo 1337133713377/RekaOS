@@ -1,5 +1,6 @@
 //! How loud everything is, how loud each application is, and where sound goes.
 
+use std::cell::OnceCell;
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -29,6 +30,9 @@ pub struct Audio {
     device: IMMDevice,
     volume: IAudioEndpointVolume,
     callback: IAudioEndpointVolumeCallback,
+    /// Knows the applications. It is only opened once: the system starts threads for it, and
+    /// does not always stop them.
+    applications: OnceCell<IAudioSessionManager2>,
 }
 
 /// What a program calls itself, by path.
@@ -58,7 +62,7 @@ impl Audio {
         unsafe {
             let volume: IAudioEndpointVolume = device.Activate(CLSCTX_ALL, None)?;
             volume.RegisterControlChangeNotify(&callback)?;
-            Ok(Self { id, device, volume, callback })
+            Ok(Self { id, device, volume, callback, applications: OnceCell::new() })
         }
     }
 
@@ -119,12 +123,18 @@ impl Audio {
         Mixer::new(outputs.unwrap_or_default(), self.read().ok(), apps)
     }
 
+    fn applications(&self) -> Result<&IAudioSessionManager2> {
+        if let Some(open) = self.applications.get() {
+            return Ok(open);
+        }
+        // SAFETY: no parameters needed.
+        let open = unsafe { self.device.Activate(CLSCTX_ALL, None)? };
+        Ok(self.applications.get_or_init(|| open))
+    }
+
     fn sessions(&self, names: &mut Names) -> Result<Vec<Session>> {
         // SAFETY: no parameters needed.
-        let list = unsafe {
-            let manager: IAudioSessionManager2 = self.device.Activate(CLSCTX_ALL, None)?;
-            manager.GetSessionEnumerator()?
-        };
+        let list = unsafe { self.applications()?.GetSessionEnumerator()? };
         // SAFETY: no preconditions.
         let count = unsafe { list.GetCount()? };
         let session = |n: i32| -> Result<Option<Session>> {

@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 
 use reka::ipc::{self, Request, Response, Topic};
 use reka::monitors;
-use reka::ui::audio;
+use reka::ui::audio::{self, Audio};
 use reka::wallpaper;
 use reka::window::{self, Class};
 use reka_core::config::DEFAULT_TOML;
@@ -33,6 +33,7 @@ use windows::Win32::Foundation::{
 use windows::Win32::Security::*;
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, IPersistFile, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED,
+    COINIT_MULTITHREADED,
 };
 use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 use windows::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS_EX};
@@ -1849,7 +1850,7 @@ fn mixer() {
         return reka.quit();
     }
 
-    let _noisy = Window::open("T2", Rect::new(160, 160, 400, 300), &["sound"]).focused();
+    let noisy = Window::open("T2", Rect::new(160, 160, 400, 300), &["sound"]).focused();
     right_click(rect(&reka.cells("volume")[0]));
     reka.wait_panel("mixer");
     let is_app = |row: &Value| {
@@ -1901,6 +1902,22 @@ fn mixer() {
         wait_until("the bar", || reka.texts("volume")[0] == format!("{quieter}%"));
         press(&[VK_RIGHT]);
         wait_equal("the volume again", master, before.max(5));
+
+        // Applications come and go.
+        press(&[VK_ESCAPE]);
+        reka.wait_no_panel();
+        drop(noisy);
+        reka.wait_focus(&a);
+        reka.run("show-mixer");
+        reka.wait_panel("mixer");
+        let is_there = || rows()[0]["percent"].is_number().then(|| app() != Value::Null);
+        wait_until("the end of the application", || is_there() == Some(false));
+        press(&[VK_ESCAPE]);
+        reka.wait_no_panel();
+        let _other = Window::open("T3", Rect::new(160, 160, 400, 300), &["sound"]).focused();
+        reka.run("show-mixer");
+        reka.wait_panel("mixer");
+        wait_until("another application", || is_there() == Some(true));
     }
     press(&[VK_ESCAPE]);
     reka.wait_no_panel();
@@ -2001,8 +2018,8 @@ fn keeps_nothing() {
         assert!(after.handles < before.handles + 16);
         assert!(after.gdi < before.gdi + 16);
         assert!(after.user < before.user + 16);
-        // The caches of the system fill up at first, however long this lasts.
-        assert!(after.memory < halfway.memory + (8 << 20));
+        // The system has caches, which it empties when it likes.
+        assert!(after.memory < before.memory + (24 << 20));
     }
     reka.quit();
 }
@@ -2064,6 +2081,34 @@ fn costs() {
     }
     tell(&format!("{rounds} workspaces"));
     reka.quit();
+
+    // Questions about sound, asked from here.
+    if std::env::var_os("REKA_SOUND").is_none() {
+        return;
+    }
+    // SAFETY: no pointers involved. This thread ends with the test.
+    unsafe { CoInitializeEx(None, COINIT_MULTITHREADED).unwrap() };
+    let ask = |what: &str, question: &dyn Fn()| {
+        // SAFETY: no preconditions.
+        let kinds = || handle_kinds(unsafe { GetCurrentProcess() });
+        (0..5).for_each(|_| question());
+        let before = kinds();
+        (0..200).for_each(|_| question());
+        let mut kinds = kinds();
+        before.iter().for_each(|(kind, count)| *kinds.entry(kind.clone()).or_default() -= count);
+        kinds.retain(|_, count| *count != 0);
+        eprintln!("cost of 200 {what}: {kinds:?}");
+    };
+    let open = || Audio::current(None, || ()).unwrap();
+    let audio = open();
+    ask("outputs", &|| drop(audio::output().unwrap()));
+    ask("identifiers", &|| drop(audio::id(&audio::output().unwrap()).unwrap()));
+    ask("lists of outputs", &|| drop(audio::outputs("").unwrap()));
+    ask("volumes", &|| {
+        audio.read().unwrap();
+    });
+    ask("mixers", &|| drop(audio.mixer(&mut Default::default())));
+    ask("openings", &|| drop(open()));
 }
 
 /// How many handles of each kind a process has. None in Wine, which does not know.

@@ -3,6 +3,14 @@
 Un gestionnaire de fenêtres en tuiles pour Windows 10 et 11, dans l'esprit de
 [niri](https://github.com/YaLTeR/niri) et [Hyprland](https://hypr.land).
 
+![Quatre fenêtres en tuiles, la barre d'état et le lecteur de musique ouvert](assets/tiles.jpg)
+
+| Lanceur | Vue d'ensemble |
+| --- | --- |
+| ![Le lanceur, où « pa » trouve Paint](assets/launcher.jpg) | ![Deux workspaces vus de loin, avec leurs fenêtres](assets/overview.jpg) |
+| **Thèmes** | **Volume de chaque application** |
+| ![Le sélecteur, avec un aperçu de chaque thème](assets/themes.jpg) | ![Le mixeur, ouvert depuis la barre](assets/mixer.jpg) |
+
 - **Trois dispositions**, interchangeables à chaud sur chaque workspace :
   - `scrolling`, comme niri : des colonnes sur une bande horizontale infinie. Ouvrir
     une fenêtre ne redimensionne jamais les autres, la vue défile.
