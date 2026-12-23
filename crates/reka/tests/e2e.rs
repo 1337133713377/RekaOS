@@ -1,0 +1,586 @@
+//! Drives the real `reka.exe` with real windows.
+//!
+//! Needs a desktop, which the usual Windows CI machines have. Everything runs in a
+//! single process and in order, because there can only be one window manager at a
+//! time: `cargo test` must not run other tests that open windows meanwhile.
+
+#![cfg(windows)]
+
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Output};
+use std::sync::{Mutex, MutexGuard};
+use std::time::{Duration, Instant};
+
+use reka::window::{self, Class};
+use reka_core::{Rect, WindowId};
+use serde_json::Value;
+use windows::core::HSTRING;
+use windows::Win32::UI::Input::KeyboardAndMouse::*;
+use windows::Win32::UI::WindowsAndMessaging::*;
+
+static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
+
+const GAP: i32 = 10;
+
+/// Only touches our own windows, whatever else is open on the machine: tiles are
+/// named T1, T2... and floating windows F1, F2...
+const CONFIG: &str = r##"
+mod = "super"
+[layout]
+gaps-inner = 10
+gaps-outer = 10
+[animations]
+duration-ms = 100
+[[rules]]
+title = ''
+mode = "ignore"
+[[rules]]
+title = '^T\d+$'
+mode = "tile"
+[[rules]]
+title = '^F\d+$'
+mode = "float"
+[binds]
+"Mod+Left" = "focus-left"
+"Mod+Right" = "focus-right"
+"Mod+Shift+2" = "move-to-workspace 2"
+"##;
+
+fn wait<T>(what: &str, mut attempt: impl FnMut() -> Option<T>) -> T {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        if let Some(value) = attempt() {
+            return value;
+        }
+        assert!(Instant::now() < deadline, "timeout: {what}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+fn wait_until(what: &str, mut condition: impl FnMut() -> bool) {
+    wait(what, || condition().then_some(()));
+}
+
+/// Checks that something stays true, for behaviors that could go wrong late.
+fn stays(what: &str, mut condition: impl FnMut() -> bool) {
+    for _ in 0..25 {
+        assert!(condition(), "{what}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+fn testwin() -> PathBuf {
+    // Examples are built next to the directory of the test binaries.
+    let exe = std::env::current_exe().unwrap();
+    exe.parent().unwrap().with_file_name("examples").join("testwin.exe")
+}
+
+/// A test window, closed on drop.
+struct Window {
+    process: Child,
+    id: WindowId,
+}
+
+impl Window {
+    fn open(title: &str, rect: Rect, options: &[&str]) -> Self {
+        let numbers = [rect.x, rect.y, rect.w, rect.h].map(|n| n.to_string());
+        let mut process =
+            Command::new(testwin()).arg(title).args(numbers).args(options).spawn().unwrap();
+        let id = wait(title, || {
+            assert!(process.try_wait().unwrap().is_none(), "{title} died");
+            window::all().into_iter().find(|id| {
+                window::pid(*id) == process.id()
+                    && window::title(*id) == title
+                    && window::is_visible(*id)
+            })
+        });
+        Self { process, id }
+    }
+
+    fn tile(n: i32) -> Self {
+        let offset = n * 30;
+        Self::open(&format!("T{n}"), Rect::new(100 + offset, 100 + offset, 400, 300), &[])
+    }
+
+    fn frame(&self) -> Rect {
+        window::frame_rect(self.id).unwrap()
+    }
+
+    /// Closes it the way a user does.
+    fn close(mut self) {
+        window::close(self.id).unwrap();
+        wait_until("the window to close", || self.process.try_wait().unwrap().is_some());
+    }
+
+    /// Its application crashes.
+    fn kill(self) {}
+}
+
+impl Drop for Window {
+    fn drop(&mut self) {
+        let _ = self.process.kill();
+        let _ = self.process.wait();
+    }
+}
+
+struct Reka {
+    process: Child,
+    dir: PathBuf,
+    _alone: MutexGuard<'static, ()>,
+}
+
+impl Reka {
+    fn start(name: &str) -> Self {
+        Self::start_with(name, CONFIG)
+    }
+
+    fn start_with(name: &str, config: &str) -> Self {
+        let alone = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = std::env::temp_dir().join(format!("reka-e2e-{}-{name}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("config.toml"), config).unwrap();
+        let process = Self::command(env!("CARGO_BIN_EXE_reka"), &dir).spawn().unwrap();
+        let reka = Self { process, dir, _alone: alone };
+        wait_until("reka to answer", || reka.ctl(&["get", "version"]).status.success());
+        reka
+    }
+
+    fn command(exe: &str, dir: &Path) -> Command {
+        let mut command = Command::new(exe);
+        command
+            .env("LOCALAPPDATA", dir)
+            .env("REKA_CONFIG", dir.join("config.toml"))
+            .env("REKA_LOG", "debug");
+        command
+    }
+
+    fn ctl(&self, args: &[&str]) -> Output {
+        Self::command(env!("CARGO_BIN_EXE_rekactl"), &self.dir).args(args).output().unwrap()
+    }
+
+    fn run(&self, action: &str) {
+        let out = self.ctl(&action.split(' ').collect::<Vec<_>>());
+        assert!(out.status.success(), "{action}: {}", String::from_utf8_lossy(&out.stderr));
+    }
+
+    fn get(&self, topic: &str) -> Value {
+        let out = self.ctl(&["get", topic]);
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        serde_json::from_slice(&out.stdout).unwrap()
+    }
+
+    fn state(&self, w: &Window) -> Option<Value> {
+        let all = self.get("windows");
+        all.as_array().unwrap().iter().find(|s| s["id"] == w.id.0).cloned()
+    }
+
+    /// Where Reka wants the window. Minimized and unmanaged windows have no place.
+    fn rect(&self, w: &Window) -> Option<Rect> {
+        serde_json::from_value(self.state(w)?["rect"].clone()).unwrap()
+    }
+
+    fn monitor(&self) -> (Rect, Rect) {
+        let all = self.get("monitors");
+        let first = &all.as_array().unwrap()[0];
+        let rect = |key: &str| serde_json::from_value(first[key].clone()).unwrap();
+        (rect("bounds"), rect("work_area"))
+    }
+
+    fn workspace(&self) -> i64 {
+        let all = self.get("workspaces");
+        let focused = all.as_array().unwrap().iter().find(|w| w["focused"] == true);
+        focused.unwrap()["id"].as_i64().unwrap()
+    }
+
+    /// Waits until the window really is where Reka says it is.
+    fn wait_in_place(&self, w: &Window) -> Rect {
+        let mut last = (Rect::default(), None);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < deadline {
+            last = (w.frame(), self.rect(w));
+            if Some(last.0) == last.1 && self.on_screen(w) {
+                return last.0;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        panic!(
+            "{} is at {:?} instead of {:?}\n{}",
+            window::title(w.id),
+            last.0,
+            last.1,
+            self.log()
+        );
+    }
+
+    fn on_screen(&self, w: &Window) -> bool {
+        !window::is_cloaked(w.id) && w.frame().intersects(&self.monitor().0)
+    }
+
+    fn wait_hidden(&self, w: &Window) {
+        wait_until("the window to be hidden", || !self.on_screen(w));
+    }
+
+    fn wait_focus(&self, w: &Window) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while window::foreground() != Some(w.id) {
+            if Instant::now() > deadline {
+                panic!(
+                    "{:?} has the focus instead of {:?}\n{}",
+                    window::foreground().map(window::title),
+                    window::title(w.id),
+                    self.log()
+                );
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    fn log(&self) -> String {
+        std::fs::read_to_string(self.dir.join("reka").join("reka.log")).unwrap_or_default()
+    }
+
+    fn quit(mut self) {
+        self.run("quit");
+        wait_until("reka to exit", || self.process.try_wait().unwrap().is_some());
+        assert!(!self.dir.join("reka").join("session.json").exists());
+    }
+}
+
+impl Drop for Reka {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            eprintln!("----- reka.log -----\n{}", self.log());
+        }
+        let _ = self.process.kill();
+        let _ = self.process.wait();
+        // Let the watchdog finish before the next test.
+        std::thread::sleep(Duration::from_millis(300));
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+fn show(w: &Window, command: SHOW_WINDOW_CMD) {
+    // SAFETY: no pointers involved.
+    let _ = unsafe { ShowWindow(window::hwnd(w.id), command) };
+}
+
+/// Presses keys together, then releases them.
+fn press(keys: &[VIRTUAL_KEY]) {
+    let input = |key: &VIRTUAL_KEY, flags| INPUT {
+        r#type: INPUT_KEYBOARD,
+        Anonymous: INPUT_0 { ki: KEYBDINPUT { wVk: *key, dwFlags: flags, ..Default::default() } },
+    };
+    let down = keys.iter().map(|k| input(k, KEYBD_EVENT_FLAGS(0)));
+    let up = keys.iter().rev().map(|k| input(k, KEYEVENTF_KEYUP));
+    for event in down.chain(up) {
+        // SAFETY: the input is fully initialized and its size is given.
+        unsafe { SendInput(&[event], size_of::<INPUT>() as i32) };
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[test]
+fn tiles_scrolls_and_focuses() {
+    let reka = Reka::start("tiles");
+    let (_, work) = reka.monitor();
+    let width = (work.w - 3 * GAP) / 2;
+
+    let a = Window::tile(1);
+    let left = reka.wait_in_place(&a);
+    assert_eq!(left, Rect::new(work.x + GAP, work.y + GAP, width, work.h - 2 * GAP));
+    let b = Window::tile(2);
+    assert_eq!(reka.wait_in_place(&b).x, left.right() + GAP);
+    assert_eq!(reka.wait_in_place(&a), left);
+    reka.wait_focus(&b);
+
+    // A third column scrolls the first one away.
+    let c = Window::tile(3);
+    reka.wait_in_place(&c);
+    assert_eq!(reka.wait_in_place(&b), left);
+    reka.wait_hidden(&a);
+    reka.wait_focus(&c);
+
+    reka.run("focus-left");
+    reka.wait_focus(&b);
+    reka.run("focus-left");
+    reka.wait_focus(&a);
+    assert_eq!(reka.wait_in_place(&a), left);
+    reka.wait_hidden(&c);
+
+    // Closing a window moves the focus and closes the gap.
+    a.close();
+    reka.wait_focus(&b);
+    assert_eq!(reka.wait_in_place(&b), left);
+    reka.wait_in_place(&c);
+
+    // A crash is handled just the same.
+    let d = Window::tile(4);
+    reka.wait_in_place(&d);
+    d.kill();
+    reka.wait_focus(&b);
+    assert_eq!(reka.wait_in_place(&b), left);
+
+    // Same windows in the other layout.
+    reka.run("toggle-layout");
+    reka.wait_in_place(&b);
+    let right = reka.wait_in_place(&c);
+    assert_eq!(right.right(), work.right() - GAP);
+    reka.quit();
+}
+
+#[test]
+fn workspaces_hide_and_show() {
+    let reka = Reka::start("workspaces");
+    let a = Window::tile(1);
+    reka.wait_in_place(&a);
+    let b = Window::tile(2);
+    reka.wait_in_place(&b);
+    reka.wait_focus(&b);
+
+    reka.run("move-to-workspace-silent 2");
+    reka.wait_hidden(&b);
+    reka.wait_focus(&a);
+    reka.run("focus-workspace 2");
+    reka.wait_in_place(&b);
+    reka.wait_hidden(&a);
+    reka.wait_focus(&b);
+
+    // Nothing keeps the keyboard on an empty workspace.
+    reka.run("focus-workspace 3");
+    reka.wait_hidden(&b);
+    wait_until("the desktop to have the focus", || {
+        ![Some(a.id), Some(b.id)].contains(&window::foreground())
+    });
+
+    // Picking a hidden window, as the taskbar does, goes to its workspace.
+    assert!(window::focus(a.id));
+    wait_until("workspace 1", || reka.workspace() == 1);
+    reka.wait_in_place(&a);
+    reka.wait_focus(&a);
+
+    // Closing the last window of a workspace must not jump to another one, even
+    // though the system gives the focus to a hidden window.
+    reka.run("focus-workspace 2");
+    reka.wait_focus(&b);
+    reka.run("close-window");
+    wait_until("the window to close", || !window::exists(b.id));
+    stays("still on workspace 2", || reka.workspace() == 2);
+    assert!(!reka.on_screen(&a));
+    assert_ne!(window::foreground(), Some(a.id));
+    reka.quit();
+}
+
+#[test]
+fn keyboard() {
+    let reka = Reka::start("keyboard");
+    let a = Window::tile(1);
+    reka.wait_in_place(&a);
+    let b = Window::tile(2);
+    reka.wait_in_place(&b);
+    reka.wait_focus(&b);
+
+    press(&[VK_LWIN, VK_LEFT]);
+    reka.wait_focus(&a);
+    press(&[VK_LWIN, VK_RIGHT]);
+    reka.wait_focus(&b);
+    press(&[VK_LWIN, VK_SHIFT, VK_2]);
+    wait_until("workspace 2", || reka.workspace() == 2);
+    reka.wait_in_place(&b);
+    reka.wait_hidden(&a);
+    // The Start menu did not open when Super was released.
+    stays("the window keeps the focus", || window::foreground() == Some(b.id));
+
+    // Suspended bindings let everything through.
+    reka.run("focus-workspace 1");
+    reka.wait_focus(&a);
+    reka.run("toggle-binds");
+    press(&[VK_LSHIFT, VK_LEFT]);
+    stays("nothing happens", || reka.workspace() == 1);
+    reka.quit();
+}
+
+#[test]
+fn window_states() {
+    let reka = Reka::start("states");
+    let (bounds, work) = reka.monitor();
+    let a = Window::tile(1);
+    let tile = reka.wait_in_place(&a);
+
+    reka.run("toggle-fullscreen");
+    assert_eq!(reka.wait_in_place(&a), bounds);
+    reka.run("toggle-fullscreen");
+    assert_eq!(reka.wait_in_place(&a), tile);
+
+    // Maximized from its title bar, then restored.
+    window::maximize(a.id);
+    wait_until("maximized", || reka.state(&a).unwrap()["fullscreen"] == "maximized");
+    window::unmaximize(a.id);
+    wait_until("not maximized", || reka.state(&a).unwrap()["fullscreen"].is_null());
+    assert_eq!(reka.wait_in_place(&a), tile);
+
+    // Minimized, then restored.
+    let b = Window::tile(2);
+    reka.wait_in_place(&b);
+    show(&b, SW_MINIMIZE);
+    wait_until("minimized", || reka.state(&b).unwrap()["minimized"] == true);
+    show(&b, SW_RESTORE);
+    assert_eq!(reka.wait_in_place(&b).x, tile.right() + GAP);
+
+    // An application that moves itself goes back to its tile.
+    window::set_outer_rect(b.id, Rect::new(5, 5, 300, 300)).unwrap();
+    std::thread::sleep(Duration::from_millis(50));
+    assert_eq!(reka.wait_in_place(&b).x, tile.right() + GAP);
+
+    // Floating windows keep their position, and dialogs do not disturb tiles.
+    let f = Window::open("F1", Rect::new(60, 70, 320, 240), &["fixed"]);
+    let before = f.frame();
+    assert_eq!(reka.wait_in_place(&f), before);
+    stays("the floating window does not move", || f.frame() == before);
+    window::move_outer_to(f.id, reka_core::Point { x: 200, y: 180 }).unwrap();
+    wait_until("the new position to be known", || {
+        let rect = reka.rect(&f);
+        rect == Some(f.frame()) && rect != Some(before)
+    });
+
+    // Large minimum sizes push the neighbors instead of overlapping them.
+    let wide = work.w * 3 / 4;
+    let c = Window::open("T3", Rect::new(0, 0, wide, 300), &[&format!("min={wide}")]);
+    let frame = reka.wait_in_place(&c);
+    assert!(frame.w > work.w / 2, "{frame:?}");
+    reka.quit();
+}
+
+#[test]
+fn everything_returns_to_its_place() {
+    let a = Window::tile(1);
+    let b = Window::tile(2);
+    let m = Window::open("T3", Rect::new(50, 60, 500, 400), &["maximized"]);
+    let (rect_a, rect_b) = (a.frame(), b.frame());
+    let in_place = || {
+        [&a, &b, &m].iter().all(|w| !window::is_cloaked(w.id))
+            && a.frame() == rect_a
+            && b.frame() == rect_b
+            && window::is_maximized(m.id)
+    };
+
+    // Clean exit.
+    let reka = Reka::start("quit");
+    for w in [&a, &b, &m] {
+        wait_until("adoption", || reka.state(w).is_some());
+    }
+    reka.run("focus-workspace 5");
+    for w in [&a, &b, &m] {
+        reka.wait_hidden(w);
+    }
+    reka.quit();
+    wait_until("everything restored after quitting", in_place);
+
+    // Killed without warning.
+    let mut reka = Reka::start("kill");
+    reka.run("focus-workspace 5");
+    for w in [&a, &b, &m] {
+        reka.wait_hidden(w);
+    }
+    reka.process.kill().unwrap();
+    reka.process.wait().unwrap();
+    wait_until("everything restored after a crash", in_place);
+}
+
+#[test]
+fn configuration_is_reloaded() {
+    let reka = Reka::start("reload");
+    let (_, work) = reka.monitor();
+    let a = Window::tile(1);
+    assert_eq!(reka.wait_in_place(&a).x, work.x + GAP);
+
+    let path = reka.dir.join("config.toml");
+    std::fs::write(&path, CONFIG.replace("gaps-outer = 10", "gaps-outer = 40")).unwrap();
+    wait_until("the new gaps", || reka.rect(&a).is_some_and(|r| r.x == work.x + 40));
+    reka.wait_in_place(&a);
+
+    let checked = |text: &str| {
+        let other = reka.dir.join("other.toml");
+        std::fs::write(&other, text).unwrap();
+        reka.ctl(&["check", other.to_str().unwrap()])
+    };
+    assert!(checked(CONFIG).status.success());
+    let bad = checked("[layout]\ngaps-iner = 3");
+    assert!(!bad.status.success());
+    assert!(String::from_utf8_lossy(&bad.stderr).contains("gaps-iner"));
+    assert!(!reka.ctl(&["no-such-action"]).status.success());
+    reka.quit();
+}
+
+#[test]
+fn a_frozen_application_does_not_freeze_the_rest() {
+    let reka = Reka::start("frozen");
+    let a = Window::tile(1);
+    reka.wait_in_place(&a);
+    let b = Window::tile(2);
+    reka.wait_in_place(&b);
+    let frozen = Suspended::new(&b);
+    let start = Instant::now();
+    for _ in 0..5 {
+        reka.run("focus-workspace 2");
+        reka.run("focus-workspace 1");
+    }
+    reka.run("focus-left");
+    reka.wait_focus(&a);
+    assert!(start.elapsed() < Duration::from_secs(5), "{:?}", start.elapsed());
+    drop(frozen);
+    reka.wait_in_place(&a);
+    reka.wait_in_place(&b);
+    reka.quit();
+}
+
+/// Suspends the thread of a window, which then looks hung.
+struct Suspended(windows::Win32::Foundation::HANDLE);
+
+impl Suspended {
+    fn new(w: &Window) -> Self {
+        use windows::Win32::System::Threading::*;
+        // SAFETY: the handle is valid from here until it is closed on drop.
+        unsafe {
+            let thread = GetWindowThreadProcessId(window::hwnd(w.id), None);
+            let handle = OpenThread(THREAD_SUSPEND_RESUME, false, thread).unwrap();
+            assert_ne!(SuspendThread(handle), u32::MAX);
+            Self(handle)
+        }
+    }
+}
+
+impl Drop for Suspended {
+    fn drop(&mut self) {
+        // SAFETY: the handle is still open, and never used again.
+        unsafe {
+            windows::Win32::System::Threading::ResumeThread(self.0);
+            let _ = windows::Win32::Foundation::CloseHandle(self.0);
+        }
+    }
+}
+
+#[test]
+fn classification() {
+    let _alone = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let rect = Rect::new(100, 100, 400, 300);
+    for (options, expected) in [
+        (&[][..], Class::Tile),
+        (&["fixed"][..], Class::Float),
+        (&["popup"][..], Class::Float),
+        (&["tool"][..], Class::Unlikely),
+    ] {
+        let w = Window::open("X", rect, options);
+        assert_eq!(window::classify(w.id), expected, "{options:?}");
+        assert_eq!(window::exe_name(w.id), "testwin.exe");
+        assert_eq!(window::class_name(w.id), "RekaTestWindow");
+    }
+    let hidden = Window::open("X", rect, &[]);
+    show(&hidden, SW_HIDE);
+    wait_until("hidden", || window::classify(hidden.id) == Class::Never);
+    // The desktop is not a window to manage.
+    // SAFETY: the class name is null-terminated.
+    let progman = unsafe { FindWindowW(&HSTRING::from("Progman"), None) };
+    if let Ok(progman) = progman {
+        assert_eq!(window::classify(window::id(progman)), Class::Never);
+    }
+}

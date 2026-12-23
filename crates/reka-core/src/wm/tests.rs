@@ -1,0 +1,624 @@
+use proptest::prelude::*;
+
+use super::*;
+
+const LEFT: Rect = Rect::new(0, 0, 1000, 600);
+const RIGHT: Rect = Rect::new(1000, 0, 1000, 600);
+
+fn monitor(id: &str, bounds: Rect) -> MonitorInfo {
+    MonitorInfo {
+        id: id.into(),
+        bounds,
+        work: Rect { h: bounds.h - 40, ..bounds },
+        scale: 1.0,
+        primary: id == "A",
+    }
+}
+
+fn two_monitors() -> Vec<MonitorInfo> {
+    vec![monitor("A", LEFT), monitor("B", RIGHT)]
+}
+
+fn options() -> LayoutOptions {
+    LayoutOptions { gaps_inner: 10, gaps_outer: 10, ..LayoutOptions::default() }
+}
+
+fn wm(monitors: Vec<MonitorInfo>) -> Wm {
+    Wm::new(options(), monitors).unwrap()
+}
+
+fn single() -> Wm {
+    wm(vec![monitor("A", LEFT)])
+}
+
+fn id(n: i64) -> WindowId {
+    WindowId(n)
+}
+
+fn new_window(n: i64) -> NewWindow {
+    NewWindow {
+        id: id(n),
+        rect: Rect::new(50, 50, 300, 200),
+        min_size: Size { w: 1, h: 1 },
+        floating: false,
+        target: Target::Focused,
+        share: None,
+        focus: true,
+    }
+}
+
+fn open(wm: &mut Wm, n: i64) {
+    wm.add_window(new_window(n));
+}
+
+fn open_floating(wm: &mut Wm, n: i64) {
+    wm.add_window(NewWindow { floating: true, ..new_window(n) });
+}
+
+fn run(wm: &mut Wm, actions: &str) {
+    for action in actions.split(", ") {
+        assert!(wm.run(&action.parse().unwrap()), "{action}");
+        check(wm);
+    }
+}
+
+fn place(wm: &mut Wm, n: i64) -> Placement {
+    wm.arrange().into_iter().find(|p| p.id == id(n)).unwrap()
+}
+
+fn visible(wm: &mut Wm) -> Vec<i64> {
+    let mut v: Vec<i64> = wm
+        .arrange()
+        .into_iter()
+        .filter(|p| p.visibility == Visibility::Visible)
+        .map(|p| p.id.0)
+        .collect();
+    v.sort_unstable();
+    v
+}
+
+fn workspace_of(wm: &Wm, n: i64) -> u8 {
+    wm.windows[&id(n)].workspace
+}
+
+/// Everything that must hold after any sequence of operations.
+fn check(wm: &mut Wm) {
+    assert!(!wm.monitors.is_empty());
+    assert!(wm.focused_monitor < wm.monitors.len());
+
+    // Each monitor shows a distinct workspace that belongs to it.
+    for (i, m) in wm.monitors.iter().enumerate() {
+        assert_eq!(wm.workspaces[&m.active].monitor, m.info.id);
+        assert!(wm.monitors[i + 1..].iter().all(|o| o.active != m.active));
+    }
+
+    let mut listed = Vec::new();
+    for (n, ws) in &wm.workspaces {
+        assert!(wm.monitor(&ws.monitor).is_some(), "workspace {n} on a missing monitor");
+        assert!(wm.has_windows(*n) || wm.monitors.iter().any(|m| m.active == *n));
+        let tiles = ws.tiling.windows();
+        for w in &tiles {
+            assert!(!wm.windows[w].floating && !wm.windows[w].minimized);
+        }
+        for w in &ws.floating {
+            assert!(wm.windows[w].floating && !wm.windows[w].minimized);
+        }
+        let all: Vec<WindowId> = tiles.iter().chain(&ws.floating).copied().collect();
+        for w in &all {
+            assert_eq!(wm.windows[w].workspace, *n);
+        }
+        // Focus exists exactly when there is something to focus, and is coherent.
+        match ws.focus {
+            None => assert!(all.is_empty(), "workspace {n} lost its focus"),
+            Some(f) => {
+                assert!(all.contains(&f));
+                if tiles.contains(&f) {
+                    assert_eq!(ws.tiling.focused(), Some(f));
+                }
+            }
+        }
+        assert_eq!(ws.tiling.focused().is_some(), !tiles.is_empty());
+        // A fullscreen window never hides the focused one.
+        for w in &all {
+            assert!(wm.windows[w].fullscreen != Some(Fullscreen::Managed) || ws.focus == Some(*w));
+        }
+        listed.extend(all);
+    }
+
+    // Every window is listed exactly once, unless minimized.
+    listed.sort_unstable();
+    let expected: Vec<WindowId> =
+        wm.windows.iter().filter(|(_, w)| !w.minimized).map(|(id, _)| *id).collect();
+    assert_eq!(listed, expected);
+    for w in wm.windows.values() {
+        assert!(wm.workspaces.contains_key(&w.workspace));
+    }
+
+    let placements = wm.arrange();
+    assert_eq!(placements, wm.arrange(), "arrange must be idempotent");
+    assert_eq!(placements.len(), expected.len());
+    let bounds: Vec<Rect> = wm.monitor_bounds().collect();
+    for p in &placements {
+        assert!(p.rect.w > 0 && p.rect.h > 0);
+        let home = wm.bounds_for(p.id).unwrap();
+        if p.visibility == Visibility::Visible && !p.floating && !p.self_placed() {
+            // Tiles never leak onto another monitor.
+            assert!(p.rect.intersects(&home));
+            assert!(bounds.iter().all(|b| *b == home || !b.intersects(&p.rect)));
+        }
+    }
+    // The focused window can always be seen, entirely when it is a tile.
+    if let Some(f) = wm.focused_window() {
+        let p = placements.iter().find(|p| p.id == f).unwrap();
+        assert_eq!(p.visibility, Visibility::Visible);
+        assert!(p.floating || p.self_placed() || wm.bounds_for(f).unwrap().contains_rect(&p.rect));
+    }
+    // Tiles of a workspace never overlap, as long as they have a sane size.
+    for (i, a) in placements.iter().enumerate() {
+        for b in &placements[i + 1..] {
+            let tiled = |p: &Placement| !p.floating && p.fullscreen.is_none();
+            let sane = |p: &Placement| p.rect.w > 5 && p.rect.h > 5;
+            if tiled(a)
+                && tiled(b)
+                && sane(a)
+                && sane(b)
+                && wm.windows[&a.id].workspace == wm.windows[&b.id].workspace
+            {
+                assert!(!a.rect.intersects(&b.rect), "{a:?} overlaps {b:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn needs_a_monitor() {
+    assert!(Wm::new(options(), vec![]).is_none());
+    assert!(Wm::new(options(), vec![monitor("A", Rect::new(0, 0, 0, 0))]).is_none());
+}
+
+#[test]
+fn opening_and_closing() {
+    let mut wm = single();
+    assert_eq!(wm.focused_window(), None);
+    for n in 1..=3 {
+        open(&mut wm, n);
+        assert_eq!(wm.focused_window(), Some(id(n)));
+        check(&mut wm);
+    }
+    assert_eq!(visible(&mut wm), [2, 3]);
+    assert_eq!(place(&mut wm, 1).visibility, Visibility::Scrolled);
+    wm.remove_window(id(3));
+    check(&mut wm);
+    assert_eq!(wm.focused_window(), Some(id(2)));
+    assert_eq!(visible(&mut wm), [1, 2]);
+    // Unknown and duplicate windows are ignored.
+    wm.remove_window(id(42));
+    open(&mut wm, 1);
+    assert_eq!(wm.focused_window(), Some(id(2)));
+    check(&mut wm);
+}
+
+#[test]
+fn background_windows_do_not_steal_focus() {
+    let mut wm = single();
+    open(&mut wm, 1);
+    wm.add_window(NewWindow { focus: false, ..new_window(2) });
+    check(&mut wm);
+    assert_eq!(wm.focused_window(), Some(id(1)));
+    // On another workspace, they do not switch to it either.
+    wm.add_window(NewWindow { focus: false, target: Target::Workspace(4), ..new_window(3) });
+    check(&mut wm);
+    assert_eq!((wm.focused_workspace(), workspace_of(&wm, 3)), (1, 4));
+    wm.add_window(NewWindow { target: Target::Workspace(4), ..new_window(4) });
+    check(&mut wm);
+    assert_eq!(wm.focused_workspace(), 4);
+}
+
+#[test]
+fn workspaces_switch_and_vanish_when_empty() {
+    let mut wm = single();
+    open(&mut wm, 1);
+    run(&mut wm, "focus-workspace 5");
+    assert_eq!((wm.focused_window(), visible(&mut wm)), (None, vec![]));
+    assert_eq!(place(&mut wm, 1).visibility, Visibility::Inactive);
+    run(&mut wm, "focus-workspace-last");
+    assert_eq!(wm.focused_workspace(), 1);
+    assert_eq!(wm.workspaces.keys().copied().collect::<Vec<_>>(), [1]);
+    run(&mut wm, "focus-workspace-last");
+    assert_eq!(wm.focused_workspace(), 5);
+}
+
+#[test]
+fn stepping_through_workspaces() {
+    let mut wm = single();
+    open(&mut wm, 1);
+    run(&mut wm, "focus-workspace 4");
+    open(&mut wm, 2);
+    run(&mut wm, "focus-workspace-prev");
+    assert_eq!(wm.focused_workspace(), 1);
+    run(&mut wm, "focus-workspace-prev");
+    assert_eq!(wm.focused_workspace(), 1);
+    run(&mut wm, "focus-workspace-next, focus-workspace-next");
+    assert_eq!(wm.focused_workspace(), 5);
+    // An empty workspace is already the end of the list.
+    run(&mut wm, "focus-workspace-next");
+    assert_eq!(wm.focused_workspace(), 5);
+}
+
+#[test]
+fn moving_windows_between_workspaces() {
+    let mut wm = single();
+    open(&mut wm, 1);
+    open(&mut wm, 2);
+    run(&mut wm, "move-to-workspace-silent 3");
+    assert_eq!((wm.focused_workspace(), wm.focused_window()), (1, Some(id(1))));
+    assert_eq!(workspace_of(&wm, 2), 3);
+    run(&mut wm, "move-to-workspace 3");
+    assert_eq!((wm.focused_workspace(), wm.focused_window()), (3, Some(id(1))));
+    // Same workspace, or nothing to move: no-op.
+    run(&mut wm, "move-to-workspace 3, focus-workspace 7, move-to-workspace 8");
+    assert_eq!(wm.focused_workspace(), 7);
+}
+
+#[test]
+fn focusing_a_hidden_window_shows_its_workspace() {
+    let mut wm = single();
+    open(&mut wm, 1);
+    run(&mut wm, "focus-workspace 2");
+    open(&mut wm, 2);
+    wm.focus(id(1));
+    check(&mut wm);
+    assert_eq!((wm.focused_workspace(), visible(&mut wm)), (1, vec![1]));
+}
+
+#[test]
+fn edges_lead_to_the_next_monitor() {
+    let mut wm = wm(two_monitors());
+    open(&mut wm, 1);
+    run(&mut wm, "focus-right");
+    assert_eq!(wm.focused_workspace(), 2);
+    open(&mut wm, 2);
+    run(&mut wm, "focus-right");
+    assert_eq!(wm.focused_window(), Some(id(2)));
+    run(&mut wm, "focus-left");
+    assert_eq!(wm.focused_window(), Some(id(1)));
+    run(&mut wm, "move-right");
+    assert_eq!(workspace_of(&wm, 1), 2);
+    assert_eq!(wm.focused_window(), Some(id(1)));
+    assert!(place(&mut wm, 1).rect.x >= 1000);
+}
+
+#[test]
+fn scrolled_columns_never_leak_onto_the_next_monitor() {
+    let mut wm = wm(two_monitors());
+    for n in 1..=3 {
+        open(&mut wm, n);
+    }
+    run(&mut wm, "focus-left, focus-left");
+    // Columns 1 and 2 fill monitor A; 3 would start on B, so it is hidden.
+    assert_eq!(visible(&mut wm), [1, 2]);
+    // A partially visible column is hidden on the side of another monitor only.
+    run(&mut wm, "resize-width +20%");
+    assert_eq!(visible(&mut wm), [1]);
+    let mut wm = single();
+    open(&mut wm, 1);
+    open(&mut wm, 2);
+    run(&mut wm, "focus-left, resize-width +20%");
+    assert_eq!(visible(&mut wm), [1, 2]);
+}
+
+#[test]
+fn focusing_a_workspace_goes_to_its_monitor() {
+    let mut wm = wm(two_monitors());
+    assert_eq!(wm.focused_workspace(), 1);
+    run(&mut wm, "focus-workspace 2");
+    assert_eq!(wm.focused_monitor, 1);
+    run(&mut wm, "focus-workspace 3");
+    assert_eq!(wm.workspaces[&3].monitor, "B");
+    open(&mut wm, 1);
+    run(&mut wm, "move-workspace-to-monitor-left");
+    assert_eq!((wm.workspaces[&3].monitor.as_str(), wm.focused_monitor), ("A", 0));
+}
+
+#[test]
+fn unplugging_and_replugging_a_monitor() {
+    let mut wm = wm(two_monitors());
+    open(&mut wm, 1);
+    run(&mut wm, "focus-monitor-right");
+    open(&mut wm, 2);
+    open_floating(&mut wm, 3);
+    wm.float_moved(id(3), Rect::new(1500, 100, 300, 200));
+    check(&mut wm);
+
+    assert!(wm.set_monitors(vec![monitor("A", LEFT)]));
+    check(&mut wm);
+    assert_eq!(wm.workspaces[&2].monitor, "A");
+    assert_eq!(place(&mut wm, 3).rect, Rect::new(500, 100, 300, 200));
+    assert_eq!(wm.focused_workspace(), 1);
+
+    assert!(wm.set_monitors(two_monitors()));
+    check(&mut wm);
+    assert_eq!(wm.workspaces[&2].monitor, "B");
+    assert_eq!(visible(&mut wm), [1, 2, 3]);
+    assert_eq!(place(&mut wm, 3).rect, Rect::new(1500, 100, 300, 200));
+
+    // Screens asleep: nothing changes.
+    assert!(!wm.set_monitors(vec![]));
+    check(&mut wm);
+    assert_eq!(visible(&mut wm), [1, 2, 3]);
+}
+
+#[test]
+fn floating() {
+    let mut wm = single();
+    open(&mut wm, 1);
+    open(&mut wm, 2);
+    run(&mut wm, "toggle-floating");
+    assert_eq!(place(&mut wm, 2).rect, Rect::new(50, 50, 300, 200));
+    assert_eq!(place(&mut wm, 1).rect.w, 485);
+    run(&mut wm, "move-right, resize-width +10%, switch-focus-floating");
+    assert_eq!(place(&mut wm, 2).rect, Rect::new(50, 50, 400, 200));
+    assert_eq!(wm.focused_window(), Some(id(1)));
+    run(&mut wm, "switch-focus-floating, toggle-floating");
+    assert!(!wm.is_floating(id(2)));
+    assert_eq!(wm.focused_window(), Some(id(2)));
+}
+
+#[test]
+fn closing_a_dialog_returns_to_its_window() {
+    let mut wm = single();
+    open(&mut wm, 1);
+    open(&mut wm, 2);
+    open(&mut wm, 3);
+    wm.focus(id(1));
+    open_floating(&mut wm, 4);
+    wm.remove_window(id(4));
+    check(&mut wm);
+    assert_eq!(wm.focused_window(), Some(id(1)));
+}
+
+#[test]
+fn floating_windows_change_workspace_across_monitors() {
+    let mut wm = wm(two_monitors());
+    open_floating(&mut wm, 1);
+    wm.float_moved(id(1), Rect::new(900, 100, 300, 200));
+    check(&mut wm);
+    assert_eq!((workspace_of(&wm, 1), wm.focused_workspace()), (2, 2));
+}
+
+#[test]
+fn minimizing() {
+    let mut wm = single();
+    open(&mut wm, 1);
+    open(&mut wm, 2);
+    run(&mut wm, "resize-width +10%");
+    wm.minimize(id(2));
+    check(&mut wm);
+    assert_eq!(wm.focused_window(), Some(id(1)));
+    // Restored from another workspace: it comes back where it was.
+    run(&mut wm, "focus-workspace 2");
+    wm.unminimize(id(2));
+    check(&mut wm);
+    assert_eq!(wm.focused_workspace(), 2);
+    wm.focus(id(2));
+    check(&mut wm);
+    assert_eq!((wm.focused_workspace(), visible(&mut wm)), (1, vec![1, 2]));
+    assert_eq!(place(&mut wm, 2).rect.w, 584);
+}
+
+#[test]
+fn a_workspace_with_only_minimized_windows_survives() {
+    let mut wm = single();
+    open(&mut wm, 1);
+    wm.minimize(id(1));
+    run(&mut wm, "focus-workspace 2, focus-workspace 1");
+    assert_eq!(wm.focused_window(), None);
+    wm.focus(id(1)); // Still minimized: ignored.
+    assert_eq!(wm.focused_window(), None);
+    check(&mut wm);
+}
+
+#[test]
+fn fullscreen() {
+    let mut wm = single();
+    open(&mut wm, 1);
+    open(&mut wm, 2);
+    run(&mut wm, "toggle-fullscreen");
+    assert_eq!(place(&mut wm, 2).rect, LEFT);
+    run(&mut wm, "focus-left");
+    assert_eq!(wm.fullscreen(id(2)), None);
+    // A fullscreen application keeps its state when something else is focused.
+    wm.set_self_fullscreen(id(1), Some(Fullscreen::App));
+    run(&mut wm, "toggle-fullscreen, focus-right");
+    assert_eq!(wm.fullscreen(id(1)), Some(Fullscreen::App));
+    // A maximized one goes back to its tile.
+    wm.set_self_fullscreen(id(2), Some(Fullscreen::Maximized));
+    assert!(place(&mut wm, 2).self_placed());
+    run(&mut wm, "focus-left");
+    assert_eq!(wm.fullscreen(id(2)), None);
+}
+
+#[test]
+fn restoring_a_window_reveals_it_under_a_fullscreen_one() {
+    let mut wm = single();
+    open(&mut wm, 1);
+    wm.minimize(id(1));
+    open(&mut wm, 2);
+    run(&mut wm, "toggle-fullscreen");
+    wm.unminimize(id(1));
+    check(&mut wm);
+    assert_eq!(wm.fullscreen(id(2)), None);
+}
+
+#[test]
+fn switching_layout_keeps_windows_and_focus() {
+    let mut wm = single();
+    for n in 1..=4 {
+        open(&mut wm, n);
+    }
+    wm.focus(id(2));
+    run(&mut wm, "toggle-layout");
+    assert_eq!((visible(&mut wm), wm.focused_window()), (vec![1, 2, 3, 4], Some(id(2))));
+    run(&mut wm, "toggle-split, resize-width +5%, set-layout scrolling");
+    assert_eq!(wm.focused_window(), Some(id(2)));
+    assert_eq!(wm.workspaces[&1].tiling.windows(), [id(1), id(2), id(3), id(4)]);
+}
+
+#[test]
+fn dragging() {
+    let mut wm = wm(two_monitors());
+    open(&mut wm, 1);
+    open(&mut wm, 2);
+    let before = place(&mut wm, 2).rect;
+    let moved = |x, y| Rect { x, y, ..before };
+
+    // Dropped on itself: snaps back.
+    let here = before.center();
+    wm.drag_end(id(2), before, moved(before.x + 20, 30), here);
+    assert_eq!(place(&mut wm, 2).rect, before);
+
+    // Dropped on the left part of 1: goes before it.
+    wm.drag_end(id(2), before, moved(5, 40), Point { x: 20, y: 280 });
+    check(&mut wm);
+    assert_eq!(wm.workspaces[&1].tiling.windows(), [id(2), id(1)]);
+
+    // Dropped on the other monitor.
+    let before = place(&mut wm, 2).rect;
+    wm.drag_end(id(2), before, moved(1500, 40), Point { x: 1600, y: 60 });
+    check(&mut wm);
+    assert_eq!((workspace_of(&wm, 2), wm.focused_window()), (2, Some(id(2))));
+
+    // Right edge dragged: that is a resize.
+    let before = place(&mut wm, 1).rect;
+    wm.drag_end(id(1), before, Rect { w: 600, ..before }, Point { x: 610, y: 100 });
+    check(&mut wm);
+    assert_eq!(place(&mut wm, 1).rect.w, 600);
+}
+
+#[test]
+fn work_area_changes_reflow() {
+    let mut wm = single();
+    open(&mut wm, 1);
+    let mut info = monitor("A", LEFT);
+    info.work.h = 500;
+    info.scale = 2.0;
+    assert!(wm.set_monitors(vec![info]));
+    check(&mut wm);
+    // Gaps follow the DPI scale.
+    assert_eq!(place(&mut wm, 1).rect, Rect::new(20, 20, 470, 460));
+}
+
+#[test]
+fn snapshot_describes_the_state() {
+    let mut wm = wm(two_monitors());
+    open(&mut wm, 1);
+    open_floating(&mut wm, 2);
+    let s = wm.snapshot();
+    assert_eq!(s.monitors.len(), 2);
+    assert_eq!(s.workspaces[0].windows, [id(1), id(2)]);
+    assert_eq!(s.windows.iter().filter(|w| w.focused).count(), 1);
+    assert!(s.windows.iter().all(|w| w.visible && w.rect.is_some()));
+}
+
+#[derive(Clone, Debug)]
+enum Op {
+    Open { id: i64, floating: bool, focus: bool, workspace: Option<u8>, min: i32 },
+    Close(i64),
+    Focus(i64),
+    Minimize(i64),
+    Unminimize(i64),
+    SelfFullscreen(i64, Option<bool>),
+    Drag { id: i64, dx: i32, dy: i32, dw: i32, x: i32, y: i32 },
+    Monitors(u8),
+    Act(Action),
+}
+
+fn action() -> impl Strategy<Value = Action> {
+    let simple: Vec<Action> =
+        crate::action::catalog().filter_map(|(name, _)| name.parse().ok()).collect();
+    prop_oneof![
+        6 => prop::sample::select(simple),
+        2 => (1u8..6).prop_map(Action::FocusWorkspace),
+        2 => (1u8..6).prop_map(Action::MoveToWorkspace),
+        1 => (1u8..6).prop_map(Action::MoveToWorkspaceSilent),
+        1 => (-0.5..0.5f64).prop_map(Action::ResizeWidth),
+        1 => (-0.5..0.5f64).prop_map(Action::ResizeHeight),
+    ]
+}
+
+fn op() -> impl Strategy<Value = Op> {
+    let id = 0i64..12;
+    prop_oneof![
+        5 => (id.clone(), any::<bool>(), any::<bool>(), prop::option::weighted(0.2, 1u8..6), 1i32..1500)
+            .prop_map(|(id, floating, focus, workspace, min)| Op::Open { id, floating, focus, workspace, min }),
+        2 => id.clone().prop_map(Op::Close),
+        2 => id.clone().prop_map(Op::Focus),
+        1 => id.clone().prop_map(Op::Minimize),
+        1 => id.clone().prop_map(Op::Unminimize),
+        1 => (id.clone(), any::<Option<bool>>()).prop_map(|(id, s)| Op::SelfFullscreen(id, s)),
+        2 => (id, -900i32..900, -500i32..500, prop_oneof![Just(0), -300i32..300], -100i32..2200, -100i32..800)
+            .prop_map(|(id, dx, dy, dw, x, y)| Op::Drag { id, dx, dy, dw, x, y }),
+        1 => (0u8..8).prop_map(Op::Monitors),
+        10 => action().prop_map(Op::Act),
+    ]
+}
+
+/// `PROPTEST_CASES` sets the number of cases for longer runs.
+fn fuzz_config() -> ProptestConfig {
+    let mut config = ProptestConfig::default();
+    if std::env::var_os("PROPTEST_CASES").is_none() {
+        config.cases = 1000;
+    }
+    config
+}
+
+proptest! {
+    #![proptest_config(fuzz_config())]
+
+    #[test]
+    fn invariants_hold_after_anything(ops in prop::collection::vec(op(), 1..60)) {
+        let all = [
+            monitor("A", LEFT),
+            monitor("B", RIGHT),
+            MonitorInfo { scale: 1.5, ..monitor("C", Rect::new(200, -900, 1600, 900)) },
+        ];
+        let mut wm = wm(all.to_vec());
+        for op in ops {
+            match op {
+                Op::Open { id: n, floating, focus, workspace, min } => wm.add_window(NewWindow {
+                    floating,
+                    focus,
+                    target: workspace.map_or(Target::Focused, Target::Workspace),
+                    min_size: Size { w: min, h: min / 2 },
+                    ..new_window(n)
+                }),
+                Op::Close(n) => wm.remove_window(id(n)),
+                Op::Focus(n) => wm.focus(id(n)),
+                Op::Minimize(n) => wm.minimize(id(n)),
+                Op::Unminimize(n) => wm.unminimize(id(n)),
+                Op::SelfFullscreen(n, state) => wm.set_self_fullscreen(id(n), state.map(|app| {
+                    if app { Fullscreen::App } else { Fullscreen::Maximized }
+                })),
+                Op::Drag { id: n, dx, dy, dw, x, y } => {
+                    if let Some(p) = wm.arrange().into_iter().find(|p| p.id == id(n)) {
+                        let r = p.rect;
+                        if p.visibility == Visibility::Visible {
+                            let after = Rect::new(r.x + dx, r.y + dy, (r.w + dw).max(1), r.h);
+                            if p.floating {
+                                wm.float_moved(p.id, after);
+                            } else {
+                                wm.drag_end(p.id, r, after, Point { x, y });
+                            }
+                        }
+                    }
+                }
+                Op::Monitors(mask) => {
+                    let some = (0..3).filter(|i| mask & (1 << i) != 0).map(|i| all[i].clone());
+                    wm.set_monitors(some.collect());
+                }
+                Op::Act(action) => { wm.run(&action); }
+            }
+            check(&mut wm);
+        }
+    }
+}

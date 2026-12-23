@@ -1,0 +1,109 @@
+# Reka
+
+Un gestionnaire de fenêtres en tuiles pour Windows 10 et 11, dans l'esprit de
+[niri](https://github.com/YaLTeR/niri) et [Hyprland](https://hypr.land).
+
+- **Deux dispositions**, interchangeables à chaud sur chaque workspace :
+  - `scrolling`, comme niri : des colonnes sur une bande horizontale infinie. Ouvrir
+    une fenêtre ne redimensionne jamais les autres, la vue défile.
+  - `dwindle`, comme Hyprland : chaque fenêtre coupe la précédente en deux.
+- **Workspaces** numérotés et dynamiques, répartis sur les écrans. Débrancher un écran
+  déplace les siens, le rebrancher les lui rend.
+- **Clavier d'abord**, avec la touche Windows. Fonctionne en AZERTY.
+- **Souris** : glisser une fenêtre la réinsère où on la lâche, tirer un bord
+  redimensionne la colonne ou la découpe. Focus au survol en option.
+- **Animations**, bordure colorée, règles par application, configuration rechargée à
+  chaque sauvegarde, pilotage en ligne de commande avec sortie JSON.
+- **Aucune fenêtre perdue** : en quittant, tout reprend sa place d'origine. Même si Reka
+  plante ou est tué, un processus de garde s'en charge.
+
+## Installation
+
+Avec [Rust](https://rustup.rs) installé :
+
+```powershell
+cargo build --release
+```
+
+`reka.exe` et `rekactl.exe` se trouvent dans `target\release`. Gardez-les dans le même
+dossier. La CI produit aussi les deux exécutables à chaque commit (artefact
+`reka-windows-x64`).
+
+```powershell
+rekactl start          # lance Reka
+rekactl autostart on   # le lance à chaque ouverture de session
+```
+
+**Pour quitter : `Win+Maj+E`**, ou `rekactl quit`.
+
+## Raccourcis par défaut
+
+| Touches | Action |
+| --- | --- |
+| `Win+Entrée` | ouvrir Windows Terminal |
+| `Win+Q` | fermer la fenêtre |
+| `Win+flèches` | changer de fenêtre, ou d'écran au bord |
+| `Win+Maj+flèches` | déplacer la fenêtre |
+| `Win+Ctrl+flèches` | redimensionner |
+| `Win+Maj+Début` / `Fin` | empiler dans la colonne voisine, ou en sortir |
+| `Win+C` | largeur suivante : ⅓, ½, ⅔ |
+| `Win+F` / `Win+Maj+F` | colonne en pleine largeur / plein écran |
+| `Win+T` | fenêtre flottante ou en tuile |
+| `Win+Maj+T` | passer des tuiles aux fenêtres flottantes |
+| `Win+Y` | changer de disposition |
+| `Win+J` | changer le sens de la découpe (`dwindle`) |
+| `Win+1` … `Win+0` | aller au workspace 1 … 10 |
+| `Win+Maj+1` … | y envoyer la fenêtre |
+| `Win+Page suivante` / `précédente` | workspace suivant / précédent |
+| `Win+Retour arrière` | dernier workspace visité |
+| `Win+Ctrl+Maj+flèches` | envoyer la fenêtre sur un autre écran |
+| `Win+Échap` | suspendre les raccourcis (jeux), refaire pour les réactiver |
+
+Les raccourcis Windows les plus utiles sont laissés libres : `Win+E`, `R`, `V`, `D`, `I`,
+`S`, `X`, `L`, `Tab`, `Espace`, `Maj+S`…
+
+## Configuration
+
+`%USERPROFILE%\.config\reka\config.toml`, créé et commenté au premier lancement
+([contenu](config/default.toml)). En cas d'erreur, Reka l'affiche et garde la
+configuration précédente.
+
+```powershell
+rekactl check            # vérifie le fichier
+rekactl actions          # liste les actions utilisables
+rekactl get windows      # titre, exécutable et classe de chaque fenêtre, pour les règles
+rekactl focus-workspace 3
+```
+
+## Limites
+
+Windows ne permet pas de remplacer son compositeur (DWM), au contraire de Linux avec
+Wayland. Reka déplace les fenêtres, il ne les dessine pas. En conséquence :
+
+- Pas de flou, d'ombres ni d'arrondis personnalisés. Le contour coloré est celui de
+  Windows 11 : un pixel, et rien sur Windows 10.
+- Les déplacements sont animés, pas les redimensionnements.
+- Avec plusieurs écrans, une colonne qui dépasserait sur l'écran voisin est masquée au
+  lieu d'être coupée.
+- Une application lancée en administrateur ne peut être gérée que si Reka l'est aussi.
+  Quand elle a le focus, les raccourcis ne marchent pas non plus.
+- `Win+L` verrouille toujours la session : Windows ne laisse personne l'intercepter.
+- Les bureaux virtuels de Windows (`Win+Tab`) font double emploi. Une fenêtre envoyée sur
+  un autre bureau virtuel est oubliée par Reka jusqu'à son retour.
+- Masquer les fenêtres passe par une interface interne de l'Explorateur. Si elle
+  disparaissait d'une future version, Reka les déplacerait hors de l'écran à la place.
+
+En cas de problème, le journal est dans `%LOCALAPPDATA%\reka\reka.log`. La variable
+`REKA_LOG=debug` (ou `trace`) le rend plus bavard.
+
+## Développement
+
+| Crate | Rôle |
+| --- | --- |
+| `crates/reka-core` | toute la logique, sans Win32 : dispositions, workspaces, focus, configuration |
+| `crates/reka` | la partie Win32 : `reka.exe` et `rekactl.exe` |
+
+```powershell
+cargo test -p reka-core                              # logique et fuzzing, sur tout système
+cargo test -p reka --test e2e -- --test-threads=1    # pilote le vrai Reka ; ne touchez à rien
+```

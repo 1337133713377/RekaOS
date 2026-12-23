@@ -1,0 +1,52 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  core:
+    name: Logique (fuzzing)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v5
+      - run: cargo fmt --all --check
+      - run: cargo clippy --locked -p reka-core --all-targets -- -D warnings
+      - run: cargo test --locked --release -p reka-core
+        env:
+          PROPTEST_CASES: 100000
+
+  windows:
+    name: ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2022, windows-2025]
+    steps:
+      - uses: actions/checkout@v5
+      - run: cargo clippy --locked --workspace --all-targets -- -D warnings
+      - run: cargo test --locked --workspace --lib --bins
+      # Real windows on a real desktop: one test at a time.
+      - run: cargo test --locked -p reka --test e2e -- --test-threads=1
+      - run: cargo build --locked --release -p reka --bins
+      - uses: actions/upload-artifact@v4
+        if: matrix.os == 'windows-2025'
+        with:
+          name: reka-windows-x64
+          path: |
+            target/release/reka.exe
+            target/release/rekactl.exe
+          if-no-files-found: error

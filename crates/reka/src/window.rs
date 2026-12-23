@@ -1,0 +1,472 @@
+//! Safe wrappers around the Win32 calls that inspect and control other
+//! applications' windows. None of them waits on the target application, except for
+//! [`min_size`], which has a short timeout.
+
+use std::ffi::c_void;
+use std::mem::size_of;
+
+use reka_core::{Point, Rect, Size, WindowId};
+use windows::core::{Error, Result, PWSTR};
+use windows::Win32::Foundation::{
+    CloseHandle, ERROR_ACCESS_DENIED, HWND, LPARAM, POINT, RECT, WPARAM,
+};
+use windows::Win32::Graphics::Dwm::{
+    DwmGetWindowAttribute, DwmSetWindowAttribute, DWMWA_BORDER_COLOR, DWMWA_CLOAKED,
+    DWMWA_EXTENDED_FRAME_BOUNDS, DWMWINDOWATTRIBUTE,
+};
+use windows::Win32::System::Threading::{
+    GetCurrentProcessId, OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
+    PROCESS_QUERY_LIMITED_INFORMATION,
+};
+use windows::Win32::UI::Input::KeyboardAndMouse::{IsWindowEnabled, SendInput, INPUT, INPUT_MOUSE};
+use windows::Win32::UI::WindowsAndMessaging::*;
+
+pub fn hwnd(id: WindowId) -> HWND {
+    HWND(id.0 as usize as *mut c_void)
+}
+
+pub fn id(hwnd: HWND) -> WindowId {
+    WindowId(hwnd.0 as usize as i64)
+}
+
+fn from_win32(r: RECT) -> Rect {
+    Rect::new(r.left, r.top, r.right - r.left, r.bottom - r.top)
+}
+
+/// How a window takes part in tiling, judging by its styles alone.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Class {
+    /// Invisible, part of the shell, or not a real window: hands off.
+    Never,
+    /// Tool palettes, overlays and such: only managed when a rule asks for it.
+    Unlikely,
+    /// Dialogs and windows that cannot be resized.
+    Float,
+    Tile,
+}
+
+/// Windows of the shell that look like normal ones.
+const SHELL_CLASSES: &[&str] = &[
+    "Progman",
+    "WorkerW",
+    "Shell_TrayWnd",
+    "Shell_SecondaryTrayWnd",
+    "Shell_InputSwitchTopLevelWindow",
+    "NotifyIconOverflowWindow",
+    "TopLevelWindowForOverflowXamlIsland",
+    "Windows.UI.Core.CoreWindow",
+    "ForegroundStaging",
+    "MultitaskingViewFrame",
+    "XamlExplorerHostIslandWindow",
+    "Windows.Internal.Shell.TabProxyWindow",
+    "TaskListThumbnailWnd",
+    "EdgeUiInputTopWndClass",
+    "ApplicationManager_DesktopShellWindow",
+    "Xaml_WindowedPopupClass",
+    "tooltips_class32",
+    "#32768",
+];
+
+pub fn classify(id: WindowId) -> Class {
+    let h = hwnd(id);
+    let style = style(id);
+    let ex = ex_style(id);
+    let rect = outer_rect(id).unwrap_or_default();
+    // SAFETY: plain query on a handle that may be stale, which the API allows.
+    let is_root = unsafe { GetAncestor(h, GA_ROOT) } == h;
+
+    if !is_root
+        || !is_visible(id)
+        || is_minimized(id)
+        || is_cloaked(id)
+        || style & WS_CHILD.0 != 0
+        || rect.w <= 0
+        || rect.h <= 0
+        || pid(id) == own_pid()
+        || title(id).is_empty()
+        || SHELL_CLASSES.contains(&class_name(id).as_str())
+    {
+        return Class::Never;
+    }
+
+    // Same criteria as the taskbar: unowned windows, unless they opt out.
+    let app = ex & WS_EX_APPWINDOW.0 != 0;
+    if !app && ex & (WS_EX_TOOLWINDOW.0 | WS_EX_NOACTIVATE.0) != 0 {
+        return Class::Unlikely;
+    }
+    let owned = owner(id).is_some();
+    let has_caption = style & WS_CAPTION.0 == WS_CAPTION.0;
+    if owned {
+        return if app || has_caption { Class::Float } else { Class::Unlikely };
+    }
+    let resizable = style & WS_THICKFRAME.0 != 0;
+    if resizable && ex & (WS_EX_TOPMOST.0 | WS_EX_DLGMODALFRAME.0) == 0 {
+        Class::Tile
+    } else {
+        Class::Float
+    }
+}
+
+// ----- Queries -----
+
+fn style(id: WindowId) -> u32 {
+    // SAFETY: plain query; returns 0 on a stale handle.
+    unsafe { GetWindowLongW(hwnd(id), GWL_STYLE) as u32 }
+}
+
+fn ex_style(id: WindowId) -> u32 {
+    // SAFETY: plain query; returns 0 on a stale handle.
+    unsafe { GetWindowLongW(hwnd(id), GWL_EXSTYLE) as u32 }
+}
+
+fn owner(id: WindowId) -> Option<WindowId> {
+    // SAFETY: plain query; fails on a stale handle.
+    let owner = unsafe { GetWindow(hwnd(id), GW_OWNER) }.ok()?;
+    (!owner.is_invalid()).then(|| self::id(owner))
+}
+
+pub fn exists(id: WindowId) -> bool {
+    // SAFETY: plain query.
+    unsafe { IsWindow(Some(hwnd(id))) }.as_bool()
+}
+
+pub fn is_visible(id: WindowId) -> bool {
+    // SAFETY: plain query.
+    unsafe { IsWindowVisible(hwnd(id)) }.as_bool()
+}
+
+pub fn is_minimized(id: WindowId) -> bool {
+    // SAFETY: plain query.
+    unsafe { IsIconic(hwnd(id)) }.as_bool()
+}
+
+pub fn is_maximized(id: WindowId) -> bool {
+    // SAFETY: plain query.
+    unsafe { IsZoomed(hwnd(id)) }.as_bool()
+}
+
+fn dwm_attribute<T: Copy + Default>(id: WindowId, attribute: DWMWINDOWATTRIBUTE) -> Option<T> {
+    let mut value = T::default();
+    // SAFETY: `value` is writable and its exact size is given.
+    unsafe {
+        DwmGetWindowAttribute(hwnd(id), attribute, (&raw mut value).cast(), size_of::<T>() as u32)
+    }
+    .ok()?;
+    Some(value)
+}
+
+/// Cloaked windows are composed but not displayed: other virtual desktops,
+/// suspended UWP applications, and the windows we hide.
+pub fn is_cloaked(id: WindowId) -> bool {
+    dwm_attribute::<u32>(id, DWMWA_CLOAKED).is_some_and(|reason| reason != 0)
+}
+
+/// Window rectangle including the invisible resize borders.
+pub fn outer_rect(id: WindowId) -> Option<Rect> {
+    let mut r = RECT::default();
+    // SAFETY: `r` is writable.
+    unsafe { GetWindowRect(hwnd(id), &mut r) }.ok()?;
+    Some(from_win32(r))
+}
+
+/// What the user sees of the window.
+pub fn frame_rect(id: WindowId) -> Option<Rect> {
+    dwm_attribute::<RECT>(id, DWMWA_EXTENDED_FRAME_BOUNDS)
+        .map(from_win32)
+        .filter(|r| r.w > 0 && r.h > 0)
+        .or_else(|| outer_rect(id))
+}
+
+/// Thickness of the invisible borders around a window.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Margins {
+    left: i32,
+    top: i32,
+    right: i32,
+    bottom: i32,
+}
+
+impl Margins {
+    /// Only meaningful while the window is not moving, since the two rectangles
+    /// cannot be read at the same instant.
+    pub fn of(id: WindowId) -> Self {
+        let (Some(outer), Some(frame)) = (outer_rect(id), frame_rect(id)) else {
+            return Self::default();
+        };
+        let m = Self {
+            left: frame.x - outer.x,
+            top: frame.y - outer.y,
+            right: outer.right() - frame.right(),
+            bottom: outer.bottom() - frame.bottom(),
+        };
+        // About 7 pixels at 100 % scaling. Anything else is a transient state.
+        let sane = [m.left, m.top, m.right, m.bottom].iter().all(|v| (0..=64).contains(v));
+        if sane {
+            m
+        } else {
+            Self::default()
+        }
+    }
+
+    fn outer(&self, frame: Rect) -> Rect {
+        Rect::new(
+            frame.x - self.left,
+            frame.y - self.top,
+            frame.w + self.left + self.right,
+            frame.h + self.top + self.bottom,
+        )
+    }
+
+    fn visible_size(&self, outer: Size) -> Size {
+        Size { w: outer.w - self.left - self.right, h: outer.h - self.top - self.bottom }
+    }
+}
+
+pub fn title(id: WindowId) -> String {
+    let mut buffer = [0u16; 512];
+    // SAFETY: the buffer length is passed along. For another process' window this
+    // reads a copy kept by the system, without sending any message.
+    let len = unsafe { GetWindowTextW(hwnd(id), &mut buffer) };
+    String::from_utf16_lossy(&buffer[..len.max(0) as usize])
+}
+
+pub fn class_name(id: WindowId) -> String {
+    let mut buffer = [0u16; 257];
+    // SAFETY: the buffer length is passed along.
+    let len = unsafe { GetClassNameW(hwnd(id), &mut buffer) };
+    String::from_utf16_lossy(&buffer[..len.max(0) as usize])
+}
+
+fn own_pid() -> u32 {
+    // SAFETY: no preconditions.
+    unsafe { GetCurrentProcessId() }
+}
+
+/// Zero for a stale handle.
+pub fn pid(id: WindowId) -> u32 {
+    let mut pid = 0;
+    // SAFETY: `pid` is writable.
+    unsafe { GetWindowThreadProcessId(hwnd(id), Some(&mut pid)) };
+    pid
+}
+
+/// File name of the executable owning the window, or an empty string.
+pub fn exe_name(id: WindowId) -> String {
+    let query = || -> Result<String> {
+        let mut buffer = vec![0u16; 1024];
+        let mut len = buffer.len() as u32;
+        // SAFETY: the handle is closed below, on every path, and `len` holds the
+        // capacity of the buffer.
+        unsafe {
+            let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid(id))?;
+            let result = QueryFullProcessImageNameW(
+                process,
+                PROCESS_NAME_WIN32,
+                PWSTR(buffer.as_mut_ptr()),
+                &mut len,
+            );
+            let _ = CloseHandle(process);
+            result?;
+        }
+        Ok(String::from_utf16_lossy(&buffer[..len as usize]))
+    };
+    let path = query().unwrap_or_default();
+    path.rsplit(['\\', '/']).next().unwrap_or_default().to_owned()
+}
+
+/// Smallest visible size the application accepts for its window.
+pub fn min_size(id: WindowId, margins: &Margins) -> Size {
+    let mut info = MINMAXINFO::default();
+    // SAFETY: the system marshals this message between processes, both ways.
+    // SMTO_ABORTIFHUNG and the timeout bound the wait.
+    let replied = unsafe {
+        SendMessageTimeoutW(
+            hwnd(id),
+            WM_GETMINMAXINFO,
+            WPARAM(0),
+            LPARAM(&raw mut info as isize),
+            SMTO_ABORTIFHUNG,
+            100,
+            None,
+        )
+    };
+    let min = info.ptMinTrackSize;
+    // Implausible values come from applications that do not fill the structure.
+    if replied.0 == 0 || !(0..=10_000).contains(&min.x) || !(0..=10_000).contains(&min.y) {
+        return Size { w: 1, h: 1 };
+    }
+    let size = margins.visible_size(Size { w: min.x, h: min.y });
+    Size { w: size.w.max(1), h: size.h.max(1) }
+}
+
+/// Whether we may move the window. Windows refuses when it belongs to a program
+/// running as administrator and we do not.
+pub fn is_controllable(id: WindowId) -> bool {
+    let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS;
+    // SAFETY: changes nothing; only the permission check matters.
+    let result = unsafe { SetWindowPos(hwnd(id), None, 0, 0, 0, 0, flags) };
+    !matches!(result, Err(e) if e.code() == ERROR_ACCESS_DENIED.to_hresult())
+}
+
+// ----- Commands -----
+
+const MOVE_FLAGS: SET_WINDOW_POS_FLAGS = SET_WINDOW_POS_FLAGS(
+    SWP_NOZORDER.0 | SWP_NOOWNERZORDER.0 | SWP_NOACTIVATE.0 | SWP_ASYNCWINDOWPOS.0,
+);
+
+/// Moves the window so that its visible frame covers `frame`.
+pub fn place(id: WindowId, frame: Rect, margins: &Margins) -> Result<()> {
+    set_outer_rect(id, margins.outer(frame))
+}
+
+pub fn set_outer_rect(id: WindowId, r: Rect) -> Result<()> {
+    // SAFETY: no pointers involved; a stale handle is an error.
+    unsafe { SetWindowPos(hwnd(id), None, r.x, r.y, r.w, r.h, MOVE_FLAGS) }
+}
+
+/// Moves the visible frame without resizing: cheap enough for animations.
+pub fn slide(id: WindowId, frame: Rect, margins: &Margins) -> Result<()> {
+    let r = margins.outer(frame);
+    move_outer_to(id, Point { x: r.x, y: r.y })
+}
+
+pub fn move_outer_to(id: WindowId, p: Point) -> Result<()> {
+    // SAFETY: no pointers involved; a stale handle is an error.
+    unsafe { SetWindowPos(hwnd(id), None, p.x, p.y, 0, 0, MOVE_FLAGS | SWP_NOSIZE) }
+}
+
+/// Position the window returns to when it is not maximized or minimized.
+pub fn normal_rect(id: WindowId) -> Option<Rect> {
+    if !is_maximized(id) && !is_minimized(id) {
+        return outer_rect(id);
+    }
+    let mut placement =
+        WINDOWPLACEMENT { length: size_of::<WINDOWPLACEMENT>() as u32, ..Default::default() };
+    // SAFETY: `placement` is writable and its length is set.
+    unsafe { GetWindowPlacement(hwnd(id), &mut placement) }.ok()?;
+    Some(from_win32(placement.rcNormalPosition))
+}
+
+/// Leaves the maximized state without activating the window.
+pub fn unmaximize(id: WindowId) {
+    // SAFETY: no pointers involved, and does not wait for the application.
+    let _ = unsafe { ShowWindowAsync(hwnd(id), SW_SHOWNOACTIVATE) };
+}
+
+pub fn maximize(id: WindowId) {
+    // SAFETY: no pointers involved, and does not wait for the application.
+    let _ = unsafe { ShowWindowAsync(hwnd(id), SW_MAXIMIZE) };
+}
+
+/// Asks the window to close, as its close button does.
+pub fn close(id: WindowId) -> Result<()> {
+    // SAFETY: no pointers involved.
+    unsafe { PostMessageW(Some(hwnd(id)), WM_SYSCOMMAND, WPARAM(SC_CLOSE as usize), LPARAM(0)) }
+}
+
+pub fn foreground() -> Option<WindowId> {
+    // SAFETY: no preconditions.
+    let h = unsafe { GetForegroundWindow() };
+    (!h.is_invalid()).then(|| id(h))
+}
+
+/// Gives the keyboard to a window, or to its open modal dialog.
+pub fn focus(id: WindowId) -> bool {
+    let mut h = hwnd(id);
+    // SAFETY: plain queries.
+    unsafe {
+        if !IsWindowEnabled(h).as_bool() {
+            h = GetLastActivePopup(h);
+        }
+    }
+    set_foreground(h)
+}
+
+/// Takes the keyboard away from every application.
+pub fn focus_desktop() -> bool {
+    // SAFETY: no preconditions.
+    let shell = unsafe { GetShellWindow() };
+    if shell.is_invalid() {
+        // SAFETY: no preconditions.
+        set_foreground(unsafe { GetDesktopWindow() })
+    } else {
+        set_foreground(shell)
+    }
+}
+
+fn set_foreground(h: HWND) -> bool {
+    // SAFETY: the input is fully initialized and its size is given. Windows only lets
+    // the process that received the last input change the foreground window. An empty
+    // mouse event makes us that process, and does nothing else.
+    unsafe {
+        if GetForegroundWindow() == h {
+            return true;
+        }
+        let nothing = INPUT { r#type: INPUT_MOUSE, ..Default::default() };
+        SendInput(&[nothing], size_of::<INPUT>() as i32);
+        SetForegroundWindow(h).as_bool()
+    }
+}
+
+/// Puts a window above the other normal ones without giving it the focus.
+pub fn raise(id: WindowId) {
+    if ex_style(id) & WS_EX_TOPMOST.0 != 0 {
+        return;
+    }
+    let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_ASYNCWINDOWPOS;
+    for level in [HWND_TOPMOST, HWND_NOTOPMOST] {
+        // SAFETY: no pointers involved. Going through the topmost level and back is
+        // the way to raise a window that is not active.
+        let _ = unsafe { SetWindowPos(hwnd(id), Some(level), 0, 0, 0, 0, flags) };
+    }
+}
+
+pub fn cursor() -> Point {
+    let mut p = POINT::default();
+    // SAFETY: `p` is writable. On failure, it stays at the origin.
+    let _ = unsafe { GetCursorPos(&mut p) };
+    Point { x: p.x, y: p.y }
+}
+
+/// Top-level window under a point.
+pub fn at(p: Point) -> Option<WindowId> {
+    // SAFETY: plain queries.
+    let root = unsafe { GetAncestor(WindowFromPoint(POINT { x: p.x, y: p.y }), GA_ROOT) };
+    (!root.is_invalid()).then(|| id(root))
+}
+
+/// Border color as `0x00BBGGRR`. Fails before Windows 11.
+pub fn set_border(id: WindowId, colorref: u32) -> Result<()> {
+    // SAFETY: the attribute is a COLORREF, whose size is given.
+    unsafe {
+        DwmSetWindowAttribute(
+            hwnd(id),
+            DWMWA_BORDER_COLOR,
+            (&raw const colorref).cast(),
+            size_of::<u32>() as u32,
+        )
+    }
+}
+
+/// `DWMWA_COLOR_DEFAULT`: the border the window would have without us.
+pub const DEFAULT_BORDER: u32 = 0xFFFF_FFFF;
+
+/// Every top-level window, frontmost first.
+pub fn all() -> Vec<WindowId> {
+    unsafe extern "system" fn visit(h: HWND, list: LPARAM) -> windows::core::BOOL {
+        // SAFETY: `list` is the vector given to `EnumWindows` below, which is
+        // synchronous, so it is alive and not aliased.
+        let list = unsafe { &mut *(list.0 as *mut Vec<WindowId>) };
+        list.push(id(h));
+        true.into()
+    }
+    let mut list: Vec<WindowId> = Vec::new();
+    // SAFETY: see `visit`.
+    let _ = unsafe { EnumWindows(Some(visit), LPARAM(&raw mut list as isize)) };
+    list
+}
+
+/// The last Win32 error, for calls that do not return one.
+pub fn last_error() -> Error {
+    Error::from_thread()
+}

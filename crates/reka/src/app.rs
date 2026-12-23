@@ -1,0 +1,1029 @@
+//! The window manager thread: turns events into state changes, and state into
+//! window positions.
+//!
+//! Two rules keep it reliable. Events are only hints: they come late, and can get
+//! lost when the system is busy. So the real state of a window is always read again
+//! before acting on it, and everything is checked once per second anyway. And nothing
+//! here waits for another application, so a frozen one cannot freeze the rest.
+
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::Receiver;
+use std::time::{Duration, Instant};
+
+use reka_core::action::split_command;
+use reka_core::anim::{path_is_clear, Animator};
+use reka_core::config::{Color, HideMethod, RuleMode};
+use reka_core::wm::Target;
+use reka_core::{
+    Action, Config, Fullscreen, NewWindow, Placement, Point, Rect, Visibility, WindowId, Wm,
+};
+use serde_json::{json, Value};
+use windows::core::{HSTRING, PCWSTR};
+use windows::Win32::Foundation::E_INVALIDARG;
+use windows::Win32::Graphics::Dwm::DwmFlush;
+use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
+use windows::Win32::UI::Shell::{
+    ShellExecuteExW, SEE_MASK_FLAG_NO_UI, SEE_MASK_NOASYNC, SHELLEXECUTEINFOW,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    AllowSetForegroundWindow, MessageBoxW, ASFW_ANY, MB_ICONERROR, MB_OK, MB_SETFOREGROUND,
+    MB_TOPMOST, SW_SHOWNORMAL,
+};
+
+use crate::files::{self, Stamp};
+use crate::ipc::{Request, Response, Topic};
+use crate::session::{self, Original};
+use crate::shell::Shell;
+use crate::window::{self, Class, Margins};
+use crate::{keyboard, monitors, mouse, Event, WindowEvent};
+
+/// Time given to applications to act on a position change.
+const SETTLE: Duration = Duration::from_millis(100);
+/// How long a cloaking change may take to be reported.
+const CLOAK_DELAY: Duration = Duration::from_millis(500);
+/// A window hidden on another workspace got the focus: time to find out why.
+const JUMP_DELAY: Duration = Duration::from_millis(30);
+/// Windows sends several notifications for one display change.
+const DISPLAY_DELAY: Duration = Duration::from_millis(300);
+/// Interval between two checks of everything, including the configuration file.
+const SWEEP: Duration = Duration::from_secs(1);
+/// Windows opened this soon after a `spawn` get the focus.
+const SPAWN_GRACE: Duration = Duration::from_secs(5);
+/// Attempts at moving a window that does not go where it is told.
+const MAX_ATTEMPTS: u8 = 3;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Hidden {
+    /// Still in place, but not displayed.
+    Cloaked,
+    /// Below every monitor. Holds the rectangle it came from.
+    Offscreen(Rect),
+}
+
+/// What we know about, and did to, a managed window.
+struct Managed {
+    original: Original,
+    margins: Margins,
+    /// Visible frame we last asked for; `None` when it must be placed again.
+    target: Option<Rect>,
+    last: Option<Placement>,
+    hidden: Option<Hidden>,
+    /// Sliding out of view, to be hidden on arrival.
+    leaving: bool,
+    /// Cloaking had no effect on this window.
+    uncloakable: bool,
+    /// Last time we showed or hid it.
+    changed: Instant,
+    /// When to compare its real state with the wanted one.
+    check: Option<Instant>,
+    attempts: u8,
+    /// Position the application insists on, despite our attempts.
+    accepted: Option<Rect>,
+    border: Option<u32>,
+    marked_fullscreen: bool,
+}
+
+impl Managed {
+    fn check_at(&mut self, when: Instant) {
+        self.check = Some(self.check.map_or(when, |c| c.min(when)));
+    }
+}
+
+pub struct App {
+    events: Receiver<Event>,
+    config: Config,
+    config_path: PathBuf,
+    loaded_stamp: Stamp,
+    /// Stamp of the previous poll: the file is read once it stopped changing.
+    seen_stamp: Stamp,
+    next_sweep: Instant,
+    wm: Wm,
+    managed: HashMap<WindowId, Managed>,
+    /// Windows we are not allowed to control.
+    refused: HashSet<WindowId>,
+    animator: Animator,
+    shell: Shell,
+    /// Managed window that has the keyboard, as far as we know.
+    os_focus: Option<WindowId>,
+    /// An action ran: make sure that the focus really is where it should be.
+    refocus: bool,
+    /// Focused window at the time floating windows were last raised.
+    raised_for: Option<WindowId>,
+    /// Window being moved or resized with the mouse, and its initial frame.
+    drag: Option<(WindowId, Rect)>,
+    jump: Option<(WindowId, Instant)>,
+    displays_due: Option<Instant>,
+    spawned: Option<Instant>,
+    borders_supported: bool,
+    dirty: bool,
+    quit: bool,
+}
+
+impl App {
+    /// Must be called on the thread that will [`run`](Self::run) it.
+    pub fn new(events: Receiver<Event>, config_path: PathBuf) -> Result<Self, String> {
+        let shell = Shell::connect();
+        let recovered = session::recover(&shell);
+        if recovered > 0 {
+            log::warn!("restored {recovered} windows left by a previous session");
+        }
+
+        let loaded_stamp = files::stamp(&config_path);
+        let config = files::load_config(&config_path).unwrap_or_else(|e| {
+            report(format!("{e}\n\nLa configuration par défaut est utilisée en attendant."));
+            Config::default()
+        });
+        let wm = Wm::new(config.layout.clone(), monitors::list()).ok_or("no usable monitor")?;
+        let now = Instant::now();
+        let mut app = Self {
+            events,
+            config,
+            config_path,
+            loaded_stamp,
+            seen_stamp: loaded_stamp,
+            next_sweep: now + SWEEP,
+            wm,
+            managed: HashMap::new(),
+            refused: HashSet::new(),
+            animator: Animator::default(),
+            shell,
+            os_focus: None,
+            refocus: false,
+            raised_for: None,
+            drag: None,
+            jump: None,
+            displays_due: None,
+            spawned: None,
+            borders_supported: true,
+            dirty: true,
+            quit: false,
+        };
+        app.configure();
+        app.adopt_open_windows();
+        for command in app.config.startup.clone() {
+            app.spawn(&command);
+        }
+        Ok(app)
+    }
+
+    /// Runs until the user quits, then puts every window back.
+    pub fn run(mut self) {
+        self.sync();
+        while !self.quit {
+            let first = if self.animator.is_idle() {
+                self.events.recv_timeout(self.time_to_next_deadline()).ok()
+            } else {
+                self.events.try_recv().ok()
+            };
+            // Bounded, so that a flood of events cannot starve the animations.
+            let batch: Vec<Event> =
+                first.into_iter().chain(self.events.try_iter().take(1000)).collect();
+            for event in batch {
+                self.handle(event);
+            }
+            self.run_timers();
+            if self.dirty {
+                self.sync();
+            }
+            if !self.animator.is_idle() {
+                self.animate();
+            }
+        }
+        self.shut_down();
+    }
+
+    fn shut_down(mut self) {
+        log::info!("restoring {} windows", self.managed.len());
+        for (id, m) in &mut self.managed {
+            if std::mem::take(&mut m.marked_fullscreen) {
+                self.shell.mark_fullscreen(*id, false);
+            }
+        }
+        session::restore(&self.shell, &self.originals());
+        session::clear();
+    }
+
+    // ----- Configuration -----
+
+    fn configure(&mut self) {
+        keyboard::set_binds(self.config.binds.clone());
+        mouse::set_enabled(self.config.behavior.focus_follows_mouse);
+        self.animator.duration = self.config.animations.duration();
+        self.animator.curve = self.config.animations.curve;
+        self.wm.set_options(self.config.layout.clone());
+        self.dirty = true;
+    }
+
+    fn reload(&mut self) {
+        self.loaded_stamp = files::stamp(&self.config_path);
+        match files::load_config(&self.config_path) {
+            Ok(config) => {
+                log::info!("configuration reloaded");
+                self.config = config;
+                self.configure();
+            }
+            Err(e) => report(format!("{e}\n\nLa configuration précédente reste active.")),
+        }
+    }
+
+    fn poll_config(&mut self) {
+        let stamp = files::stamp(&self.config_path);
+        // Editors may delete the file before writing it again: wait for it.
+        if stamp.is_some() && stamp != self.loaded_stamp && stamp == self.seen_stamp {
+            self.reload();
+        }
+        self.seen_stamp = stamp;
+    }
+
+    // ----- Events -----
+
+    fn handle(&mut self, event: Event) {
+        match event {
+            Event::Window(event, id) => self.on_window(event, id),
+            Event::DisplaysChanged => self.displays_due = Some(Instant::now() + DISPLAY_DELAY),
+            Event::ExplorerRestarted => self.on_explorer_restarted(),
+            Event::Action(action) => self.act(&action),
+            Event::MouseOver(id) => self.on_mouse_over(id),
+            Event::Request(request, reply) => {
+                let response = self.answer(request);
+                // The client may have given up.
+                let _ = reply.send(response);
+            }
+        }
+    }
+
+    fn on_window(&mut self, event: WindowEvent, id: WindowId) {
+        log::trace!("{event:?} {id:?}");
+        let now = Instant::now();
+        if !self.managed.contains_key(&id) {
+            match event {
+                WindowEvent::Appeared => {
+                    self.manage(id, Target::Focused, false);
+                }
+                WindowEvent::Foreground if window::foreground() == Some(id) => {
+                    if self.manage(id, Target::Focused, true) {
+                        self.os_focus = Some(id);
+                    }
+                }
+                WindowEvent::Vanished => {
+                    self.refused.remove(&id);
+                }
+                _ => {}
+            }
+            return;
+        }
+
+        match event {
+            WindowEvent::Foreground => self.on_foreground(id, now),
+            WindowEvent::Vanished if self.is_gone(id) => self.unmanage(id),
+            WindowEvent::Minimized if window::is_minimized(id) => self.on_minimized(id),
+            WindowEvent::Appeared => self.on_restored(id),
+            WindowEvent::DragStart if self.is_shown(id) => {
+                if let Some(frame) = window::frame_rect(id) {
+                    self.animator.cancel(id);
+                    self.drag = Some((id, frame));
+                }
+            }
+            WindowEvent::DragEnd => self.on_drag_end(id),
+            WindowEvent::Moved | WindowEvent::Cloaked => {
+                if let Some(m) = self.managed.get_mut(&id) {
+                    m.check_at(now + SETTLE);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn is_shown(&self, id: WindowId) -> bool {
+        self.managed.get(&id).is_some_and(|m| m.hidden.is_none())
+    }
+
+    /// Whether a managed window was closed, or hidden by its application.
+    fn is_gone(&self, id: WindowId) -> bool {
+        let same_owner = |m: &Managed| window::pid(id) == m.original.pid;
+        !self.managed.get(&id).is_some_and(same_owner) || !window::is_visible(id)
+    }
+
+    fn on_foreground(&mut self, id: WindowId, now: Instant) {
+        // Events are late: only the current foreground window matters.
+        if window::foreground() != Some(id) {
+            return;
+        }
+        self.on_restored(id);
+        if self.wm.is_minimized(id) {
+            return;
+        }
+        if self.wm.on_active_workspace(id) {
+            self.wm.focus(id);
+            self.os_focus = Some(id);
+            self.jump = None;
+            self.dirty = true;
+        } else {
+            self.jump = Some((id, now + JUMP_DELAY));
+        }
+    }
+
+    /// A window on a hidden workspace got the focus. Either the user picked it from
+    /// the taskbar or Alt+Tab, and we go there, or the focused window was closed and
+    /// the system fell back to this one, in which case we stay.
+    fn on_jump(&mut self, id: WindowId) {
+        if window::foreground() != Some(id) || !self.managed.contains_key(&id) {
+            return;
+        }
+        let fell_back = self.os_focus.is_some_and(|previous| {
+            previous != id && (self.is_gone(previous) || window::is_minimized(previous))
+        });
+        if !fell_back {
+            self.wm.focus(id);
+        }
+        self.os_focus = Some(id);
+        self.dirty = true;
+    }
+
+    fn on_minimized(&mut self, id: WindowId) {
+        if !self.wm.is_minimized(id) {
+            self.wm.minimize(id);
+            self.animator.cancel(id);
+            self.dirty = true;
+        }
+    }
+
+    fn on_restored(&mut self, id: WindowId) {
+        if self.wm.is_minimized(id) && !window::is_minimized(id) {
+            self.wm.unminimize(id);
+            if let Some(m) = self.managed.get_mut(&id) {
+                m.target = None;
+            }
+            self.dirty = true;
+        }
+    }
+
+    fn on_drag_end(&mut self, id: WindowId) {
+        let Some((dragged, before)) = self.drag.take() else { return };
+        let (Some(after), true) = (window::frame_rect(id), dragged == id) else { return };
+        self.dirty = true;
+        if !window::is_maximized(id) {
+            if self.wm.is_floating(id) {
+                self.wm.float_moved(id, after);
+            } else {
+                self.wm.drag_end(id, before, after, window::cursor());
+            }
+        }
+        if let Some(m) = self.managed.get_mut(&id) {
+            m.target = None;
+            m.check_at(Instant::now() + SETTLE);
+        }
+    }
+
+    fn on_mouse_over(&mut self, id: WindowId) {
+        // Leave menus, the Start menu and other transient windows alone.
+        let settled = window::foreground().is_none_or(|f| {
+            self.managed.contains_key(&f)
+                || matches!(window::class_name(f).as_str(), "Progman" | "WorkerW")
+        });
+        if settled && self.is_shown(id) && self.drag.is_none() {
+            self.wm.focus(id);
+            self.dirty = true;
+        }
+    }
+
+    fn on_explorer_restarted(&mut self) {
+        log::info!("Explorer restarted");
+        self.shell.reconnect();
+        let cloaked: Vec<WindowId> = self
+            .managed
+            .iter()
+            .filter(|(_, m)| m.hidden == Some(Hidden::Cloaked))
+            .map(|(id, _)| *id)
+            .collect();
+        for id in cloaked {
+            self.hide(id);
+        }
+        self.displays_due = Some(Instant::now() + DISPLAY_DELAY);
+    }
+
+    fn on_displays_changed(&mut self) {
+        if !self.wm.set_monitors(monitors::list()) {
+            return;
+        }
+        // The system moved windows around on its own.
+        for m in self.managed.values_mut().filter(|m| m.hidden.is_none()) {
+            m.target = None;
+        }
+        self.dirty = true;
+    }
+
+    // ----- Timers -----
+
+    fn time_to_next_deadline(&self) -> Duration {
+        let checks = self.managed.values().filter_map(|m| m.check);
+        let next = checks
+            .chain(self.jump.map(|(_, when)| when))
+            .chain(self.displays_due)
+            .fold(self.next_sweep, Instant::min);
+        next.saturating_duration_since(Instant::now())
+    }
+
+    fn run_timers(&mut self) {
+        let now = Instant::now();
+        if now >= self.next_sweep {
+            self.next_sweep = now + SWEEP;
+            self.poll_config();
+            self.sweep(now);
+        }
+        if self.displays_due.is_some_and(|when| now >= when) {
+            self.displays_due = None;
+            self.on_displays_changed();
+        }
+        if let Some((id, _)) = self.jump.take_if(|(_, when)| now >= *when) {
+            self.on_jump(id);
+        }
+        let due: Vec<WindowId> = self
+            .managed
+            .iter()
+            .filter(|(_, m)| m.check.is_some_and(|when| now >= when))
+            .map(|(id, _)| *id)
+            .collect();
+        for id in due {
+            self.verify(id, now);
+        }
+    }
+
+    /// Catches up with whatever happened without us being told.
+    fn sweep(&mut self, now: Instant) {
+        for m in self.managed.values_mut() {
+            m.check_at(now);
+        }
+        let foreground = window::foreground().filter(|f| self.managed.contains_key(f));
+        if let Some(id) = foreground.filter(|_| foreground != self.os_focus) {
+            self.on_foreground(id, now);
+        }
+    }
+
+    /// Compares a window with what it should be, and corrects one or the other.
+    fn verify(&mut self, id: WindowId, now: Instant) {
+        let gone = self.is_gone(id);
+        let Some(m) = self.managed.get_mut(&id) else { return };
+        m.check = None;
+        if gone {
+            return self.unmanage(id);
+        }
+        if window::is_minimized(id) {
+            return self.on_minimized(id);
+        }
+        self.on_restored(id);
+        let Some(m) = self.managed.get_mut(&id) else { return };
+
+        let cloaked = window::is_cloaked(id);
+        match m.hidden {
+            Some(Hidden::Cloaked) if !cloaked => {
+                if now.duration_since(m.changed) < CLOAK_DELAY {
+                    m.check_at(m.changed + CLOAK_DELAY);
+                } else {
+                    log::info!("cloaking does not work on {id:?}");
+                    m.uncloakable = true;
+                    self.hide(id);
+                }
+                return;
+            }
+            Some(_) => return,
+            None if cloaked => {
+                if now.duration_since(m.changed) < CLOAK_DELAY {
+                    m.check_at(m.changed + CLOAK_DELAY);
+                } else {
+                    // Sent to another virtual desktop, or suspended.
+                    self.unmanage(id);
+                }
+                return;
+            }
+            None => {}
+        }
+
+        let dragged = self.drag.is_some_and(|(d, _)| d == id);
+        let Some(frame) = window::frame_rect(id).filter(|_| !dragged) else { return };
+        if self.animator.current(id, now).is_some() {
+            return; // Checked again on arrival.
+        }
+        self.detect_fullscreen(id, frame);
+
+        let own_place =
+            matches!(self.wm.fullscreen(id), Some(Fullscreen::Maximized | Fullscreen::App));
+        let Some(m) = self.managed.get_mut(&id) else { return };
+        let Some(target) = m.target.filter(|_| !own_place) else { return };
+        if frame == target {
+            m.attempts = 0;
+        } else if self.wm.is_floating(id) && self.wm.fullscreen(id).is_none() {
+            // Floating windows are free to move by themselves.
+            self.wm.float_moved(id, frame);
+            m.target = Some(frame);
+            self.dirty = true;
+        } else if m.attempts < MAX_ATTEMPTS {
+            // Typically a change of DPI, to which applications react by resizing.
+            m.attempts += 1;
+            m.margins = Margins::of(id);
+            let _ = window::place(id, target, &m.margins);
+            m.check_at(now + SETTLE * u32::from(m.attempts));
+        } else if m.accepted != Some(frame) {
+            log::debug!("{id:?} insists on {frame:?} instead of {target:?}");
+            m.accepted = Some(frame);
+        }
+    }
+
+    /// Notices windows that were maximized, or made fullscreen, without us.
+    fn detect_fullscreen(&mut self, id: WindowId, frame: Rect) {
+        let current = self.wm.fullscreen(id);
+        let Some(m) = self.managed.get_mut(&id) else { return };
+        // A lone tile without gaps can cover the monitor too.
+        let covers = self.wm.monitor_bounds().any(|b| frame.contains_rect(&b))
+            && (self.wm.is_floating(id) || m.target != Some(frame));
+        let new = if window::is_maximized(id) {
+            Some(Fullscreen::Maximized)
+        } else if current == Some(Fullscreen::Managed) {
+            current
+        } else {
+            covers.then_some(Fullscreen::App)
+        };
+        if new != current {
+            log::debug!("{id:?} went from {current:?} to {new:?}");
+            self.wm.set_self_fullscreen(id, new);
+            if new.is_none() {
+                m.target = None;
+            }
+            self.dirty = true;
+        }
+    }
+
+    // ----- Managing windows -----
+
+    /// Takes over the windows that were open before us.
+    fn adopt_open_windows(&mut self) {
+        let foreground = window::foreground();
+        let mut open: Vec<(WindowId, Rect)> = window::all()
+            .into_iter()
+            .filter_map(|id| Some((id, window::outer_rect(id)?)))
+            .collect();
+        // Keep the order in which they appear on screen.
+        open.sort_by_key(|(_, r)| (r.x, r.y));
+        for (id, rect) in open {
+            self.manage(id, Target::MonitorAt(rect.center()), true);
+        }
+        if let Some(id) = foreground.filter(|id| self.managed.contains_key(id)) {
+            self.wm.focus(id);
+            self.os_focus = Some(id);
+        }
+        self.dirty = true;
+        log::info!("managing {} windows", self.managed.len());
+    }
+
+    /// Starts managing a window if it is a suitable one.
+    fn manage(&mut self, id: WindowId, target: Target, focus: bool) -> bool {
+        let class = window::classify(id);
+        if class == Class::Never || self.refused.contains(&id) {
+            return false;
+        }
+        let (exe, class_name, title) =
+            (window::exe_name(id), window::class_name(id), window::title(id));
+        let rule = self.config.rules_for(&exe, &class_name, &title);
+        let floating = match (rule.mode, class) {
+            (Some(RuleMode::Ignore), _) | (None, Class::Unlikely | Class::Never) => return false,
+            (Some(RuleMode::Float), _) | (None, Class::Float) => true,
+            (Some(RuleMode::Tile), _) | (None, Class::Tile) => false,
+        };
+        if !window::is_controllable(id) {
+            log::warn!("{exe} runs as administrator: run Reka as administrator to manage it");
+            self.refused.insert(id);
+            return false;
+        }
+        let (Some(rect), Some(frame)) = (window::normal_rect(id), window::frame_rect(id)) else {
+            return false;
+        };
+
+        let maximized = window::is_maximized(id);
+        let margins = Margins::of(id);
+        let original = Original { id, pid: window::pid(id), rect, maximized };
+        let expected = self.spawned.is_some_and(|when| when.elapsed() < SPAWN_GRACE);
+        let focus = focus
+            || expected
+            || window::foreground() == Some(id)
+            || self.wm.focused_window().is_none();
+        self.wm.add_window(NewWindow {
+            id,
+            rect: if maximized { rect } else { frame },
+            min_size: window::min_size(id, &margins),
+            floating,
+            target: rule.workspace.map_or(target, Target::Workspace),
+            share: rule.column_width,
+            focus,
+        });
+        self.managed.insert(
+            id,
+            Managed {
+                original,
+                margins,
+                // Floating windows stay where they opened.
+                target: (floating && !maximized).then_some(frame),
+                last: None,
+                hidden: None,
+                leaving: false,
+                uncloakable: false,
+                changed: Instant::now(),
+                check: None,
+                attempts: 0,
+                accepted: None,
+                border: None,
+                marked_fullscreen: false,
+            },
+        );
+        // Before anything else happens to the window.
+        self.save_session();
+        if maximized && !floating {
+            window::unmaximize(id);
+        } else if maximized {
+            self.wm.set_self_fullscreen(id, Some(Fullscreen::Maximized));
+        }
+        log::info!("managing {id:?} {exe} [{class_name}] floating={floating} {title:?}");
+        self.dirty = true;
+        true
+    }
+
+    fn unmanage(&mut self, id: WindowId) {
+        let Some(m) = self.managed.remove(&id) else { return };
+        log::info!("released {id:?}");
+        self.animator.cancel(id);
+        self.drag.take_if(|(d, _)| *d == id);
+        if window::pid(id) == m.original.pid {
+            // Still exists: do not leave it somewhere it cannot be found.
+            if m.hidden.is_some() {
+                session::restore(&self.shell, &[m.original]);
+            } else {
+                let _ = window::set_border(id, window::DEFAULT_BORDER);
+            }
+        }
+        self.wm.remove_window(id);
+        self.save_session();
+        self.dirty = true;
+    }
+
+    fn originals(&self) -> Vec<Original> {
+        self.managed.values().map(|m| m.original).collect()
+    }
+
+    fn save_session(&self) {
+        if let Err(e) = session::save(self.originals()) {
+            log::error!("could not write the recovery file: {e}");
+        }
+    }
+
+    // ----- Actions and requests -----
+
+    fn act(&mut self, action: &Action) {
+        log::debug!("action: {action}");
+        if self.wm.run(action) {
+            self.refocus = true;
+        } else {
+            match action {
+                Action::CloseWindow => {
+                    if let Some(id) = self.wm.focused_window() {
+                        if let Err(e) = window::close(id) {
+                            log::warn!("could not close {id:?}: {e}");
+                        }
+                    }
+                }
+                Action::Spawn(command) => self.spawn(command),
+                Action::ReloadConfig => self.reload(),
+                Action::ToggleBinds => keyboard::toggle_suspended(),
+                Action::Quit => self.quit = true,
+                other => log::error!("unhandled action: {other}"),
+            }
+        }
+        // Right away, so that later events of the same batch see the new focus.
+        self.sync();
+    }
+
+    fn spawn(&mut self, command: &str) {
+        self.spawned = Some(Instant::now());
+        let command = command.to_owned();
+        // On its own thread, because it can take a while.
+        let run = move || {
+            if let Err(e) = execute(&command) {
+                log::error!("could not run `{command}`: {e}");
+            }
+        };
+        if let Err(e) = std::thread::Builder::new().name("spawn".into()).spawn(run) {
+            log::error!("could not start a thread: {e}");
+        }
+    }
+
+    fn answer(&mut self, request: Request) -> Response {
+        match request {
+            Request::Action(text) => match text.parse() {
+                Ok(action) => {
+                    self.act(&action);
+                    Response::Ok(Value::Null)
+                }
+                Err(e) => Response::Error(e),
+            },
+            Request::Get(topic) => self.describe(topic),
+        }
+    }
+
+    fn describe(&mut self, topic: Topic) -> Response {
+        let snapshot = self.wm.snapshot();
+        let value = match topic {
+            Topic::Version => Ok(json!(env!("CARGO_PKG_VERSION"))),
+            Topic::Monitors => serde_json::to_value(snapshot.monitors),
+            Topic::Workspaces => serde_json::to_value(snapshot.workspaces),
+            Topic::Windows => snapshot
+                .windows
+                .iter()
+                .map(|w| {
+                    let mut value = serde_json::to_value(w)?;
+                    value["title"] = window::title(w.id).into();
+                    value["class"] = window::class_name(w.id).into();
+                    value["exe"] = window::exe_name(w.id).into();
+                    Ok(value)
+                })
+                .collect(),
+        };
+        value.map_or_else(|e| Response::Error(e.to_string()), Response::Ok)
+    }
+
+    // ----- Applying the state -----
+
+    /// Makes the screen match the state.
+    fn sync(&mut self) {
+        self.dirty = false;
+        let now = Instant::now();
+        let placements = self.wm.arrange();
+        // Show before hiding, so that the desktop does not flash in between.
+        for p in placements.iter().filter(|p| p.visibility == Visibility::Visible) {
+            self.show(p, now);
+        }
+        for p in placements.iter().filter(|p| p.visibility != Visibility::Visible) {
+            self.conceal(p, now);
+        }
+        self.sync_focus(&placements);
+        self.sync_borders();
+    }
+
+    fn other_monitors(&self, id: WindowId) -> Vec<Rect> {
+        let own = self.wm.bounds_for(id);
+        self.wm.monitor_bounds().filter(|b| Some(*b) != own).collect()
+    }
+
+    fn show(&mut self, p: &Placement, now: Instant) {
+        if self.drag.is_some_and(|(id, _)| id == p.id) {
+            return;
+        }
+        let others = self.other_monitors(p.id);
+        let Some(m) = self.managed.get_mut(&p.id) else { return };
+        let previous = m.last.replace(*p);
+        m.leaving = false;
+
+        let fullscreen = p.fullscreen == Some(Fullscreen::Managed);
+        if m.marked_fullscreen != fullscreen {
+            m.marked_fullscreen = fullscreen;
+            self.shell.mark_fullscreen(p.id, fullscreen);
+        }
+
+        let hidden = m.hidden;
+        if p.self_placed() {
+            self.animator.cancel(p.id);
+            m.target = None;
+            if let Some(Hidden::Offscreen(rect)) = hidden {
+                let _ = window::set_outer_rect(p.id, rect);
+            }
+        } else if hidden.is_some() || m.target != Some(p.rect) {
+            if window::is_maximized(p.id) {
+                window::unmaximize(p.id);
+            }
+            // Tiles slide from wherever they are, including from out of view.
+            let from = match (hidden, previous, m.target) {
+                _ if p.floating || fullscreen => None,
+                (Some(_), Some(old), _) if old.visibility == Visibility::Scrolled => Some(old.rect),
+                (None, _, Some(target)) => Some(self.animator.current(p.id, now).unwrap_or(target)),
+                _ => None,
+            };
+            let from = from.filter(|from| path_is_clear(from, &p.rect, &others));
+            let start = match from {
+                Some(from) if self.animator.start(p.id, from, p.rect, now) => {
+                    Rect { x: from.x, y: from.y, ..p.rect }
+                }
+                _ => {
+                    self.animator.cancel(p.id);
+                    p.rect
+                }
+            };
+            if let Err(e) = window::place(p.id, start, &m.margins) {
+                log::debug!("could not place {:?}: {e}", p.id);
+            }
+            m.target = Some(p.rect);
+            m.attempts = 0;
+            m.accepted = None;
+            m.check = Some(now + self.animator.duration + SETTLE);
+        }
+
+        if hidden.is_some() {
+            m.hidden = None;
+            m.changed = now;
+            if hidden == Some(Hidden::Cloaked) {
+                self.uncloak(p.id);
+            }
+        }
+    }
+
+    fn uncloak(&mut self, id: WindowId) {
+        if self.shell.set_cloaked(id, false).is_err() {
+            // Explorer may have restarted, which breaks the connection.
+            self.shell.reconnect();
+            if let Err(e) = self.shell.set_cloaked(id, false) {
+                log::error!("could not show {id:?}: {e}");
+            }
+        }
+    }
+
+    fn conceal(&mut self, p: &Placement, now: Instant) {
+        if self.drag.is_some_and(|(id, _)| id == p.id) {
+            return;
+        }
+        let others = self.other_monitors(p.id);
+        let Some(m) = self.managed.get_mut(&p.id) else { return };
+        m.last = Some(*p);
+        if m.hidden.is_some() {
+            return;
+        }
+        // Columns scrolled out of view slide there before being hidden.
+        if p.visibility == Visibility::Scrolled && !p.self_placed() {
+            if m.leaving && m.target == Some(p.rect) {
+                return;
+            }
+            let from = self.animator.current(p.id, now).or(m.target);
+            if let Some(from) = from.filter(|from| path_is_clear(from, &p.rect, &others)) {
+                if self.animator.start(p.id, from, p.rect, now) {
+                    let start = Rect { x: from.x, y: from.y, ..p.rect };
+                    let _ = window::place(p.id, start, &m.margins);
+                    m.target = Some(p.rect);
+                    m.leaving = true;
+                    return;
+                }
+            }
+        }
+        self.hide(p.id);
+    }
+
+    fn hide(&mut self, id: WindowId) {
+        self.animator.cancel(id);
+        let left = self.wm.bounds_for(id).map_or(0, |b| b.x);
+        let bottom = self.wm.monitor_bounds().map(|b| b.bottom()).max().unwrap_or(0);
+        let Some(m) = self.managed.get_mut(&id) else { return };
+        m.leaving = false;
+        m.target = None;
+        m.changed = Instant::now();
+
+        let may_cloak = self.config.behavior.hide_method == HideMethod::Auto
+            && !m.uncloakable
+            && self.shell.can_cloak();
+        if may_cloak && self.shell.set_cloaked(id, true).is_ok() {
+            m.hidden = Some(Hidden::Cloaked);
+            m.check_at(m.changed + CLOAK_DELAY);
+            return;
+        }
+        let from = match m.hidden {
+            Some(Hidden::Offscreen(rect)) => rect,
+            _ => window::outer_rect(id).unwrap_or(m.original.rect),
+        };
+        m.hidden = Some(Hidden::Offscreen(from));
+        m.check = None;
+        // Under its own monitor, so that its DPI does not change.
+        if let Err(e) = window::move_outer_to(id, Point { x: left, y: bottom + 100 }) {
+            log::debug!("could not hide {id:?}: {e}");
+        }
+    }
+
+    fn sync_focus(&mut self, placements: &[Placement]) {
+        let want = self.wm.focused_window();
+        let astray = std::mem::take(&mut self.refocus) && window::foreground() != want;
+        if want != self.os_focus || astray {
+            let done = match want {
+                Some(id) => window::focus(id),
+                None => window::focus_desktop(),
+            };
+            if !done {
+                log::debug!("the system refused to focus {want:?}");
+            }
+            self.os_focus = want;
+        }
+
+        // Focusing a tile brings it to the front: keep floating windows above.
+        if want != self.raised_for {
+            self.raised_for = want;
+            let on_tile =
+                want.is_some_and(|id| !self.wm.is_floating(id) && self.wm.fullscreen(id).is_none());
+            if on_tile {
+                for p in placements {
+                    if p.floating && p.visibility == Visibility::Visible {
+                        window::raise(p.id);
+                    }
+                }
+            }
+        }
+    }
+
+    fn sync_borders(&mut self) {
+        if !self.borders_supported {
+            return;
+        }
+        let focused = self.wm.focused_window();
+        let border = &self.config.border;
+        for (id, m) in &mut self.managed {
+            let color = match (border.enabled, focused == Some(*id)) {
+                (false, _) => window::DEFAULT_BORDER,
+                (true, true) => colorref(border.active),
+                (true, false) => colorref(border.inactive),
+            };
+            if m.border.unwrap_or(window::DEFAULT_BORDER) == color {
+                continue;
+            }
+            m.border = Some(color);
+            if let Err(e) = window::set_border(*id, color) {
+                if e.code() == E_INVALIDARG {
+                    log::info!("this version of Windows has no colored borders");
+                    self.borders_supported = false;
+                    return;
+                }
+            }
+        }
+    }
+
+    /// Draws one frame, then waits for the next one.
+    fn animate(&mut self) {
+        for frame in self.animator.tick(Instant::now()) {
+            let Some(m) = self.managed.get(&frame.id) else { continue };
+            if frame.done && m.leaving {
+                self.hide(frame.id);
+            } else if frame.done {
+                let _ = window::place(frame.id, frame.rect, &m.margins);
+            } else {
+                let _ = window::slide(frame.id, frame.rect, &m.margins);
+            }
+        }
+        let start = Instant::now();
+        // SAFETY: no preconditions. Returns at the next screen refresh.
+        let synced = unsafe { DwmFlush() }.is_ok();
+        if !synced || start.elapsed() < Duration::from_millis(1) {
+            std::thread::sleep(Duration::from_millis(8));
+        }
+    }
+}
+
+fn colorref(c: Color) -> u32 {
+    u32::from_le_bytes([c.r, c.g, c.b, 0])
+}
+
+/// Launches a program, a document or a URL, like the Run dialog.
+fn execute(command: &str) -> windows::core::Result<()> {
+    let (program, args) = split_command(command);
+    let (program, args) = (HSTRING::from(program), HSTRING::from(args));
+    let home = std::env::var_os("USERPROFILE").map(HSTRING::from).unwrap_or_default();
+    let mut info = SHELLEXECUTEINFOW {
+        cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
+        fMask: SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI,
+        lpFile: PCWSTR(program.as_ptr()),
+        lpParameters: PCWSTR(args.as_ptr()),
+        lpDirectory: PCWSTR(home.as_ptr()),
+        nShow: SW_SHOWNORMAL.0,
+        ..Default::default()
+    };
+    // SAFETY: the strings outlive the call, which SEE_MASK_NOASYNC makes synchronous.
+    // Shell extensions need COM on this thread, which ends right after.
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let _ = AllowSetForegroundWindow(ASFW_ANY);
+        ShellExecuteExW(&mut info)
+    }
+}
+
+/// Shows an error without blocking the caller. Skipped if one is already on screen.
+pub fn report(message: String) {
+    static OPEN: AtomicBool = AtomicBool::new(false);
+    log::error!("{message}");
+    if OPEN.swap(true, Ordering::Relaxed) {
+        return;
+    }
+    let show = move || {
+        show_error(&message);
+        OPEN.store(false, Ordering::Relaxed);
+    };
+    if std::thread::Builder::new().name("error".into()).spawn(show).is_err() {
+        OPEN.store(false, Ordering::Relaxed);
+    }
+}
+
+/// Shows an error and waits for it to be dismissed.
+pub fn show_error(message: &str) {
+    let style = MB_OK | MB_ICONERROR | MB_TOPMOST | MB_SETFOREGROUND;
+    // SAFETY: both strings are null-terminated and outlive the call.
+    unsafe { MessageBoxW(None, &HSTRING::from(message), &HSTRING::from("Reka"), style) };
+}
