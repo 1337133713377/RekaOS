@@ -135,6 +135,8 @@ impl App {
             report(format!("{e}\n\nLa configuration par défaut est utilisée en attendant."));
             Config::default()
         });
+        // On first run, loading is what created the file.
+        let loaded_stamp = loaded_stamp.or_else(|| files::stamp(&config_path));
         let wm = Wm::new(config.layout.clone(), monitors::list()).ok_or("no usable monitor")?;
         let now = Instant::now();
         let mut app = Self {

@@ -72,7 +72,9 @@ fn stays(what: &str, mut condition: impl FnMut() -> bool) {
 fn testwin() -> PathBuf {
     // Examples are built next to the directory of the test binaries.
     let exe = std::env::current_exe().unwrap();
-    exe.parent().unwrap().with_file_name("examples").join("testwin.exe")
+    let path = exe.parent().unwrap().with_file_name("examples").join("testwin.exe");
+    assert!(path.exists(), "run `cargo build -p reka --example testwin` first");
+    path
 }
 
 /// A test window, closed on drop.
