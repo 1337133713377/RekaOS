@@ -6,6 +6,8 @@
 
 #![cfg(windows)]
 
+use std::collections::BTreeMap;
+use std::ffi::c_void;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output};
@@ -22,7 +24,12 @@ use reka_core::theme::{Palette, Theme};
 use reka_core::{Point, Rect, WindowId};
 use serde_json::{json, Value};
 use windows::core::{s, w, Interface, HSTRING, PCWSTR};
-use windows::Win32::Foundation::{FILETIME, HANDLE, LPARAM, RECT, WAIT_OBJECT_0, WPARAM};
+use windows::Wdk::Foundation::{NtQueryObject, OBJECT_INFORMATION_CLASS};
+use windows::Wdk::System::Threading::{NtQueryInformationProcess, PROCESSINFOCLASS};
+use windows::Win32::Foundation::{
+    CloseHandle, DuplicateHandle, DUPLICATE_SAME_ACCESS, FILETIME, HANDLE, LPARAM, RECT,
+    UNICODE_STRING, WAIT_OBJECT_0, WPARAM,
+};
 use windows::Win32::Security::*;
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, IPersistFile, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED,
@@ -1994,9 +2001,112 @@ fn keeps_nothing() {
         assert!(after.handles < before.handles + 16);
         assert!(after.gdi < before.gdi + 16);
         assert!(after.user < before.user + 16);
-        assert!(after.memory < before.memory + (8 << 20));
+        // The caches of the system fill up at first, however long this lasts.
+        assert!(after.memory < halfway.memory + (8 << 20));
     }
     reka.quit();
+}
+
+/// What each thing leaves behind: this is where to look when the previous test fails.
+#[test]
+fn costs() {
+    let Some(rounds) = std::env::var("REKA_ROUNDS").ok().and_then(|text| text.parse().ok()) else {
+        eprintln!("skipped: set REKA_ROUNDS");
+        return;
+    };
+    let reka = Reka::start_with_bar("costs", WITH_BAR);
+    let first = Window::tile(1);
+    reka.wait_focus(&first);
+    wait_until("the programs", || reka.log().contains("programs"));
+    let open = |panel: &str| {
+        reka.run(&format!("show-{panel}"));
+        reka.wait_panel(panel.trim_end_matches("-menu"));
+        reka.run(&format!("show-{panel}"));
+        reka.wait_no_panel();
+    };
+    let another_window = || {
+        let window = Window::tile(2);
+        reka.wait_focus(&window);
+        drop(window);
+        reka.wait_focus(&first);
+    };
+    let panels =
+        ["binds", "launcher", "overview", "player", "mixer", "calendar", "themes", "power-menu"];
+    for _ in 0..3 {
+        panels.iter().for_each(|panel| open(panel));
+        another_window();
+    }
+    let measure = || {
+        std::thread::sleep(Duration::from_secs(1));
+        (reka.usage(), handle_kinds(HANDLE(reka.process.as_raw_handle())))
+    };
+    let mut before = measure();
+    let mut tell = |what: &str| {
+        let now = measure();
+        let mut kinds = now.1.clone();
+        before.1.iter().for_each(|(kind, count)| *kinds.entry(kind.clone()).or_default() -= count);
+        kinds.retain(|_, count| *count != 0);
+        let kib = (now.0.memory as i64 - before.0.memory as i64) / 1024;
+        eprintln!("cost of {what}: {kib} KiB, handles: {kinds:?}");
+        before = now;
+    };
+    std::thread::sleep(Duration::from_secs(20));
+    tell("20 seconds");
+    for panel in panels {
+        (0..rounds).for_each(|_| open(panel));
+        tell(&format!("{rounds} {panel}"));
+    }
+    (0..rounds).for_each(|_| another_window());
+    tell(&format!("{rounds} windows"));
+    for round in 0..rounds {
+        reka.run(&format!("focus-workspace {}", 2 + round % 5));
+        reka.run("focus-workspace 1");
+    }
+    tell(&format!("{rounds} workspaces"));
+    reka.quit();
+}
+
+/// How many handles of each kind a process has. None in Wine, which does not know.
+fn handle_kinds(process: HANDLE) -> BTreeMap<String, i32> {
+    const HANDLES: PROCESSINFOCLASS = PROCESSINFOCLASS(51);
+    const TYPE: OBJECT_INFORMATION_CLASS = OBJECT_INFORMATION_CLASS(2);
+    #[repr(C)]
+    struct Entry {
+        handle: *mut c_void,
+        counts: [usize; 2],
+        access: u32,
+        kind: u32,
+        attributes: [u32; 2],
+    }
+    let mut list = vec![0usize; 1 << 16];
+    let mut kinds = BTreeMap::new();
+    // SAFETY: the sizes are those of the buffers. The system writes the number of entries, a
+    // reserved value and the entries, then a text that points to the same buffer.
+    unsafe {
+        let (buffer, size) = (list.as_mut_ptr(), size_of_val(&list[..]) as u32);
+        let status = NtQueryInformationProcess(process, HANDLES, buffer.cast(), size, &mut 0);
+        if status.is_err() {
+            return kinds;
+        }
+        for entry in std::slice::from_raw_parts(buffer.add(2).cast::<Entry>(), *buffer) {
+            let (from, ours) = (HANDLE(entry.handle), GetCurrentProcess());
+            let mut copy = HANDLE::default();
+            let copied =
+                DuplicateHandle(process, from, ours, &mut copy, 0, false, DUPLICATE_SAME_ACCESS);
+            let mut name = format!("kind {}", entry.kind);
+            let mut info = [0usize; 128];
+            let size = size_of_val(&info) as u32;
+            let into = Some(info.as_mut_ptr().cast());
+            if copied.is_ok() && NtQueryObject(Some(copy), TYPE, into, size, None).is_ok() {
+                name = (*info.as_ptr().cast::<UNICODE_STRING>()).Buffer.to_string().unwrap();
+            }
+            if copied.is_ok() {
+                let _ = CloseHandle(copy);
+            }
+            *kinds.entry(name).or_default() += 1;
+        }
+    }
+    kinds
 }
 
 /// What a process uses.

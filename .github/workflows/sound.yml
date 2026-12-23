@@ -69,7 +69,7 @@ jobs:
           Start-Service Audiosrv
           Get-PnpDevice -Class MEDIA, AudioEndpoint | Format-Table Status, FriendlyName
       - run: cargo build --locked --release -p reka --bins --example testwin
-      - run: cargo test --locked --release -p reka --test e2e -- --test-threads=1 --show-output --exact mixer visualizer music keeps_nothing
+      - run: cargo test --locked --release -p reka --test e2e -- --test-threads=1 --show-output --exact mixer visualizer music keeps_nothing costs
         env:
           REKA_SOUND: 1
           REKA_ROUNDS: 60
