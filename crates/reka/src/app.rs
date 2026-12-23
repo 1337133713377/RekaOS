@@ -1061,8 +1061,8 @@ impl App {
         for (id, m) in &mut self.managed {
             let color = match (border.enabled, focused == Some(*id)) {
                 (false, _) => window::DEFAULT_BORDER,
-                (true, true) => colorref(border.active),
-                (true, false) => colorref(border.inactive),
+                (true, true) => colorref(border.colors.active),
+                (true, false) => colorref(border.colors.inactive),
             };
             if m.border.unwrap_or(window::DEFAULT_BORDER) == color {
                 continue;

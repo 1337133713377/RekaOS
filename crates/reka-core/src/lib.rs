@@ -11,6 +11,7 @@ pub mod config;
 pub mod geometry;
 pub mod keys;
 pub mod layout;
+pub mod theme;
 pub mod wm;
 
 pub use action::Action;

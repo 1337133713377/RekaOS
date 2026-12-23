@@ -13,6 +13,7 @@ use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use reka::window::{self, Class};
+use reka_core::config::DEFAULT_TOML;
 use reka_core::{Point, Rect, WindowId};
 use serde_json::{json, Value};
 use windows::core::{s, w, HSTRING, PCWSTR};
@@ -639,6 +640,16 @@ fn configuration_is_reloaded() {
     assert!(!bad.status.success());
     assert!(String::from_utf8_lossy(&bad.stderr).contains("gaps-iner"));
     assert!(!reka.ctl(&["no-such-action"]).status.success());
+
+    // The default file of an older version is replaced, unless it was changed.
+    let old = include_str!("data/config-v0.2.0.toml");
+    let changed = old.replace("height = 38", "height = 39");
+    std::fs::write(&path, &changed).unwrap();
+    reka.run("reload-config");
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), changed);
+    std::fs::write(&path, old).unwrap();
+    reka.run("reload-config");
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), DEFAULT_TOML);
     reka.quit();
 }
 

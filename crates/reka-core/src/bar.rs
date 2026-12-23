@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::action::Action;
 use crate::config::{Color, Rgba};
+use crate::theme::Palette;
 use crate::wm::MonitorInfo;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -43,6 +44,19 @@ pub struct BarOptions {
     pub left: Vec<Module>,
     pub center: Vec<Module>,
     pub right: Vec<Module>,
+    /// Colors left out come from the theme.
+    background: Option<Rgba>,
+    module_background: Option<Rgba>,
+    foreground: Option<Color>,
+    muted: Option<Color>,
+    accent: Option<Color>,
+    warning: Option<Color>,
+    #[serde(skip)]
+    pub colors: BarColors,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct BarColors {
     pub background: Rgba,
     pub module_background: Rgba,
     pub foreground: Color,
@@ -53,8 +67,7 @@ pub struct BarOptions {
 
 impl Default for BarOptions {
     fn default() -> Self {
-        let rgb = |r, g, b| Color { r, g, b };
-        Self {
+        let mut options = Self {
             enabled: true,
             position: Edge::Top,
             height: 38,
@@ -72,13 +85,16 @@ impl Default for BarOptions {
                 Module::Battery,
                 Module::Clock,
             ],
-            background: Rgba { color: rgb(0x11, 0x11, 0x1b), alpha: 0 },
-            module_background: Rgba { color: rgb(0x1e, 0x1e, 0x2e), alpha: 0xf2 },
-            foreground: rgb(0xcd, 0xd6, 0xf4),
-            muted: rgb(0x93, 0x99, 0xb2),
-            accent: rgb(0x89, 0xb4, 0xfa),
-            warning: rgb(0xf3, 0x8b, 0xa8),
-        }
+            background: None,
+            module_background: None,
+            foreground: None,
+            muted: None,
+            accent: None,
+            warning: None,
+            colors: BarColors::default(),
+        };
+        options.apply(&Palette::default());
+        options
     }
 }
 
@@ -102,6 +118,29 @@ impl BarOptions {
             }
         }
         Ok(())
+    }
+
+    pub(crate) fn forget_default_colors(&mut self) {
+        let default = Self::default().colors;
+        self.background.take_if(|c| *c == default.background);
+        self.module_background.take_if(|c| *c == default.module_background);
+        self.foreground.take_if(|c| *c == default.foreground);
+        self.muted.take_if(|c| *c == default.muted);
+        self.accent.take_if(|c| *c == default.accent);
+        self.warning.take_if(|c| *c == default.warning);
+    }
+
+    pub(crate) fn apply(&mut self, theme: &Palette) {
+        self.colors = BarColors {
+            background: self.background.unwrap_or(Rgba { color: theme.base, alpha: 0 }),
+            module_background: self
+                .module_background
+                .unwrap_or(Rgba { color: theme.surface, alpha: 0xf2 }),
+            foreground: self.foreground.unwrap_or(theme.text),
+            muted: self.muted.unwrap_or(theme.muted),
+            accent: self.accent.unwrap_or(theme.accent),
+            warning: self.warning.unwrap_or(theme.warning),
+        };
     }
 
     pub fn modules(&self) -> impl Iterator<Item = Module> + '_ {

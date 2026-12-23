@@ -5,7 +5,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
-use reka_core::config::DEFAULT_TOML;
+use reka_core::config::{is_old_default, DEFAULT_TOML};
 use reka_core::Config;
 
 fn env_dir(name: &str) -> io::Result<PathBuf> {
@@ -30,10 +30,11 @@ pub fn data_dir() -> io::Result<PathBuf> {
     Ok(dir)
 }
 
-/// Reads the configuration, writing the default one first if there is none.
+/// Reads the configuration, writing the default one first if there is none, or if the
+/// file is the default one of an older version.
 pub fn load_config(path: &Path) -> Result<Config, String> {
     let fail = |e: io::Error| format!("{}: {e}", path.display());
-    let text = match std::fs::read_to_string(path) {
+    let mut text = match std::fs::read_to_string(path) {
         Ok(text) => text,
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
             if let Some(dir) = path.parent() {
@@ -44,6 +45,14 @@ pub fn load_config(path: &Path) -> Result<Config, String> {
         }
         Err(e) => return Err(fail(e)),
     };
+    if is_old_default(&text) {
+        log::info!("the configuration file was never changed: updating it");
+        // Failing only means that the new options are not listed there.
+        if let Err(e) = write_atomically(path, DEFAULT_TOML.as_bytes()) {
+            log::warn!("could not update it: {e}");
+        }
+        text = DEFAULT_TOML.to_owned();
+    }
     // Notepad may add a byte order mark.
     let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
     Config::parse(text).map_err(|e| format!("{}:\n{e}", path.display()))

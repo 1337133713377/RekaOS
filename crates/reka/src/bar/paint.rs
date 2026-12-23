@@ -8,6 +8,7 @@ use std::mem::size_of;
 
 use reka_core::bar::{arrange, BarOptions, Cell, Edge, Group, Highlight, Icon, Module, Tone, Wish};
 use reka_core::config::Color;
+use reka_core::theme::readable;
 use reka_core::{Rect, Size};
 use windows::core::{w, Result, HSTRING, PCWSTR};
 use windows::Win32::Foundation::RECT;
@@ -211,7 +212,7 @@ impl Painter {
         // Floating boxes keep away from the edge of the screen, and rely on the gaps
         // of the layout on the other side. On a visible bar, they are centered.
         let margin = MARGIN.min(height / 5.0);
-        let (top, box_height) = match (options.background.alpha, options.position) {
+        let (top, box_height) = match (options.colors.background.alpha, options.position) {
             (0, Edge::Top) => (margin, height - margin),
             (0, Edge::Bottom) => (0.0, height - margin),
             _ => (margin / 2.0, height - margin),
@@ -224,7 +225,8 @@ impl Painter {
             self.target.BindDC(surface.dc, &bounds)?;
             self.target.SetDpi(96.0 * scale, 96.0 * scale);
             self.target.BeginDraw();
-            let background = color(options.background.color, options.background.alpha);
+            let background =
+                color(options.colors.background.color, options.colors.background.alpha);
             self.target.Clear(Some(&background));
         }
         let snap = |v: f32| (v * scale).round() / scale;
@@ -365,7 +367,7 @@ impl Painter {
         hovered: Option<usize>,
         options: &BarOptions,
     ) -> Result<Vec<Area>> {
-        let back = options.module_background;
+        let back = options.colors.module_background;
         self.fill(area, RADIUS, back.color, back.alpha);
 
         // Whatever is missing or left goes to the last cell.
@@ -378,10 +380,10 @@ impl Painter {
             let cell_area = Area { x, w, ..area };
             let inner = Area { x: x + 1.0, y: area.y + INSET, w: w - 2.0, h: area.h - 2.0 * INSET };
             match cell.highlight {
-                Highlight::Strong => self.fill(inner, RADIUS - INSET, options.accent, 255),
-                Highlight::Soft => self.fill(inner, RADIUS - INSET, options.muted, 80),
+                Highlight::Strong => self.fill(inner, RADIUS - INSET, options.colors.accent, 255),
+                Highlight::Soft => self.fill(inner, RADIUS - INSET, options.colors.muted, 80),
                 Highlight::None if hovered == Some(index) && cell.click.is_some() => {
-                    self.fill(inner, RADIUS - INSET, options.foreground, 32);
+                    self.fill(inner, RADIUS - INSET, options.colors.foreground, 32);
                 }
                 Highlight::None => {}
             }
@@ -395,7 +397,7 @@ impl Painter {
             }
             if let Some((layout, width)) = &measured.text {
                 let room = (x + w - CELL_PADDING - at).max(0.0);
-                self.text(layout, at, width.min(room), area, options.foreground)?;
+                self.text(layout, at, width.min(room), area, options.colors.foreground)?;
             }
             areas.push(cell_area);
             x += w;
@@ -480,11 +482,13 @@ fn color(c: Color, alpha: u8) -> D2D1_COLOR_F {
 
 fn tone_color(tone: Tone, highlight: Highlight, options: &BarOptions) -> Color {
     match (tone, highlight) {
-        // Dark on the bright background of the highlight.
-        (_, Highlight::Strong) => options.module_background.color,
-        (Tone::Normal, _) => options.foreground,
-        (Tone::Muted, _) => options.muted,
-        (Tone::Warning, _) => options.warning,
+        (_, Highlight::Strong) => {
+            let colors = &options.colors;
+            readable(colors.accent, colors.module_background.color, colors.foreground)
+        }
+        (Tone::Normal, _) => options.colors.foreground,
+        (Tone::Muted, _) => options.colors.muted,
+        (Tone::Warning, _) => options.colors.warning,
     }
 }
 

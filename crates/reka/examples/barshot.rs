@@ -8,6 +8,7 @@ fn main() {}
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     use reka::bar::paint::{collect, Painter, Surface};
     use reka_core::bar::{content, Battery, Network, Screen, Song, Status, Volume};
+    use reka_core::theme::Theme;
     use reka_core::{Config, Size};
 
     let directory = std::path::PathBuf::from(std::env::args().nth(1).ok_or("which directory?")?);
@@ -33,14 +34,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         clock: "mer. 23 déc.  21:07".into(),
     };
     let solid = "[bar]\nbackground = '#11111b'\nposition = 'bottom'";
+    let mut pictures: Vec<(String, String, i32, f64)> = vec![
+        ("large".into(), String::new(), 1920, 1.0),
+        ("scaled".into(), String::new(), 2400, 1.5),
+        ("narrow".into(), String::new(), 1024, 1.0),
+        ("solid".into(), solid.into(), 1600, 1.0),
+    ];
+    for theme in Theme::ALL {
+        pictures.push((format!("theme-{theme}"), format!("theme = '{theme}'"), 1280, 1.0));
+    }
     let mut painter = Painter::new()?;
-    for (name, text, width, scale) in [
-        ("large", "", 1920, 1.0),
-        ("scaled", "", 2400, 1.5),
-        ("narrow", "", 1024, 1.0),
-        ("solid", solid, 1600, 1.0),
-    ] {
-        let options = Config::parse(text)?.bar;
+    for (name, text, width, scale) in pictures {
+        let options = Config::parse(&text)?.bar;
         let show = |module| content(module, &screen, &status, Some(&song));
         let size = Size { w: width, h: options.thickness(scale) };
         let surface = Surface::new(size)?;

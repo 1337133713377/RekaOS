@@ -1,0 +1,179 @@
+# Configuration de Reka. Le fichier est relu automatiquement à chaque sauvegarde ;
+# en cas d'erreur, l'ancienne configuration reste active.
+#
+#   rekactl check      vérifie ce fichier sans rien appliquer
+#   rekactl actions    liste toutes les actions utilisables dans [binds]
+
+# Touche représentée par « Mod » dans les raccourcis : "super" (Windows) ou "alt".
+mod = "super"
+
+# Commandes lancées au démarrage de Reka.
+startup = []
+
+[layout]
+# Disposition des nouveaux workspaces :
+#   "scrolling"  colonnes sur une bande horizontale infinie, comme niri
+#   "dwindle"    chaque fenêtre coupe la précédente en deux, comme Hyprland
+default = "scrolling"
+
+# Espaces en pixels logiques (mis à l'échelle selon le DPI de chaque écran).
+gaps-inner = 8
+gaps-outer = 8
+
+# Largeur d'une nouvelle colonne, et largeurs parcourues par « cycle-width ».
+default-column-width = 0.5
+preset-column-widths = [0.33333, 0.5, 0.66667]
+
+# "never" : défile juste assez pour montrer la colonne active.
+# "always" : garde la colonne active au centre.
+center-focused-column = "never"
+# Centre la colonne quand elle est seule sur le workspace.
+center-single-column = false
+
+[animations]
+enabled = true
+duration-ms = 180
+# "linear", "ease-out-cubic" ou "ease-out-expo"
+curve = "ease-out-cubic"
+
+# Couleur du contour des fenêtres. Windows 11 uniquement ; ignoré sur Windows 10.
+[border]
+enabled = true
+active = "#89b4fa"
+inactive = "#45475a"
+
+# Barre d'état, en haut de chaque écran.
+[bar]
+enabled = true
+# "top" ou "bottom"
+position = "top"
+# En pixels logiques, comme les espaces.
+height = 38
+font = "Segoe UI"
+font-size = 13
+
+# Modules, de gauche à droite dans chaque zone. Retirez ceux dont vous ne voulez pas.
+#   workspaces  clic : y aller ; molette : précédent, suivant
+#   window      titre de la fenêtre active
+#   music       tout lecteur qui s'annonce à Windows : Spotify, navigateurs...
+#               (pas VLC 3) ; masqué quand il n'y en a aucun
+#   cpu, memory clic : gestionnaire des tâches
+#   network     clic : paramètres réseau
+#   volume      clic : couper le son ; molette : régler ; clic droit : paramètres
+#   battery     masqué sur un PC sans batterie
+#   clock       date et heure
+left = ["workspaces", "window"]
+center = ["music"]
+right = ["cpu", "memory", "network", "volume", "battery", "clock"]
+
+# Formats de Windows : "HH:mm:ss" pour les secondes, "dddd d MMMM" pour la date
+# complète, "" pour masquer.
+time-format = "HH:mm"
+date-format = "ddd d MMM"
+
+# Deux chiffres de plus règlent l'opacité, de 00 (invisible) à ff.
+background = "#11111b00"
+module-background = "#1e1e2ef2"
+foreground = "#cdd6f4"
+muted = "#9399b2"
+accent = "#89b4fa"
+warning = "#f38ba8"
+
+[behavior]
+# Donne le focus à la fenêtre sous la souris.
+focus-follows-mouse = false
+# Comment masquer les fenêtres des autres workspaces :
+#   "auto"       la méthode interne de Windows, sinon hors de l'écran
+#   "offscreen"  toujours hors de l'écran
+hide-method = "auto"
+
+# Règles par fenêtre. exe, class et title sont des expressions régulières,
+# insensibles à la casse ; toutes celles qui sont présentes doivent correspondre.
+# mode : "tile", "float" ou "ignore". workspace et column-width sont facultatifs.
+# Elles s'appliquent aux fenêtres au moment où elles s'ouvrent.
+[[rules]]
+exe = '^(calculatorapp|calc)\.exe$'
+mode = "float"
+
+[[rules]]
+title = '^(picture-in-picture|incrustation vidéo|image dans l.image)$'
+mode = "ignore"
+
+# [[rules]]
+# exe = '^discord\.exe$'
+# workspace = 9
+# column-width = 0.66667
+
+[binds]
+"Mod+Return" = "spawn wt.exe"
+"Mod+Q" = "close-window"
+
+# Focus
+"Mod+Left" = "focus-left"
+"Mod+Right" = "focus-right"
+"Mod+Up" = "focus-up"
+"Mod+Down" = "focus-down"
+"Mod+Home" = "focus-column-first"
+"Mod+End" = "focus-column-last"
+
+# Déplacer
+"Mod+Shift+Left" = "move-left"
+"Mod+Shift+Right" = "move-right"
+"Mod+Shift+Up" = "move-up"
+"Mod+Shift+Down" = "move-down"
+# Empiler dans la colonne voisine, ou sortir de la pile
+"Mod+Shift+Home" = "consume-or-expel-left"
+"Mod+Shift+End" = "consume-or-expel-right"
+
+# Redimensionner
+"Mod+Ctrl+Left" = "resize-width -5%"
+"Mod+Ctrl+Right" = "resize-width +5%"
+"Mod+Ctrl+Up" = "resize-height -5%"
+"Mod+Ctrl+Down" = "resize-height +5%"
+"Mod+C" = "cycle-width"
+
+# État et disposition
+"Mod+F" = "maximize-column"
+"Mod+Shift+F" = "toggle-fullscreen"
+"Mod+T" = "toggle-floating"
+"Mod+Shift+T" = "switch-focus-floating"
+"Mod+Y" = "toggle-layout"
+"Mod+J" = "toggle-split"
+
+# Écrans. Au bord d'un écran, « focus-* » et « move-* » passent déjà au suivant.
+"Mod+Ctrl+Shift+Left" = "move-to-monitor-left"
+"Mod+Ctrl+Shift+Right" = "move-to-monitor-right"
+"Mod+Ctrl+Shift+Up" = "move-to-monitor-up"
+"Mod+Ctrl+Shift+Down" = "move-to-monitor-down"
+
+# Workspaces
+"Mod+PageDown" = "focus-workspace-next"
+"Mod+PageUp" = "focus-workspace-prev"
+"Mod+Backspace" = "focus-workspace-last"
+"Mod+1" = "focus-workspace 1"
+"Mod+2" = "focus-workspace 2"
+"Mod+3" = "focus-workspace 3"
+"Mod+4" = "focus-workspace 4"
+"Mod+5" = "focus-workspace 5"
+"Mod+6" = "focus-workspace 6"
+"Mod+7" = "focus-workspace 7"
+"Mod+8" = "focus-workspace 8"
+"Mod+9" = "focus-workspace 9"
+"Mod+0" = "focus-workspace 10"
+"Mod+Shift+1" = "move-to-workspace 1"
+"Mod+Shift+2" = "move-to-workspace 2"
+"Mod+Shift+3" = "move-to-workspace 3"
+"Mod+Shift+4" = "move-to-workspace 4"
+"Mod+Shift+5" = "move-to-workspace 5"
+"Mod+Shift+6" = "move-to-workspace 6"
+"Mod+Shift+7" = "move-to-workspace 7"
+"Mod+Shift+8" = "move-to-workspace 8"
+"Mod+Shift+9" = "move-to-workspace 9"
+"Mod+Shift+0" = "move-to-workspace 10"
+
+# Session
+"Mod+B" = "toggle-bar"
+"Mod+Shift+R" = "reload-config"
+# Suspend tous les raccourcis de Reka, par exemple pour un jeu. Refaire pour revenir.
+"Mod+Escape" = "toggle-binds"
+"Mod+Shift+E" = "quit"

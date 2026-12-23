@@ -1,22 +1,47 @@
 //! Configuration file: parsing, validation and window rules.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::time::Duration;
 
 use regex::{Regex, RegexBuilder};
 use serde::Deserialize;
 
-use crate::action::MAX_WORKSPACE;
+use crate::action::{Action, MAX_WORKSPACE};
 use crate::anim::Curve;
 use crate::bar::BarOptions;
 use crate::keys::{Binds, KeyCombo, ModKey};
 use crate::layout::{CenterFocused, LayoutKind};
+use crate::theme::{Palette, Theme};
 
 /// The commented file written on first run. Also the source of the default binds.
 pub const DEFAULT_TOML: &str = include_str!("../../../config/default.toml");
 
+/// Version of the file format, for files to say which default bindings they know of.
+const VERSION: u32 = 3;
+
+/// Default bindings that appeared with each version. Older files get them too, as long
+/// as nothing in there uses the same keys or does the same thing.
+const NEW_BINDS: &[(u32, &[&str])] = &[(2, &["Mod+B"])];
+
+/// Digests of the previous [`DEFAULT_TOML`]s, from [`digest`].
+const OLD_DEFAULTS: [u64; 2] = [0x8002_4732_a1eb_9a09, 0xda45_0ebc_2937_6726];
+
+/// Whether the text is the default file of an older version, that the user never
+/// changed: it can be replaced with the current one without losing anything.
+pub fn is_old_default(text: &str) -> bool {
+    OLD_DEFAULTS.contains(&digest(text))
+}
+
+/// FNV-1a, ignoring the kind of line endings.
+fn digest(text: &str) -> u64 {
+    text.bytes().filter(|b| *b != b'\r').fold(0xcbf2_9ce4_8422_2325, |hash, byte| {
+        (hash ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3)
+    })
+}
+
 #[derive(Clone, Debug)]
 pub struct Config {
+    pub theme: Palette,
     pub layout: LayoutOptions,
     pub animations: Animations,
     pub border: Border,
@@ -74,7 +99,7 @@ impl Animations {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Color {
     pub r: u8,
     pub g: u8,
@@ -103,7 +128,7 @@ impl<'de> Deserialize<'de> for Color {
 }
 
 /// A color that may be translucent: `#89b4fa` or `#89b4fa80`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Rgba {
     pub color: Color,
     pub alpha: u8,
@@ -134,21 +159,44 @@ impl<'de> Deserialize<'de> for Rgba {
     }
 }
 
+/// Colors left out come from the theme.
 #[derive(Clone, Debug, Deserialize)]
 #[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
 pub struct Border {
     pub enabled: bool,
+    active: Option<Color>,
+    inactive: Option<Color>,
+    #[serde(skip)]
+    pub colors: BorderColors,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct BorderColors {
     pub active: Color,
     pub inactive: Color,
 }
 
 impl Default for Border {
     fn default() -> Self {
-        Self {
-            enabled: true,
-            active: Color { r: 0x89, g: 0xb4, b: 0xfa },
-            inactive: Color { r: 0x45, g: 0x47, b: 0x5a },
-        }
+        let mut border =
+            Self { enabled: true, active: None, inactive: None, colors: BorderColors::default() };
+        border.apply(&Palette::default());
+        border
+    }
+}
+
+impl Border {
+    fn forget_default_colors(&mut self) {
+        let default = Self::default().colors;
+        self.active.take_if(|c| *c == default.active);
+        self.inactive.take_if(|c| *c == default.inactive);
+    }
+
+    fn apply(&mut self, theme: &Palette) {
+        self.colors = BorderColors {
+            active: self.active.unwrap_or(theme.accent),
+            inactive: self.inactive.unwrap_or(theme.overlay),
+        };
     }
 }
 
@@ -222,8 +270,13 @@ impl Default for Config {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "kebab-case")]
 struct RawConfig {
+    /// Files written before this existed do not have it.
+    #[serde(default = "first_version")]
+    version: u32,
     #[serde(default, rename = "mod")]
     mod_key: ModKey,
+    #[serde(default)]
+    theme: Theme,
     #[serde(default)]
     startup: Vec<String>,
     #[serde(default)]
@@ -253,10 +306,18 @@ struct RawRule {
     column_width: Option<f64>,
 }
 
+const fn first_version() -> u32 {
+    1
+}
+
+/// In the place of an action, leaves the keys to Windows.
+const NO_ACTION: &str = "none";
+
 const MAX_GAP: u16 = 500;
 
 impl RawConfig {
-    fn validate(self) -> Result<Config, String> {
+    fn validate(mut self) -> Result<Config, String> {
+        let binds = self.binds()?;
         let layout = self.layout;
         for (name, gap) in [("gaps-inner", layout.gaps_inner), ("gaps-outer", layout.gaps_outer)] {
             if gap > MAX_GAP {
@@ -274,6 +335,14 @@ impl RawConfig {
             return Err("animations.duration-ms: must be at most 2000".into());
         }
         self.bar.validate()?;
+        let theme = self.theme.palette();
+        if self.version < VERSION {
+            // They came with every color written down, which would hide the theme.
+            self.bar.forget_default_colors();
+            self.border.forget_default_colors();
+        }
+        self.bar.apply(&theme);
+        self.border.apply(&theme);
 
         let rules = self
             .rules
@@ -282,23 +351,8 @@ impl RawConfig {
             .map(|(i, rule)| rule.validate().map_err(|e| format!("rules[{i}]: {e}")))
             .collect::<Result<_, _>>()?;
 
-        let raw_binds = match self.binds {
-            Some(binds) => binds,
-            None => toml::from_str::<RawConfig>(DEFAULT_TOML)
-                .map_err(|e| e.to_string())?
-                .binds
-                .unwrap_or_default(),
-        };
-        let mut binds = Binds::new();
-        for (keys, action) in &raw_binds {
-            let combo = KeyCombo::parse(keys, self.mod_key).map_err(|e| format!("binds: {e}"))?;
-            let action = action.parse().map_err(|e| format!("binds.\"{keys}\": {e}"))?;
-            if binds.insert(combo, action).is_some() {
-                return Err(format!("binds: `{combo}` is bound twice (once as `{keys}`)"));
-            }
-        }
-
         Ok(Config {
+            theme,
             layout,
             animations: self.animations,
             border: self.border,
@@ -309,6 +363,51 @@ impl RawConfig {
             startup: self.startup,
         })
     }
+
+    fn binds(&mut self) -> Result<Binds, String> {
+        let default = || {
+            let file: RawConfig = toml::from_str(DEFAULT_TOML).map_err(|e| e.to_string())?;
+            Ok::<_, String>(file.binds.unwrap_or_default())
+        };
+        let Some(written) = self.binds.take() else {
+            return parse_binds(&default()?, self.mod_key).map(|(binds, _)| binds);
+        };
+        let (mut binds, freed) = parse_binds(&written, self.mod_key)?;
+        if self.version < VERSION {
+            let (mut new, _) = parse_binds(&default()?, self.mod_key)?;
+            let versions = NEW_BINDS.iter().filter(|(version, _)| *version > self.version);
+            for keys in versions.flat_map(|(_, keys)| *keys) {
+                let combo = KeyCombo::parse(keys, self.mod_key)?;
+                let Some(action) = new.remove(&combo) else { continue };
+                let taken = binds.contains_key(&combo) || freed.contains(&combo);
+                if !taken && !binds.values().any(|a| *a == action) {
+                    binds.insert(combo, action);
+                }
+            }
+        }
+        Ok(binds)
+    }
+}
+
+/// The bindings, and the keys that are explicitly left alone.
+fn parse_binds(
+    raw: &BTreeMap<String, String>,
+    mod_key: ModKey,
+) -> Result<(Binds, HashSet<KeyCombo>), String> {
+    let (mut binds, mut freed) = (Binds::new(), HashSet::new());
+    for (keys, action) in raw {
+        let combo = KeyCombo::parse(keys, mod_key).map_err(|e| format!("binds: {e}"))?;
+        if binds.contains_key(&combo) || freed.contains(&combo) {
+            return Err(format!("binds: `{combo}` is bound twice (once as `{keys}`)"));
+        }
+        if action.trim() == NO_ACTION {
+            freed.insert(combo);
+        } else {
+            let action: Action = action.parse().map_err(|e| format!("binds.\"{keys}\": {e}"))?;
+            binds.insert(combo, action);
+        }
+    }
+    Ok((binds, freed))
 }
 
 impl RawRule {
@@ -370,8 +469,8 @@ mod tests {
         assert_eq!(file.layout.center_single_column, empty.layout.center_single_column);
         assert_eq!(file.animations.duration(), empty.animations.duration());
         assert_eq!(file.animations.curve, empty.animations.curve);
-        assert_eq!(file.border.active, empty.border.active);
-        assert_eq!(file.border.inactive, empty.border.inactive);
+        assert_eq!(file.theme, empty.theme);
+        assert_eq!(file.border.colors, empty.border.colors);
         assert_eq!(file.bar, empty.bar);
         assert_eq!(file.behavior.focus_follows_mouse, empty.behavior.focus_follows_mouse);
         assert_eq!(file.behavior.hide_method, empty.behavior.hide_method);
@@ -380,15 +479,73 @@ mod tests {
     #[test]
     fn translucent_colors() {
         let c = Config::parse("[bar]\nbackground = '#0102037f'\nmodule-background = '#010203'");
-        let bar = c.unwrap().bar;
+        let bar = c.unwrap().bar.colors;
         let color = Color { r: 1, g: 2, b: 3 };
         assert_eq!(bar.background, Rgba { color, alpha: 0x7f });
         assert_eq!(bar.module_background, Rgba { color, alpha: 0xff });
     }
 
     #[test]
+    fn themes_apply_to_what_is_not_written() {
+        let nord = Theme::Nord.palette();
+        let c = Config::parse("theme = 'nord'\n[bar]\naccent = '#010203'").unwrap();
+        assert_eq!(c.theme, nord);
+        assert_eq!(c.border.colors, BorderColors { active: nord.accent, inactive: nord.overlay });
+        assert_eq!(c.bar.colors.accent, Color { r: 1, g: 2, b: 3 });
+        assert_eq!(c.bar.colors.foreground, nord.text);
+        // Translucent parts stay so.
+        assert_eq!(c.bar.colors.background, Rgba { color: nord.base, alpha: 0 });
+
+        // Older files have the default colors written down, but not on purpose.
+        let old = "theme = 'nord'\n[border]\nactive = '#89b4fa'\ninactive = '#010203'";
+        let c = Config::parse(old).unwrap();
+        assert_eq!(c.border.colors.active, nord.accent);
+        assert_eq!(c.border.colors.inactive, Color { r: 1, g: 2, b: 3 });
+        let recent = Config::parse(&format!("version = {VERSION}\n{old}")).unwrap();
+        assert_eq!(recent.border.colors.active, Color { r: 0x89, g: 0xb4, b: 0xfa });
+    }
+
+    #[test]
+    fn untouched_old_files_are_recognized() {
+        assert!(!is_old_default(DEFAULT_TOML));
+        assert_eq!(digest("a\r\nb"), digest("a\nb"));
+        assert_ne!(digest("ab"), digest("ba"));
+    }
+
+    #[test]
+    fn older_files_get_the_new_bindings() {
+        let bind = |c: &Config, keys: &str| {
+            c.binds.get(&KeyCombo::parse(keys, ModKey::Super).unwrap()).cloned()
+        };
+        let old = Config::parse("[binds]\n'Mod+Q' = 'close-window'").unwrap();
+        assert_eq!(bind(&old, "Mod+B"), Some(Action::ToggleBar));
+        // Not the ones that were there from the start: they were removed on purpose.
+        assert_eq!(bind(&old, "Mod+F"), None);
+        // Neither when the keys are taken, or explicitly free, nor twice.
+        for line in ["'Mod+B' = 'quit'", "'Mod+B' = 'none'", "'Mod+F9' = 'toggle-bar'"] {
+            let c = Config::parse(&format!("[binds]\n{line}")).unwrap();
+            assert_ne!(bind(&c, "Mod+B"), Some(Action::ToggleBar), "{line}");
+        }
+        // A recent file means what it says.
+        let recent = format!("version = {VERSION}\n[binds]\n'Mod+Q' = 'close-window'");
+        assert_eq!(Config::parse(&recent).unwrap().binds.len(), 1);
+    }
+
+    #[test]
+    fn new_bindings_are_in_the_default_file() {
+        let default = Config::default();
+        for keys in NEW_BINDS.iter().flat_map(|(_, keys)| *keys) {
+            let combo = KeyCombo::parse(keys, ModKey::Super).unwrap();
+            assert!(default.binds.contains_key(&combo), "{keys}");
+        }
+        assert!(DEFAULT_TOML.contains(&format!("\nversion = {VERSION}\n")));
+        assert!(NEW_BINDS.iter().all(|(version, _)| *version <= VERSION));
+    }
+
+    #[test]
     fn mod_key_applies_to_binds() {
-        let c = Config::parse("mod = 'alt'\n[binds]\n'Mod+Left' = 'focus-left'").unwrap();
+        let text = "mod = 'alt'\n[binds]\n'Mod+Left' = 'focus-left'";
+        let c = Config::parse(&format!("version = {VERSION}\n{text}")).unwrap();
         let combo = KeyCombo::parse("Alt+Left", ModKey::Super).unwrap();
         assert_eq!(c.binds.len(), 1);
         assert_eq!(c.binds.get(&combo), Some(&Action::Focus(Direction::Left)));
@@ -429,6 +586,7 @@ mod tests {
             ("[layout]\npreset-column-widths = [0.5, 0.3]", "increasing"),
             ("[layout]\ndefault = 'grid'", "grid"),
             ("[animations]\nduration-ms = 60000", "duration-ms"),
+            ("theme = 'blue'", "catppuccin-mocha"),
             ("[border]\nactive = 'red'", "red"),
             ("[border]\nactive = '#+12345'", "#+12345"),
             ("[bar]\nheight = 5", "bar.height"),

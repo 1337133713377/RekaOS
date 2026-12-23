@@ -4,8 +4,18 @@
 #   rekactl check      vérifie ce fichier sans rien appliquer
 #   rekactl actions    liste toutes les actions utilisables dans [binds]
 
+# Version de ce fichier, à laisser telle quelle : les raccourcis apparus après elle sont
+# ajoutés d'office si leurs touches sont libres.
+version = 3
+
 # Touche représentée par « Mod » dans les raccourcis : "super" (Windows) ou "alt".
 mod = "super"
+
+# Couleurs de tout ce que Reka dessine : "catppuccin-mocha", "catppuccin-macchiato",
+# "catppuccin-frappe", "catppuccin-latte" (clair), "dracula", "everforest", "gruvbox",
+# "gruvbox-light" (clair), "kanagawa", "nord", "oled", "one-dark", "rose-pine",
+# "rose-pine-dawn" (clair), "solarized" ou "tokyo-night".
+theme = "catppuccin-mocha"
 
 # Commandes lancées au démarrage de Reka.
 startup = []
@@ -39,8 +49,9 @@ curve = "ease-out-cubic"
 # Couleur du contour des fenêtres. Windows 11 uniquement ; ignoré sur Windows 10.
 [border]
 enabled = true
-active = "#89b4fa"
-inactive = "#45475a"
+# Pour remplacer celles du thème :
+# active = "#89b4fa"
+# inactive = "#45475a"
 
 # Barre d'état, en haut de chaque écran.
 [bar]
@@ -71,13 +82,14 @@ right = ["cpu", "memory", "network", "volume", "battery", "clock"]
 time-format = "HH:mm"
 date-format = "ddd d MMM"
 
-# Deux chiffres de plus règlent l'opacité, de 00 (invisible) à ff.
-background = "#11111b00"
-module-background = "#1e1e2ef2"
-foreground = "#cdd6f4"
-muted = "#9399b2"
-accent = "#89b4fa"
-warning = "#f38ba8"
+# Pour remplacer les couleurs du thème. Deux chiffres de plus règlent l'opacité des deux
+# premières, de 00 (invisible) à ff.
+# background = "#11111b00"
+# module-background = "#1e1e2ef2"
+# foreground = "#cdd6f4"
+# muted = "#9399b2"
+# accent = "#89b4fa"
+# warning = "#f38ba8"
 
 [behavior]
 # Donne le focus à la fenêtre sous la souris.
@@ -104,6 +116,7 @@ mode = "ignore"
 # workspace = 9
 # column-width = 0.66667
 
+# Pour rendre des touches à Windows : "Mod+B" = "none".
 [binds]
 "Mod+Return" = "spawn wt.exe"
 "Mod+Q" = "close-window"
