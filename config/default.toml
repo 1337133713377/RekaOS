@@ -33,6 +33,7 @@ hide-taskbar = false
 # Disposition des nouveaux workspaces :
 #   "scrolling"  colonnes sur une bande horizontale infinie, comme niri
 #   "dwindle"    chaque fenêtre coupe la précédente en deux, comme Hyprland
+#   "master"     une grande fenêtre, et les autres empilées à côté
 default = "scrolling"
 
 # Espaces en pixels logiques (mis à l'échelle selon le DPI de chaque écran).

@@ -103,16 +103,8 @@ const SIMPLE: &[(&str, Action, &str)] = &[
         "passer des tuiles aux fenêtres flottantes",
     ),
     ("focus-window-last", Action::FocusWindowLast, "revenir à la fenêtre précédente"),
-    (
-        "move-left",
-        Action::Move(Left),
-        "déplacer à gauche la colonne (scrolling) ou la fenêtre (dwindle)",
-    ),
-    (
-        "move-right",
-        Action::Move(Right),
-        "déplacer à droite la colonne (scrolling) ou la fenêtre (dwindle)",
-    ),
+    ("move-left", Action::Move(Left), "déplacer à gauche la fenêtre, ou sa colonne (scrolling)"),
+    ("move-right", Action::Move(Right), "déplacer à droite la fenêtre, ou sa colonne (scrolling)"),
     ("move-up", Action::Move(Up), "déplacer la fenêtre vers le haut"),
     ("move-down", Action::Move(Down), "déplacer la fenêtre vers le bas"),
     (
@@ -154,7 +146,7 @@ const SIMPLE: &[(&str, Action, &str)] = &[
         "centrer la colonne (scrolling) ou la fenêtre flottante",
     ),
     ("reset-sizes", Action::ResetSizes, "remettre les fenêtres du workspace à leur taille"),
-    ("toggle-split", Action::ToggleSplit, "changer le sens de la découpe (dwindle)"),
+    ("toggle-split", Action::ToggleSplit, "changer le sens de la découpe (dwindle, master)"),
     ("toggle-layout", Action::ToggleLayout, "changer la disposition du workspace"),
     ("toggle-floating", Action::ToggleFloating, "fenêtre flottante ou en tuile"),
     ("toggle-fullscreen", Action::ToggleFullscreen, "plein écran"),
@@ -236,7 +228,7 @@ const SIMPLE: &[(&str, Action, &str)] = &[
 const PARAMETRIC: &[(&str, &str)] = &[
     ("resize-width <±N%>", "élargir ou rétrécir la fenêtre"),
     ("resize-height <±N%>", "agrandir ou réduire la hauteur de la fenêtre"),
-    ("set-layout <scrolling|dwindle>", "choisir la disposition du workspace"),
+    ("set-layout <scrolling|dwindle|master>", "choisir la disposition du workspace"),
     ("focus-window <id>", "aller à une fenêtre, d'après `rekactl get windows`"),
     ("focus-workspace <1-99>", "aller à un workspace, créé au besoin"),
     ("move-to-workspace <1-99>", "envoyer la fenêtre dans un workspace et la suivre"),

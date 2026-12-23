@@ -1,7 +1,7 @@
 //! Hyprland-style layout: each new window splits the focused one in two.
 
-use super::{LayoutCtx, Place, MAX_SHARE, MIN_SHARE};
-use crate::geometry::{neighbor, Candidate, Direction, Rect, Size};
+use super::{closest, LayoutCtx, Place, MAX_SHARE, MIN_SHARE};
+use crate::geometry::{Direction, Rect, Size};
 use crate::wm::WindowId;
 
 #[derive(Clone, Debug)]
@@ -183,7 +183,8 @@ impl Dwindle {
         let new = Box::new(Node::Leaf(id));
         let before = matches!(place.side, Direction::Left | Direction::Up);
         let (first, second) = if before { (new, old) } else { (old, new) };
-        let ratio = if before { place.share } else { 1.0 - place.share };
+        let share = place.share.clamp(MIN_SHARE, MAX_SHARE);
+        let ratio = if before { share } else { 1.0 - share };
         *node = Node::Split { horizontal: place.side.is_horizontal(), ratio, first, second };
         self.focused = Some(id);
         true
@@ -301,14 +302,7 @@ impl Dwindle {
     }
 
     pub fn neighbor(&self, dir: Direction, ctx: &LayoutCtx) -> Option<WindowId> {
-        let focused = self.focused?;
-        let from = self.rect_of(focused, ctx)?;
-        let candidates = self.arrange(ctx).into_iter().map(|(item, rect)| Candidate {
-            item,
-            rect,
-            recency: (ctx.recency)(item),
-        });
-        neighbor(from, candidates.filter(|c| c.item != focused), dir, false)
+        closest(self.arrange(ctx), self.focused?, dir, ctx)
     }
 
     pub fn move_focused(&mut self, dir: Direction, ctx: &LayoutCtx) -> bool {

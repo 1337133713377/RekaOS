@@ -138,6 +138,7 @@ fn families(binds: &Binds) -> Vec<Family> {
         one(SIZES, ToggleLayout),
         many(SIZES, vec![SetLayout(crate::LayoutKind::Scrolling)], "Disposition scrolling"),
         many(SIZES, vec![SetLayout(crate::LayoutKind::Dwindle)], "Disposition dwindle"),
+        many(SIZES, vec![SetLayout(crate::LayoutKind::Master)], "Disposition master"),
         one(SIZES, ToggleSplit),
         many(WORKSPACES, numbers(FocusWorkspace), "Aller au workspace"),
         many(WORKSPACES, numbers(MoveToWorkspace), "Y envoyer la fenêtre"),

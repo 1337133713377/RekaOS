@@ -898,7 +898,7 @@ impl Wm {
 
         let share = match &ws.tiling {
             Tiling::Scrolling(l) => l.own_share(id),
-            Tiling::Dwindle(_) => None,
+            Tiling::Dwindle(_) | Tiling::Master(_) => None,
         };
         ws.floating.retain(|f| *f != id);
         ws.tiling.remove(id, &recency);
@@ -1044,8 +1044,10 @@ impl Wm {
             Action::ToggleSplit => {
                 let n = self.focused_workspace();
                 if let (true, Some(ws)) = (self.tile_focused(), self.workspaces.get_mut(&n)) {
-                    if let Tiling::Dwindle(l) = &mut ws.tiling {
-                        l.toggle_split();
+                    match &mut ws.tiling {
+                        Tiling::Dwindle(l) => l.toggle_split(),
+                        Tiling::Master(l) => l.toggle_split(),
+                        Tiling::Scrolling(_) => {}
                     }
                 }
             }
@@ -1054,6 +1056,7 @@ impl Wm {
                     self.workspaces.get(&self.focused_workspace()).map(|ws| ws.tiling.kind());
                 self.set_layout(match current {
                     Some(LayoutKind::Scrolling) => LayoutKind::Dwindle,
+                    Some(LayoutKind::Dwindle) => LayoutKind::Master,
                     _ => LayoutKind::Scrolling,
                 });
             }

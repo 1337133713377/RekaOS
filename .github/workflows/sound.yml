@@ -69,18 +69,22 @@ jobs:
           Start-Service Audiosrv
           Get-PnpDevice -Class MEDIA, AudioEndpoint | Format-Table Status, FriendlyName
       - run: cargo build --locked --release -p reka --bins --example testwin
-      - run: cargo test --locked --release -p reka --test e2e -- --test-threads=1 --show-output --exact mixer visualizer music
+      - run: cargo test --locked --release -p reka --test e2e -- --test-threads=1 --show-output --exact mixer visualizer music keeps_nothing
         env:
           REKA_SOUND: 1
+          REKA_ROUNDS: 60
       - name: Take pictures of a real session
+        if: ${{ !cancelled() }}
         continue-on-error: true
         timeout-minutes: 5
         run: .github/demo/demo.ps1 target/release demo
       - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() }}
         with:
           name: demo-${{ matrix.os }}
           path: demo
       - name: Print the pictures
+        if: ${{ !cancelled() }}
         continue-on-error: true
         run: |
           Add-Type -AssemblyName System.Drawing

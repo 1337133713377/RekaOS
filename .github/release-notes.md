@@ -7,11 +7,14 @@ Gestionnaire de fenêtres en tuiles pour Windows 10 et 11 (64 bits), dans l'espr
 - Des barres qui suivent le son dans la barre d'état, comme cava. Il n'est écouté que pendant la musique, et jamais enregistré.
 - Le volume de chaque application et le choix de la sortie (`Win+Ctrl+V`, ou clic droit sur le volume).
 
+**Fenêtres**
+- Une troisième disposition, `master` : une grande fenêtre, et les autres empilées à côté. `Win+Y` passe de l'une à l'autre.
+- `Win` + souris : déplacer (clic gauche), redimensionner (clic droit), changer de workspace (molette).
+
 **Se déplacer**
 - `Win+D` : un lanceur d'applications, de fenêtres et d'actions, qui calcule aussi.
 - `Win+O` ou `Win+Tab` : tous les workspaces de loin, avec leurs fenêtres en direct.
 - `Win+S` : le scratchpad, un workspace qui descend par-dessus les autres.
-- `Win` + souris : déplacer (clic gauche), redimensionner (clic droit), changer de workspace (molette).
 - Les workspaces glissent l'un vers l'autre, et peuvent avoir un nom.
 - `Win+F1` : tous les raccourcis, aussi affichés au premier lancement.
 

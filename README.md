@@ -3,10 +3,11 @@
 Un gestionnaire de fenêtres en tuiles pour Windows 10 et 11, dans l'esprit de
 [niri](https://github.com/YaLTeR/niri) et [Hyprland](https://hypr.land).
 
-- **Deux dispositions**, interchangeables à chaud sur chaque workspace :
+- **Trois dispositions**, interchangeables à chaud sur chaque workspace :
   - `scrolling`, comme niri : des colonnes sur une bande horizontale infinie. Ouvrir
     une fenêtre ne redimensionne jamais les autres, la vue défile.
   - `dwindle`, comme Hyprland : chaque fenêtre coupe la précédente en deux.
+  - `master` : une grande fenêtre, et les autres empilées à côté.
 - **Workspaces** dynamiques, avec un nom si on veut, répartis sur les écrans. Débrancher un
   écran déplace les siens, le rebrancher les lui rend.
 - **Clavier d'abord**, avec la touche Windows. Fonctionne en AZERTY.
@@ -69,7 +70,7 @@ modifier la configuration, de suspendre les raccourcis et de lancer Reka avec Wi
 | `Win+T` | fenêtre flottante ou en tuile |
 | `Win+Maj+T` | passer des tuiles aux fenêtres flottantes |
 | `Win+Y` | changer de disposition |
-| `Win+J` | changer le sens de la découpe (`dwindle`) |
+| `Win+J` | changer le sens de la découpe (`dwindle`, `master`) |
 | `Win+1` … `Win+0` | aller au workspace 1 … 10 |
 | `Win+Maj+1` … | y envoyer la fenêtre |
 | `Win+Page suivante` / `précédente` | workspace suivant / précédent |

@@ -2,7 +2,7 @@
 //!
 //! Opening a window never resizes the others; the view scrolls instead.
 
-use super::{CenterFocused, LayoutCtx, Place, MAX_SHARE, MIN_SHARE};
+use super::{CenterFocused, LayoutCtx, Place, MAX_SHARE, MIN_SHARE, MIN_WEIGHT};
 use crate::geometry::{split_lengths, Direction, Rect};
 use crate::wm::WindowId;
 
@@ -361,7 +361,8 @@ impl Scrolling {
         let share = share.clamp(MIN_SHARE, MAX_SHARE);
         for (i, tile) in tiles.iter_mut().enumerate() {
             // Normalized so that repeated resizes cannot make the weights drift.
-            tile.weight = if i == t { share } else { tile.weight / others * (1.0 - share) };
+            let kept = (tile.weight / others * (1.0 - share)).max(MIN_WEIGHT);
+            tile.weight = if i == t { share } else { kept };
         }
     }
 

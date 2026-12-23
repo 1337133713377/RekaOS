@@ -1,6 +1,8 @@
-//! Tiling layouts: an infinite scrolling strip (niri) and a binary tree (Hyprland).
+//! Tiling layouts: an infinite scrolling strip (niri), a binary tree (Hyprland), and a large
+//! window next to a stack (dwm).
 
 mod dwindle;
+mod master;
 mod scrolling;
 
 use std::fmt;
@@ -8,10 +10,11 @@ use std::str::FromStr;
 
 use serde::{Deserialize, Serialize};
 
-use crate::geometry::{Direction, Rect, Size};
+use crate::geometry::{neighbor, Candidate, Direction, Rect, Size};
 use crate::wm::WindowId;
 
 pub use dwindle::Dwindle;
+pub use master::Master;
 pub use scrolling::Scrolling;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -20,6 +23,7 @@ pub enum LayoutKind {
     #[default]
     Scrolling,
     Dwindle,
+    Master,
 }
 
 impl fmt::Display for LayoutKind {
@@ -27,6 +31,7 @@ impl fmt::Display for LayoutKind {
         f.write_str(match self {
             Self::Scrolling => "scrolling",
             Self::Dwindle => "dwindle",
+            Self::Master => "master",
         })
     }
 }
@@ -38,7 +43,8 @@ impl FromStr for LayoutKind {
         match s {
             "scrolling" => Ok(Self::Scrolling),
             "dwindle" => Ok(Self::Dwindle),
-            _ => Err(format!("unknown layout `{s}` (use `scrolling` or `dwindle`)")),
+            "master" => Ok(Self::Master),
+            _ => Err(format!("unknown layout `{s}` (use `scrolling`, `dwindle` or `master`)")),
         }
     }
 }
@@ -78,14 +84,31 @@ pub struct Place {
     share: f64,
 }
 
+/// The closest tile to that of `id` in a direction.
+fn closest(
+    tiles: Vec<(WindowId, Rect)>,
+    id: WindowId,
+    dir: Direction,
+    ctx: &LayoutCtx,
+) -> Option<WindowId> {
+    let from = tiles.iter().find(|(other, _)| *other == id)?.1;
+    let others = tiles.into_iter().filter(|(other, _)| *other != id);
+    let recency = ctx.recency;
+    let others = others.map(|(item, rect)| Candidate { item, rect, recency: recency(item) });
+    neighbor(from, others, dir, false)
+}
+
 /// Bounds for user-adjustable proportions.
 const MIN_SHARE: f64 = 0.1;
 const MAX_SHARE: f64 = 0.9;
+/// However many times the others grow, a window keeps some weight.
+const MIN_WEIGHT: f64 = 1e-4;
 
 #[derive(Clone, Debug)]
 pub enum Tiling {
     Scrolling(Scrolling),
     Dwindle(Dwindle),
+    Master(Master),
 }
 
 macro_rules! dispatch {
@@ -93,6 +116,7 @@ macro_rules! dispatch {
         match $self {
             Tiling::Scrolling($layout) => $body,
             Tiling::Dwindle($layout) => $body,
+            Tiling::Master($layout) => $body,
         }
     };
 }
@@ -102,6 +126,7 @@ impl Tiling {
         match kind {
             LayoutKind::Scrolling => Self::Scrolling(Scrolling::default()),
             LayoutKind::Dwindle => Self::Dwindle(Dwindle::default()),
+            LayoutKind::Master => Self::Master(Master::default()),
         }
     }
 
@@ -109,6 +134,7 @@ impl Tiling {
         match self {
             Self::Scrolling(_) => LayoutKind::Scrolling,
             Self::Dwindle(_) => LayoutKind::Dwindle,
+            Self::Master(_) => LayoutKind::Master,
         }
     }
 
@@ -132,6 +158,7 @@ impl Tiling {
         match self {
             Self::Scrolling(l) => l.insert(id, share),
             Self::Dwindle(l) => l.insert(id, ctx),
+            Self::Master(l) => l.insert(id),
         }
     }
 
@@ -140,6 +167,7 @@ impl Tiling {
         match self {
             Self::Scrolling(l) => l.insert_beside(id, target, side, share),
             Self::Dwindle(l) => l.insert_beside(id, target, side),
+            Self::Master(l) => l.insert_beside(id, target, side),
         }
     }
 
@@ -154,6 +182,7 @@ impl Tiling {
         match self {
             Self::Scrolling(l) => l.put_back(id, place, share),
             Self::Dwindle(l) => l.put_back(id, place),
+            Self::Master(l) => l.put_back(id, place),
         }
     }
 
@@ -174,6 +203,7 @@ impl Tiling {
         match self {
             Self::Scrolling(l) => l.arrange(ctx),
             Self::Dwindle(l) => l.arrange(ctx),
+            Self::Master(l) => l.arrange(ctx),
         }
     }
 
@@ -182,6 +212,7 @@ impl Tiling {
         match self {
             Self::Scrolling(l) => l.neighbor(dir),
             Self::Dwindle(l) => l.neighbor(dir, ctx),
+            Self::Master(l) => l.neighbor(dir, ctx),
         }
     }
 
@@ -190,6 +221,7 @@ impl Tiling {
         match self {
             Self::Scrolling(l) => l.move_focused(dir),
             Self::Dwindle(l) => l.move_focused(dir, ctx),
+            Self::Master(l) => l.move_focused(dir, ctx),
         }
     }
 
@@ -197,6 +229,7 @@ impl Tiling {
         match self {
             Self::Scrolling(l) => l.resize_width(delta),
             Self::Dwindle(l) => l.resize(true, delta),
+            Self::Master(l) => l.resize(true, delta),
         }
     }
 
@@ -204,6 +237,7 @@ impl Tiling {
         match self {
             Self::Scrolling(l) => l.resize_height(delta),
             Self::Dwindle(l) => l.resize(false, delta),
+            Self::Master(l) => l.resize(false, delta),
         }
     }
 
@@ -212,6 +246,7 @@ impl Tiling {
         match self {
             Self::Scrolling(l) => l.reset_sizes(share),
             Self::Dwindle(l) => l.reset_sizes(),
+            Self::Master(l) => l.reset_sizes(),
         }
     }
 
@@ -220,6 +255,7 @@ impl Tiling {
         match self {
             Self::Scrolling(l) => l.resize_to(id, old, new, ctx),
             Self::Dwindle(l) => l.resize_to(id, old, new, ctx),
+            Self::Master(l) => l.resize_to(id, old, new, ctx),
         }
     }
 }

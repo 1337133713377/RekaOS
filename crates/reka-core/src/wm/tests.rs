@@ -1026,7 +1026,7 @@ fn rects(wm: &mut Wm) -> Vec<(i64, Rect)> {
 
 #[test]
 fn windows_return_to_their_place() {
-    for kind in ["scrolling", "dwindle"] {
+    for kind in ["scrolling", "dwindle", "master"] {
         let mut wm = single();
         run(&mut wm, &format!("set-layout {kind}"));
         for n in 1..=4 {
@@ -1150,7 +1150,7 @@ proptest! {
 
     #[test]
     fn leaving_and_coming_back_changes_nothing(
-        dwindle: bool,
+        layout in prop::sample::select(vec!["scrolling", "dwindle", "master"]),
         actions in prop::collection::vec(prop::sample::select(vec![
             "focus-left", "focus-right", "focus-up", "move-left", "move-down", "toggle-split",
             "consume-or-expel-left", "consume-or-expel-right", "resize-width +10%",
@@ -1160,7 +1160,7 @@ proptest! {
         chosen in 1i64..7,
     ) {
         let mut wm = single();
-        run(&mut wm, if dwindle { "set-layout dwindle" } else { "set-layout scrolling" });
+        run(&mut wm, &format!("set-layout {layout}"));
         for n in 1..=opened {
             open(&mut wm, n);
             for action in actions.iter().skip(n as usize).step_by(opened as usize) {
@@ -1181,7 +1181,7 @@ proptest! {
                 run(&mut wm, "toggle-floating, toggle-floating");
             }
             prop_assert_eq!(&wm.workspaces[&1].tiling.windows(), &order);
-            if dwindle {
+            if layout != "scrolling" {
                 for ((_, a), (_, b)) in before.iter().zip(rects(&mut wm)) {
                     // Proportions are not exact.
                     let close = |a: i32, b: i32| (a - b).abs() <= 1;
@@ -1195,6 +1195,9 @@ proptest! {
     #[test]
     fn invariants_hold_after_anything(
         smart_gaps: bool,
+        default in prop::sample::select(vec![
+            LayoutKind::Scrolling, LayoutKind::Dwindle, LayoutKind::Master,
+        ]),
         workspaces in workspaces(),
         ops in prop::collection::vec(op(), 1..60),
     ) {
@@ -1203,7 +1206,7 @@ proptest! {
             monitor("B", RIGHT),
             MonitorInfo { scale: 1.5, ..monitor("C", Rect::new(200, -900, 1600, 900)) },
         ];
-        let options = LayoutOptions { smart_gaps, workspaces, ..options() };
+        let options = LayoutOptions { smart_gaps, default, workspaces, ..options() };
         let mut wm = Wm::new(options.clone(), all.to_vec()).unwrap();
         check(&mut wm);
         for op in ops {

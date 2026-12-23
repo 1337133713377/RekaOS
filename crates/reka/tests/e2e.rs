@@ -476,11 +476,20 @@ fn tiles_scrolls_and_focuses() {
     reka.wait_focus(&b);
     assert_eq!(reka.wait_in_place(&b), left);
 
-    // Same windows in the other layout.
+    // Same windows in the other layouts.
     reka.run("toggle-layout");
     reka.wait_in_place(&b);
     let right = reka.wait_in_place(&c);
     assert_eq!(right.right(), work.right() - GAP);
+    reka.run("toggle-layout");
+    let (large, stack) = (reka.wait_in_place(&b), reka.wait_in_place(&c));
+    assert_eq!((large.x, large.y, large.h), (left.x, left.y, left.h));
+    assert_eq!((stack.x, stack.right()), (large.right() + GAP, work.right() - GAP));
+    assert!(large.w > stack.w, "{large:?} {stack:?}");
+    reka.run("toggle-split");
+    let (large, stack) = (reka.wait_in_place(&b), reka.wait_in_place(&c));
+    assert_eq!((stack.x, stack.w, stack.y), (large.x, large.w, large.bottom() + GAP));
+    assert!(large.h > stack.h, "{large:?} {stack:?}");
     reka.quit();
 }
 
@@ -1962,13 +1971,24 @@ fn keeps_nothing() {
             reka.wait_focus(&first);
         }
     };
+    let usage = || {
+        // Panels may still be fading out.
+        let usages = std::iter::repeat_with(|| {
+            std::thread::sleep(Duration::from_millis(100));
+            reka.usage()
+        });
+        usages.take(15).min_by_key(|usage| usage.memory).unwrap()
+    };
+    let rounds = std::env::var("REKA_ROUNDS").ok().and_then(|text| text.parse().ok());
+    let rounds = rounds.unwrap_or(if is_wine() { 2 } else { 10 });
     // What is only made once does not count.
-    let (first_rounds, rounds) = if is_wine() { (1, 3) } else { (4, 20) };
-    live(first_rounds);
-    let before = reka.usage();
+    live(rounds.min(4));
+    let before = usage();
     live(rounds);
-    let after = reka.usage();
-    eprintln!("before: {before:?}\nafter:  {after:?}");
+    let halfway = usage();
+    live(rounds);
+    let after = usage();
+    eprintln!("usage, every {rounds} rounds:\n  {before:?}\n  {halfway:?}\n  {after:?}");
     if !is_wine() {
         // Less than one per round.
         assert!(after.handles < before.handles + 16);
