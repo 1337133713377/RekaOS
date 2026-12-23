@@ -12,6 +12,8 @@ Un gestionnaire de fenêtres en tuiles pour Windows 10 et 11, dans l'esprit de
 - **Clavier d'abord**, avec la touche Windows. Fonctionne en AZERTY.
 - **Souris** : glisser une fenêtre la réinsère où on la lâche, tirer un bord
   redimensionne la colonne ou la découpe. Focus au survol en option.
+- **Barre d'état** en haut de chaque écran, comme Waybar : workspaces, titre, musique avec
+  ses boutons, processeur, mémoire, réseau, volume, batterie, heure.
 - **Animations**, bordure colorée, règles par application, configuration rechargée à
   chaque sauvegarde, pilotage en ligne de commande avec sortie JSON.
 - **Aucune fenêtre perdue** : en quittant, tout reprend sa place d'origine. Même si Reka
@@ -57,10 +59,38 @@ exécutables arrivent dans `target\release`.
 | `Win+Page suivante` / `précédente` | workspace suivant / précédent |
 | `Win+Retour arrière` | dernier workspace visité |
 | `Win+Ctrl+Maj+flèches` | envoyer la fenêtre sur un autre écran |
+| `Win+B` | masquer ou afficher la barre |
 | `Win+Échap` | suspendre les raccourcis (jeux), refaire pour les réactiver |
 
 Les raccourcis Windows les plus utiles sont laissés libres : `Win+E`, `R`, `V`, `D`, `I`,
 `S`, `X`, `L`, `Tab`, `Espace`, `Maj+S`…
+
+## Barre d'état
+
+Elle est comprise dans `reka.exe` et réserve sa place : les fenêtres agrandies s'arrêtent
+en dessous. Elle s'efface devant les jeux et les vidéos en plein écran.
+
+| Module | Souris |
+| --- | --- |
+| Workspaces | clic : y aller ; molette : précédent, suivant |
+| Musique | précédent, lecture ou pause, suivant |
+| Volume | clic : couper le son ; molette : régler ; clic droit : paramètres |
+| Processeur, mémoire | clic : gestionnaire des tâches |
+| Réseau | clic : paramètres réseau |
+
+La musique vient de la même source que les contrôles multimédias de Windows. Spotify et
+les navigateurs s'y annoncent ; un lecteur qui ne le fait pas, comme VLC 3, n'apparaît pas.
+
+La section `[bar]` de la configuration choisit les modules, leur ordre, la position (haut ou
+bas), les couleurs, la police et le format de l'heure. Pour s'en passer :
+
+```toml
+[bar]
+enabled = false
+```
+
+La barre des tâches de Windows reste en place. Pour gagner de la hauteur, activez son
+masquage automatique dans les paramètres de Windows.
 
 ## Configuration
 
@@ -71,6 +101,7 @@ configuration précédente.
 ```powershell
 rekactl check            # vérifie le fichier
 rekactl actions          # liste les actions utilisables
+rekactl get bar          # ce que la barre affiche
 rekactl get windows      # titre, exécutable et classe de chaque fenêtre, pour les règles
 rekactl focus-workspace 3
 ```
@@ -108,10 +139,11 @@ En cas de problème, le journal est dans `%LOCALAPPDATA%\reka\reka.log`. La vari
 
 ```powershell
 cargo test -p reka-core                              # logique et fuzzing, sur tout système
+cargo run -p reka --example barshot -- <dossier>     # dessine la barre dans des images
 cargo build -p reka --example testwin                # fenêtre utilisée par la suite :
 cargo test -p reka --test e2e -- --test-threads=1    # pilote le vrai Reka ; ne touchez à rien
 ```
 
 Pour publier une version : changer `version` dans `Cargo.toml`, puis pousser le tag
-correspondant (`v0.1.0`) ou créer la release sur GitHub. La CI y ajoute les exécutables si
+correspondant (`v0.2.0`) ou créer la release sur GitHub. La CI y ajoute les exécutables si
 tous les tests passent.
