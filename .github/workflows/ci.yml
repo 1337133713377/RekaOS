@@ -55,33 +55,6 @@ jobs:
             if grep -aoiE '(vcruntime|msvcp)[0-9_]+\.dll' "$exe"; then exit 1; fi
           done
       # To check by eye what tests cannot see.
-      - name: Take pictures of a real session
-        continue-on-error: true
-        timeout-minutes: 5
-        run: .github/demo/demo.ps1 target/release demo
-      - uses: actions/upload-artifact@v4
-        with:
-          name: demo-${{ matrix.os }}
-          path: demo
-      - name: Print the pictures
-        continue-on-error: true
-        run: |
-          Add-Type -AssemblyName System.Drawing
-          $jpeg = [System.Drawing.Imaging.ImageCodecInfo]::GetImageEncoders() | Where-Object MimeType -eq 'image/jpeg'
-          $quality = New-Object System.Drawing.Imaging.EncoderParameters 1
-          $quality.Param[0] = New-Object System.Drawing.Imaging.EncoderParameter ([System.Drawing.Imaging.Encoder]::Quality, 82L)
-          foreach ($file in Get-ChildItem demo/*.png) {
-            $image = [System.Drawing.Image]::FromFile($file.FullName)
-            $stream = New-Object System.IO.MemoryStream
-            $image.Save($stream, $jpeg, $quality); $image.Dispose()
-            $text = [Convert]::ToBase64String($stream.ToArray())
-            for ($i = 0; $i -lt $text.Length; $i += 8000) {
-              Write-Host "@@$($file.BaseName)@@$($text.Substring($i, [Math]::Min(8000, $text.Length - $i)))"
-            }
-          }
-          foreach ($file in Get-ChildItem demo/*.json, demo/*.log) {
-            Get-Content $file | ForEach-Object { Write-Host "##$($file.Name)##$_" }
-          }
       - uses: actions/upload-artifact@v4
         if: matrix.os == 'windows-2025'
         with:

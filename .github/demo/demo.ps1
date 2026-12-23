@@ -53,6 +53,13 @@ Ctl start
 Shot 'first-launch' 2.5
 Keys '{ESC}'
 
+# What was already there goes away for the pictures.
+foreach ($window in (Ctl get windows | ConvertFrom-Json)) {
+    Ctl focus-window $window.id
+    Ctl move-to-workspace-silent 9
+}
+Ctl focus-workspace 1
+
 # ----- Everyday applications -----
 $browser = @(
     "$env:ProgramFiles\Google\Chrome\Application\chrome.exe"
@@ -68,7 +75,7 @@ Shot 'tiles'
 Ctl get bar | Out-File "$Output\bar.json"
 
 Ctl set-layout dwindle
-Open 'powershell.exe' @('-NoExit', '-Command', 'Get-ComputerInfo -Property Os* | Format-List') 6
+Open 'powershell.exe' @('-NoLogo', '-NoExit', '-Command', "& '$Programs\rekactl.exe' actions") 4
 Shot 'dwindle'
 Tray-Click
 Shot 'menu'
@@ -79,6 +86,9 @@ Shot 'player'
 Ctl get panel | Out-File "$Output\player.json"
 Keys '{ESC}'
 Start-Sleep 0.5
+Ctl show-mixer
+Shot 'mixer' 1.5
+Ctl get panel | Out-File "$Output\mixer.json"
 Ctl show-calendar
 Shot 'calendar' 1
 Ctl toggle-awake

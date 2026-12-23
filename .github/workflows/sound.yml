@@ -1,11 +1,12 @@
-name: Son
+name: Son et images
 
 # The computers of GitHub have no sound card. This gives a virtual one to the tests that
-# need it, in its own workflow: nothing from elsewhere may be there when the programs that
-# are published are built.
+# need it, and takes pictures of a real session, with music. It is a workflow of its own:
+# nothing from elsewhere may be there when the programs that are published are built.
 on:
   push:
     paths:
+      - .github/demo/**
       - .github/workflows/sound.yml
       - crates/reka-core/src/mixer.rs
       - crates/reka-core/src/spectrum.rs
@@ -28,9 +29,13 @@ env:
 
 jobs:
   sound:
-    name: Carte son virtuelle
-    runs-on: windows-2022
+    name: Son (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2022, windows-2025]
     steps:
       - uses: actions/checkout@v5
       - name: Install Scream, a sound card that only exists for Windows
@@ -67,3 +72,30 @@ jobs:
       - run: cargo test --locked --release -p reka --test e2e -- --test-threads=1 --show-output --exact mixer visualizer music
         env:
           REKA_SOUND: 1
+      - name: Take pictures of a real session
+        continue-on-error: true
+        timeout-minutes: 5
+        run: .github/demo/demo.ps1 target/release demo
+      - uses: actions/upload-artifact@v4
+        with:
+          name: demo-${{ matrix.os }}
+          path: demo
+      - name: Print the pictures
+        continue-on-error: true
+        run: |
+          Add-Type -AssemblyName System.Drawing
+          $jpeg = [System.Drawing.Imaging.ImageCodecInfo]::GetImageEncoders() | Where-Object MimeType -eq 'image/jpeg'
+          $quality = New-Object System.Drawing.Imaging.EncoderParameters 1
+          $quality.Param[0] = New-Object System.Drawing.Imaging.EncoderParameter ([System.Drawing.Imaging.Encoder]::Quality, 82L)
+          foreach ($file in Get-ChildItem demo/*.png) {
+            $image = [System.Drawing.Image]::FromFile($file.FullName)
+            $stream = New-Object System.IO.MemoryStream
+            $image.Save($stream, $jpeg, $quality); $image.Dispose()
+            $text = [Convert]::ToBase64String($stream.ToArray())
+            for ($i = 0; $i -lt $text.Length; $i += 8000) {
+              Write-Host "@@$($file.BaseName)@@$($text.Substring($i, [Math]::Min(8000, $text.Length - $i)))"
+            }
+          }
+          foreach ($file in Get-ChildItem demo/*.json, demo/*.log) {
+            Get-Content $file | ForEach-Object { Write-Host "##$($file.Name)##$_" }
+          }

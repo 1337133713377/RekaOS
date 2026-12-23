@@ -15,14 +15,21 @@
     { title: "Lumière du nord", artist: "Les Marées", album: "Rivages", colors: ["#a6e3a1", "#94e2d5", "#1e66f5"] },
   ];
   const canvas = document.querySelector("canvas"), audio = new Audio();
-  // Four quiet minutes, as a WAV file.
-  const rate = 8000, samples = rate * 240, wave = new DataView(new ArrayBuffer(44 + samples));
+  // Four minutes with something at every pitch, as a WAV file.
+  const rate = 22050, samples = rate * 240, wave = new DataView(new ArrayBuffer(44 + samples));
   const text = (at, s) => [...s].forEach((c, i) => wave.setUint8(at + i, c.charCodeAt(0)));
   text(0, "RIFF"); wave.setUint32(4, 36 + samples, true); text(8, "WAVEfmt ");
   wave.setUint32(16, 16, true); wave.setUint16(20, 1, true); wave.setUint16(22, 1, true);
   wave.setUint32(24, rate, true); wave.setUint32(28, rate, true); wave.setUint16(32, 1, true);
   wave.setUint16(34, 8, true); text(36, "data"); wave.setUint32(40, samples, true);
-  for (let i = 0; i < samples; i++) wave.setUint8(44 + i, 128 + 6 * Math.sin(i / 8));
+  const tone = (t, hertz) => Math.sin(2 * Math.PI * hertz * t);
+  for (let i = 0; i < samples; i++) {
+    const t = i / rate, beat = (t * 2) % 1, tick = (t * 4) % 1, note = [220, 262, 330, 392][Math.floor(t * 4) % 4];
+    const bass = 26 * Math.exp(-5 * beat) * tone(t, 65);
+    const chord = 7 * (tone(t, 165) + tone(t, 440)) + 9 * Math.exp(-4 * tick) * (tone(t, note * 2) + tone(t, note * 4) / 2);
+    const cymbal = 9 * Math.exp(-14 * tick) * (Math.random() * 2 - 1);
+    wave.setUint8(44 + i, 128 + bass + chord + cymbal);
+  }
   const url = URL.createObjectURL(new Blob([wave], { type: "audio/wav" }));
 
   let current = 0;

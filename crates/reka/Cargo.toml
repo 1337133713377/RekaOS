@@ -68,7 +68,11 @@ windows = { version = "0.101", features = [
 ] }
 
 [target.'cfg(windows)'.dev-dependencies]
-windows = { version = "0.101", features = ["Storage_Streams", "Win32_System_WinRT"] }
+windows = { version = "0.101", features = [
+    "Storage_Streams",
+    "Win32_System_ProcessStatus",
+    "Win32_System_WinRT",
+] }
 
 [build-dependencies]
 winresource = { version = "0.1", default-features = false }

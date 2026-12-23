@@ -28,6 +28,7 @@ use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, IPersistFile, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED,
 };
 use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
+use windows::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS_EX};
 use windows::Win32::System::Threading::*;
 use windows::Win32::UI::Accessibility::NotifyWinEvent;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
@@ -228,6 +229,25 @@ impl Reka {
             .env("REKA_CONFIG", dir.join("config.toml"))
             .env("REKA_LOG", std::env::var("REKA_LOG").unwrap_or("debug".into()));
         command
+    }
+
+    fn usage(&self) -> Usage {
+        let process = HANDLE(self.process.as_raw_handle());
+        let mut handles = 0;
+        let mut memory = PROCESS_MEMORY_COUNTERS_EX::default();
+        let size = size_of_val(&memory) as u32;
+        // SAFETY: the handle is open, and the pointers are writable. The size tells which of
+        // the two structures this is.
+        unsafe {
+            GetProcessHandleCount(process, &mut handles).unwrap();
+            GetProcessMemoryInfo(process, (&raw mut memory).cast(), size).unwrap();
+            Usage {
+                handles,
+                gdi: GetGuiResources(process, GR_GDIOBJECTS),
+                user: GetGuiResources(process, GR_USEROBJECTS),
+                memory: memory.PrivateUsage,
+            }
+        }
     }
 
     /// In percents of one processor, during this time.
@@ -1849,6 +1869,8 @@ fn mixer() {
         wait_until("the same volume", || (29..=31).contains(&percent(app())));
 
         // The only output is chosen again, which changes nothing.
+        // SAFETY: no pointers involved. This thread ends with the test.
+        unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).unwrap() };
         let devices = audio::outputs("").unwrap();
         audio::set_output(&devices[0].id).unwrap();
         wait_until("the same volume", || (29..=31).contains(&percent(app())));
@@ -1896,18 +1918,74 @@ fn visualizer() {
     assert!(used < 25.0);
 
     // The buttons stay where they are during a pause.
-    let place = || find("Pause")["rect"].clone();
-    let before = place();
-    click(rect(&find("Pause")));
+    let before = rect(&find("Pause"));
+    click(before);
     wait_until("the pause", || find("Play") != Value::Null);
     wait_equal("silence", levels, vec![0; 8]);
-    assert_eq!(find("Play")["rect"], before);
+    // Both pictures do not have the same width.
+    assert!(rect(&find("Play")).x.abs_diff(before.x) <= 2, "{before:?} {}", find("Play"));
     click(rect(&find("Play")));
     wait_until("the tone again", is_heard);
 
     reka.configure(&config.replace("visualizer = true", "visualizer = false"));
     wait_until("no levels", || find("Levels") == Value::Null && find("Pause") != Value::Null);
     reka.quit();
+}
+
+/// It runs for weeks: whatever it uses must be given back.
+#[test]
+fn keeps_nothing() {
+    let reka = Reka::start_with_bar("keeps_nothing", WITH_BAR);
+    let first = Window::tile(1);
+    reka.wait_focus(&first);
+    wait_until("the programs", || reka.log().contains("programs"));
+    let panels = ["launcher", "overview", "player", "mixer", "calendar", "themes", "power-menu"];
+    let live = |rounds: usize| {
+        for round in 0..rounds {
+            let window = Window::tile(2);
+            reka.wait_focus(&window);
+            reka.run("show-binds");
+            reka.wait_panel("binds");
+            for panel in panels {
+                reka.run(&format!("show-{panel}"));
+                reka.wait_panel(panel.trim_end_matches("-menu"));
+            }
+            reka.run(&format!("show-{}", panels[panels.len() - 1]));
+            reka.wait_no_panel();
+            reka.run("toggle-layout");
+            reka.run(&format!("move-to-workspace {}", 2 + round % 5));
+            reka.run("toggle-scratchpad");
+            reka.run("toggle-scratchpad");
+            reka.run("focus-workspace 1");
+            drop(window);
+            reka.wait_focus(&first);
+        }
+    };
+    // What is only made once does not count.
+    let (first_rounds, rounds) = if is_wine() { (1, 3) } else { (4, 20) };
+    live(first_rounds);
+    let before = reka.usage();
+    live(rounds);
+    let after = reka.usage();
+    eprintln!("before: {before:?}\nafter:  {after:?}");
+    if !is_wine() {
+        // Less than one per round.
+        assert!(after.handles < before.handles + 16);
+        assert!(after.gdi < before.gdi + 16);
+        assert!(after.user < before.user + 16);
+        assert!(after.memory < before.memory + (8 << 20));
+    }
+    reka.quit();
+}
+
+/// What a process uses.
+#[derive(Debug)]
+struct Usage {
+    handles: u32,
+    gdi: u32,
+    user: u32,
+    /// In bytes, without what it shares with others.
+    memory: usize,
 }
 
 /// It is always there, so it must cost nothing.
@@ -2030,11 +2108,13 @@ fn music() {
     wait_until("the pause button again", || icon() == "Pause");
     reka.click_cell("music", 2);
     wait_until("the next song", || song() == "Aerodynamic  Daft Punk");
-    let icon = || reka.cells("music")[3]["icon"].as_str().unwrap_or_default().to_owned();
+    // After the levels, if there is a sound card.
+    let title = || reka.cells("music").pop().unwrap();
+    let icon = || title()["icon"].as_str().unwrap_or_default().to_owned();
     wait_until("the picture", || icon().starts_with("Cover("));
 
     // The title opens the player.
-    reka.click_cell("music", 3);
+    click(rect(&title()));
     let player = reka.wait_panel("player");
     let song = |field: &str| reka.get("panel")["song"][field].clone();
     assert_eq!(song("title"), "Aerodynamic");
