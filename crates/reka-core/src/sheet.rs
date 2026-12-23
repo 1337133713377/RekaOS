@@ -358,8 +358,8 @@ mod tests {
     fn balanced_columns() {
         assert_eq!(columns(&[3.0, 1.0, 1.0, 1.0], 2), [0..1, 1..4]);
         assert_eq!(columns(&[1.0, 1.0, 1.0, 3.0], 2), [0..3, 3..4]);
-        assert_eq!(columns(&[5.0], 3), [0..1]);
-        assert_eq!(columns(&[], 3), [0..0]);
+        assert_eq!(columns(&[5.0], 3), vec![0..1; 1]);
+        assert_eq!(columns(&[], 3), vec![0..0; 1]);
     }
 
     proptest! {
