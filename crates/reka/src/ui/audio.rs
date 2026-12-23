@@ -30,8 +30,7 @@ pub struct Audio {
     device: IMMDevice,
     volume: IAudioEndpointVolume,
     callback: IAudioEndpointVolumeCallback,
-    /// Knows the applications. It is only opened once: the system starts threads for it, and
-    /// does not always stop them.
+    /// Knows the applications.
     applications: OnceCell<IAudioSessionManager2>,
 }
 

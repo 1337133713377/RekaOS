@@ -25,6 +25,7 @@ use reka_core::{Point, Rect, WindowId};
 use serde_json::{json, Value};
 use windows::core::{s, w, Interface, HSTRING, PCWSTR};
 use windows::Wdk::Foundation::{NtQueryObject, OBJECT_INFORMATION_CLASS};
+use windows::Wdk::System::SystemInformation::{NtQuerySystemInformation, SystemProcessInformation};
 use windows::Wdk::System::Threading::{
     NtQueryInformationProcess, NtQueryInformationThread, ThreadQuerySetWin32StartAddress,
     PROCESSINFOCLASS,
@@ -43,6 +44,9 @@ use windows::Win32::System::ProcessStatus::{
     GetMappedFileNameW, GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS_EX,
 };
 use windows::Win32::System::Threading::*;
+use windows::Win32::System::WindowsProgramming::{
+    SYSTEM_PROCESS_INFORMATION, SYSTEM_THREAD_INFORMATION,
+};
 use windows::Win32::UI::Accessibility::NotifyWinEvent;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::Shell::{
@@ -254,8 +258,10 @@ impl Reka {
         unsafe {
             GetProcessHandleCount(process, &mut handles).unwrap();
             GetProcessMemoryInfo(process, (&raw mut memory).cast(), size).unwrap();
+            let idle = waits(GetProcessId(process)).get("wait 15").copied().unwrap_or_default();
             Usage {
                 handles,
+                idle: idle as u32,
                 gdi: GetGuiResources(process, GR_GDIOBJECTS),
                 user: GetGuiResources(process, GR_USEROBJECTS),
                 memory: memory.PrivateUsage,
@@ -1307,6 +1313,18 @@ fn mouse_and_focus_follow_each_other() {
     reka.wait_focus(&a);
     assert_eq!(window::cursor(), still);
 
+    // To another monitor and back, even without any window there.
+    let monitors = monitors::list();
+    if let Some(other) = monitors.get(1) {
+        let is_right = other.bounds.x > monitors[0].bounds.x;
+        let [there, back] = if is_right { ["right", "left"] } else { ["left", "right"] };
+        reka.run(&format!("focus-monitor-{there}"));
+        wait_until("the other monitor", || other.bounds.contains(window::cursor()));
+        reka.run(&format!("focus-monitor-{back}"));
+        reka.wait_focus(&a);
+        wait_until("the window", || reka.rect(&a).is_some_and(|r| r.contains(window::cursor())));
+    }
+
     // The bar was clicked with the mouse, which has no reason to leave it.
     reka.run("focus-workspace 7");
     let first = || Some(rect(reka.cells("workspaces").first()?));
@@ -2087,8 +2105,10 @@ fn keeps_nothing() {
     let after = usage();
     eprintln!("usage, every {rounds} rounds:\n  {before:?}\n  {halfway:?}\n  {after:?}");
     if !is_wine() {
-        // Less than one per round.
-        assert!(after.handles < before.handles + 16);
+        // Less than one per round. The system keeps threads for later, each one with two
+        // handles, which does not matter as long as nothing blocks them.
+        let kept = after.idle.saturating_sub(before.idle);
+        assert!(after.handles < before.handles + 2 * kept + 16);
         assert!(after.gdi < before.gdi + 16);
         assert!(after.user < before.user + 16);
         // The system has caches, which it empties when it likes.
@@ -2128,7 +2148,11 @@ fn costs() {
     }
     let measure = || {
         std::thread::sleep(Duration::from_secs(1));
-        (reka.usage(), handle_kinds(HANDLE(reka.process.as_raw_handle())))
+        let process = HANDLE(reka.process.as_raw_handle());
+        let mut kinds = handle_kinds(process);
+        // SAFETY: the handle is open.
+        kinds.extend(waits(unsafe { GetProcessId(process) }));
+        (reka.usage(), kinds)
     };
     let mut before = measure();
     let mut tell = |what: &str| {
@@ -2142,6 +2166,17 @@ fn costs() {
     };
     std::thread::sleep(Duration::from_secs(20));
     tell("20 seconds");
+    if std::env::var_os("REKA_SOUND").is_some() {
+        // It is read all the time while it is open.
+        reka.run("show-mixer");
+        reka.wait_panel("mixer");
+        std::thread::sleep(Duration::from_secs(20));
+        tell("20 seconds of mixer");
+        reka.run("show-mixer");
+        reka.wait_no_panel();
+        std::thread::sleep(Duration::from_secs(60));
+        tell("a minute of rest");
+    }
     for panel in panels {
         (0..rounds).for_each(|_| open(panel));
         tell(&format!("{rounds} {panel}"));
@@ -2230,6 +2265,38 @@ fn handle_kinds(process: HANDLE) -> BTreeMap<String, i32> {
     kinds
 }
 
+/// How many threads of a process wait for each reason, by number. For those that belong to the
+/// system, 15 means that there is nothing to do, and anything else that something blocks them.
+fn waits(pid: u32) -> BTreeMap<String, i32> {
+    let mut waits = BTreeMap::new();
+    let mut buffer = vec![0u64; 1 << 18];
+    let size = size_of_val(&buffer[..]) as u32;
+    let mut at = buffer.as_mut_ptr().cast::<u8>();
+    // SAFETY: the size is the one of the buffer. The system writes one entry for each process,
+    // followed by its threads, and tells where the next one is.
+    unsafe {
+        if NtQuerySystemInformation(SystemProcessInformation, at.cast(), size, &mut 0).is_err() {
+            return waits;
+        }
+        loop {
+            // Wine does not align them.
+            let process = at.cast::<SYSTEM_PROCESS_INFORMATION>().read_unaligned();
+            if process.UniqueProcessId.0 as usize == pid as usize {
+                let first = at.add(size_of::<SYSTEM_PROCESS_INFORMATION>());
+                let first = first.cast::<SYSTEM_THREAD_INFORMATION>();
+                for n in 0..process.NumberOfThreads as usize {
+                    let reason = first.add(n).read_unaligned().WaitReason;
+                    *waits.entry(format!("wait {reason}")).or_default() += 1;
+                }
+            }
+            if process.NextEntryOffset == 0 {
+                return waits;
+            }
+            at = at.add(process.NextEntryOffset as usize);
+        }
+    }
+}
+
 /// What a thread of a process is called, which library started it, and whether it ended.
 fn thread_name(process: HANDLE, thread: HANDLE) -> String {
     let (mut start, mut path) = (0usize, [0u16; 260]);
@@ -2258,6 +2325,8 @@ fn thread_name(process: HANDLE, thread: HANDLE) -> String {
 #[derive(Debug)]
 struct Usage {
     handles: u32,
+    /// Threads of the system that have nothing to do.
+    idle: u32,
     gdi: u32,
     user: u32,
     /// In bytes, without what it shares with others.
