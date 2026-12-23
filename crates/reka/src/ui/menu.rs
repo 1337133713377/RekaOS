@@ -63,6 +63,8 @@ impl Item {
 }
 
 pub struct Menu {
+    /// Which one it is, for `rekactl get panel`.
+    name: &'static str,
     panel: Panel,
     config: Arc<Config>,
     scale: f64,
@@ -77,6 +79,7 @@ pub struct Menu {
 impl Menu {
     /// `anchor` is what was clicked.
     pub fn open(
+        name: &'static str,
         canvas: &Canvas,
         spot: Spot,
         anchor: Rect,
@@ -87,6 +90,7 @@ impl Menu {
         let size = layout.size(spot.scale);
         let distance = (DISTANCE * spot.scale).round() as i32;
         let mut menu = Self {
+            name,
             panel: Panel::new(Kind::Focusable)?,
             config: config.clone(),
             scale: spot.scale,
@@ -197,7 +201,7 @@ impl View for Menu {
                 "rect": Rect { x: self.rect.x + area.x, y: self.rect.y + area.y, ..*area },
             }))
         });
-        json!({ "panel": "menu", "rect": self.rect, "rows": rows.collect::<Vec<_>>() })
+        json!({ "panel": self.name, "rect": self.rect, "rows": rows.collect::<Vec<_>>() })
     }
 }
 

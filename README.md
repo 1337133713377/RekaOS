@@ -15,8 +15,9 @@ Un gestionnaire de fenêtres en tuiles pour Windows 10 et 11, dans l'esprit de
 - **Lanceur** (`Win+D`) d'applications, de fenêtres et d'actions, qui calcule aussi.
 - **Vue d'ensemble** (`Win+O`) : tous les workspaces de loin, avec leurs fenêtres en direct,
   à la souris ou au clavier.
-- **Barre d'état** en haut de chaque écran, comme Waybar : workspaces, titre, musique avec
-  ses boutons, processeur, mémoire, réseau, volume, batterie, heure.
+- **Barre d'état** en haut de chaque écran, comme Waybar : workspaces avec les icônes de
+  leurs fenêtres, titre, musique avec ses boutons, processeur, mémoire, réseau, volume,
+  batterie, heure avec calendrier, bouton marche/arrêt.
 - **Bordures** de l'épaisseur voulue, arrondies et en dégradé, y compris sur Windows 10.
 - **Animations**, y compris au changement de workspace, seize thèmes, règles par
   application, configuration rechargée à chaque sauvegarde, pilotage en ligne de commande
@@ -71,6 +72,7 @@ modifier la configuration, de suspendre les raccourcis et de lancer Reka avec Wi
 | `Win+M` | lecteur de musique |
 | `Win+B` | masquer ou afficher la barre |
 | `Win+Maj+B` | masquer ou afficher la barre des tâches de Windows |
+| `Win+Maj+P` | verrouiller, mettre en veille, redémarrer, éteindre |
 | `Win+Échap` | suspendre les raccourcis (jeux), refaire pour les réactiver |
 
 Et à la souris, le pointeur n'importe où sur une fenêtre :
@@ -126,10 +128,16 @@ en dessous. Elle s'efface devant les jeux et les vidéos en plein écran.
 | Module | Souris |
 | --- | --- |
 | Workspaces | clic : y aller ; molette : précédent, suivant ; clic droit : menu de Reka |
+| Icônes des fenêtres | clic : y aller, même si elle est réduite ; clic molette : fermer |
 | Musique | précédent, lecture ou pause, suivant ; clic sur le titre : ouvrir le lecteur |
 | Volume | clic : couper le son ; molette : régler ; clic droit : paramètres |
 | Processeur, mémoire | clic : gestionnaire des tâches |
 | Réseau | clic : paramètres réseau |
+| Heure | clic : calendrier, avec les numéros de semaine |
+| Marche/arrêt | clic : verrouiller, mettre en veille, redémarrer, éteindre |
+
+« Rester éveillé », dans ce dernier menu, empêche l'écran de s'éteindre et l'ordinateur de se
+mettre en veille. Une tasse apparaît alors dans la barre : un clic dessus y met fin.
 
 Le lecteur (`Win+M`) montre la pochette et la position dans le morceau, où un clic permet de
 se déplacer. Au clavier : espace pour la pause, flèches pour changer de morceau.

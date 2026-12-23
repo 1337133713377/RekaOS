@@ -8,6 +8,7 @@ pub mod action;
 pub mod anim;
 pub mod bar;
 pub mod calc;
+pub mod calendar;
 pub mod config;
 pub mod field;
 pub mod geometry;

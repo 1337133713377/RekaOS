@@ -7,12 +7,14 @@
 
 pub mod bar;
 pub mod borders;
+pub mod calendar;
 pub mod canvas;
 pub mod catalog;
 pub mod decode;
 pub mod launcher;
 pub mod media;
 pub mod menu;
+pub mod menus;
 pub mod overview;
 pub mod panel;
 pub mod player;
@@ -22,13 +24,14 @@ pub mod thumbnail;
 pub mod tray;
 
 use std::cell::{Cell, RefCell};
+use std::collections::HashSet;
 use std::mem::{size_of, Discriminant};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
-use reka_core::bar::{content, Command, Module, Screen, Status};
+use reka_core::bar::{content, Command, Icon, Module, Screen, Status};
 use reka_core::keys::Mods;
 use reka_core::overview::{Choice, Stage};
 use reka_core::{Action, Config, MonitorInfo, Point, Rect, WindowId};
@@ -36,6 +39,7 @@ use serde_json::{json, Value};
 use windows::core::{w, Error, Result};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::Graphics::Gdi::ScreenToClient;
+use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::{GetCurrentThreadId, INFINITE};
 use windows::Win32::UI::Controls::WM_MOUSELEAVE;
@@ -47,6 +51,7 @@ use windows::Win32::UI::Shell::{ABN_POSCHANGED, NINF_KEY, NIN_SELECT};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 use self::bar::{collect, Bar};
+use self::calendar::Calendar;
 use self::canvas::Canvas;
 use self::catalog::Catalog;
 use self::launcher::Launcher;
@@ -59,7 +64,7 @@ use self::sheet::Sheet;
 use self::tray::Tray;
 use crate::keyboard::VK_NOTHING;
 use crate::taskbar::{self, Taskbar};
-use crate::{keyboard, launch, monitors, send, session, window, Event};
+use crate::{keyboard, launch, monitors, power, send, session, window, Event};
 
 /// One monitor, for [`publish`].
 #[derive(Clone, Debug, PartialEq)]
@@ -77,6 +82,8 @@ pub struct Place {
 pub enum Overlay {
     Sheet,
     Player,
+    Calendar,
+    Power,
     /// With the open windows and their workspaces.
     Launcher(Vec<(WindowId, u8)>),
     /// With what the monitors show, and what is chosen at first.
@@ -470,7 +477,10 @@ unsafe extern "system" fn on_message(h: HWND, message: u32, w: WPARAM, l: LPARAM
         WM_CHAR => note(Input::Unit(w.0 as u16)),
         // Nothing to choose with Alt here: the system would beep.
         WM_SYSCHAR => {}
-        WM_ACTIVATE if w.0 as u16 == WA_INACTIVE as u16 => note(Input::Deactivated),
+        WM_ACTIVATE if w.0 as u16 == WA_INACTIVE as u16 => {
+            log::debug!("a panel lost the keyboard");
+            note(Input::Deactivated);
+        }
         WM_PAINT => {
             note(Input::Exposed);
             // SAFETY: the arguments are the ones we received.
@@ -531,8 +541,10 @@ fn set_cursor(h: HWND, clickable: bool) {
 fn run() {
     let mut message = MSG::default();
     // SAFETY: `message` is writable. The class and its procedure live as long as the
-    // program. Peeking creates the message queue, before anyone posts to it.
+    // program. Peeking creates the message queue, before anyone posts to it. This thread
+    // handles its messages, as COM asks.
     unsafe {
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
         let _ = PeekMessageW(&mut message, None, 0, 0, PM_NOREMOVE);
         TASKBAR_CREATED.set(RegisterWindowMessageW(w!("TaskbarCreated")));
         for name in [panel::CLASS, tray::CLASS] {
@@ -555,6 +567,7 @@ fn run() {
         media: media.inspect_err(complain).ok(),
         programs: programs.inspect_err(complain).ok(),
         prepared: false,
+        asked: HashSet::new(),
         watching: None,
         listening: false,
         tray: Tray::new().inspect_err(|e| log::error!("no notification icon: {e}")).ok(),
@@ -627,6 +640,8 @@ struct Ui {
     programs: Option<(Arc<Catalog>, Sender<catalog::Message>)>,
     /// Whether the list of programs is known, or will be soon.
     prepared: bool,
+    /// Programs whose icon the bar needed.
+    asked: HashSet<Arc<str>>,
     /// What the first two threads were told about.
     watching: Option<Arc<Config>>,
     listening: bool,
@@ -670,7 +685,8 @@ impl Ui {
         self.taskbar.refresh(hides_taskbar);
         self.bars.retain(|bar| places.iter().any(|p| p.monitor == bar.monitor));
         for place in &places {
-            let screen = Screen { suspended, ..place.screen.clone() };
+            let awake = power::is_awake();
+            let screen = Screen { suspended, awake, ..place.screen.clone() };
             if let Err(e) = self.refresh_bar(place, &screen, &config, &status, &live) {
                 self.fail(&e);
             }
@@ -781,15 +797,33 @@ impl Ui {
         bar.dock(place, options);
         let song = live.playing.map(|playing| &playing.song);
         let content = collect(options, |module| content(module, screen, status, song, live.now));
-        let cover = live.playing.and_then(|playing| playing.cover.as_deref());
+        let programs = self.programs.as_ref();
+        let picture = |icon: &Icon| match icon {
+            Icon::Cover(_) => live.playing.and_then(|playing| playing.cover.clone()),
+            Icon::Program(id) => programs.and_then(|(catalog, _)| catalog.icon(id)),
+            _ => None,
+        };
         let drawn = match &self.canvas {
-            Some(canvas) => bar.draw(canvas, content, cover, config),
+            Some(canvas) => bar.draw(canvas, content, &picture, config),
             None => Ok(()),
         };
         // The overview does not cover the place of the bar.
         let is_staged = self.open.as_ref().is_some_and(|open| open.view.choice().is_some());
         bar.panel.set_visible(!place.covered || is_staged);
+        self.need_icons(screen, place.scale);
         drawn
+    }
+
+    /// Asks once for the icons of the windows.
+    fn need_icons(&mut self, screen: &Screen, scale: f64) {
+        let windows = screen.workspaces.iter().flat_map(|space| &space.windows);
+        let new: Vec<String> = windows
+            .filter(|app| !app.program.is_empty() && self.asked.insert(app.program.clone()))
+            .map(|app| app.program.to_string())
+            .collect();
+        if let Some((_, messages)) = self.programs.as_ref().filter(|_| !new.is_empty()) {
+            let _ = messages.send(catalog::Message::Need(launcher::icon_side(scale), new));
+        }
     }
 
     fn save(&mut self) {
@@ -825,13 +859,22 @@ impl Ui {
                 let sheet = self.canvas().and_then(|canvas| Sheet::open(canvas, spot, config));
                 self.show(sheet, Some(kind), config);
             }
+            Overlay::Calendar => {
+                let anchor = self.anchor(Module::Clock, spot.work);
+                let calendar =
+                    self.canvas().and_then(|canvas| Calendar::open(canvas, spot, anchor, config));
+                self.show(calendar, Some(kind), config);
+            }
+            Overlay::Power => {
+                let anchor = self.anchor(Module::Power, spot.work);
+                let items = menus::power(config, power::is_awake());
+                let menu = self
+                    .canvas()
+                    .and_then(|canvas| Menu::open("power", canvas, spot, anchor, items, config));
+                self.show(menu, Some(kind), config);
+            }
             Overlay::Player => {
-                // Under the title of the song, or in the middle.
-                let work = spot.work;
-                let shown = self.bars.iter().filter_map(|bar| bar.module(Module::Music));
-                let anchor = shown
-                    .min_by_key(|rect| work.distance_sq(rect.center()))
-                    .unwrap_or(Rect { h: 0, ..work });
+                let anchor = self.anchor(Module::Music, spot.work);
                 let player = self
                     .canvas()
                     .and_then(|canvas| Player::open(canvas, spot, anchor, live, config));
@@ -852,6 +895,13 @@ impl Ui {
                 self.show(overview, Some(kind), config);
             }
         }
+    }
+
+    /// Where a module is, for a panel that opens on this part of the screen. Without it, the
+    /// panel goes to the top, in the middle.
+    fn anchor(&self, module: Module, work: Rect) -> Rect {
+        let shown = self.bars.iter().filter_map(|bar| bar.module(module));
+        shown.min_by_key(|rect| work.distance_sq(rect.center())).unwrap_or(Rect { h: 0, ..work })
     }
 
     fn show(
@@ -888,8 +938,8 @@ impl Ui {
             let shared = shared();
             (shared.config.clone(), !shared.places.is_empty(), !shared.hides_taskbar)
         };
-        let items = tray::items(&config, has_bar, has_taskbar);
-        let menu = self.canvas().and_then(|c| Menu::open(c, spot, anchor, items, &config));
+        let items = menus::main(&config, has_bar, has_taskbar);
+        let menu = self.canvas().and_then(|c| Menu::open("menu", c, spot, anchor, items, &config));
         self.show(menu, None, &config);
     }
 
@@ -1003,6 +1053,7 @@ impl Ui {
         let command = match input {
             Input::Click(at) => bar.click(at),
             Input::RightClick(at) => bar.right_click(at),
+            Input::MiddleClick(at) => bar.middle_click(at),
             Input::Wheel(delta, at) => bar.turn_wheel(delta, at),
             Input::Hover(at) => {
                 bar.hover(Some(at));

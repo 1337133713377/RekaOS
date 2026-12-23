@@ -91,10 +91,14 @@ font-size = 13
 #   network     clic : paramètres réseau
 #   volume      clic : couper le son ; molette : régler ; clic droit : paramètres
 #   battery     masqué sur un PC sans batterie
-#   clock       date et heure
+#   clock       date et heure ; clic : calendrier
+#   power       verrouiller, mettre en veille, redémarrer, éteindre
 left = ["workspaces", "window"]
 center = ["music"]
-right = ["cpu", "memory", "network", "volume", "battery", "clock"]
+right = ["cpu", "memory", "network", "volume", "battery", "clock", "power"]
+
+# Icônes des fenêtres à côté de leur workspace. Clic : y aller ; clic molette : fermer.
+window-icons = true
 
 # Formats de Windows : "HH:mm:ss" pour les secondes, "dddd d MMMM" pour la date
 # complète, "" pour masquer.
@@ -225,6 +229,7 @@ mode = "ignore"
 "Mod+M" = "show-player"
 "Mod+B" = "toggle-bar"
 "Mod+Shift+B" = "toggle-taskbar"
+"Mod+Shift+P" = "show-power-menu"
 "Mod+Shift+R" = "reload-config"
 # Suspend tous les raccourcis de Reka, par exemple pour un jeu. Refaire pour revenir.
 "Mod+Escape" = "toggle-binds"

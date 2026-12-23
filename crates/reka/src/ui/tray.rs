@@ -1,10 +1,7 @@
-//! The icon in the notification area, and the menu behind it.
+//! The icon in the notification area.
 
 use std::mem::size_of;
 
-use reka_core::bar::Command;
-use reka_core::sheet::shortcut;
-use reka_core::{Action, Config};
 use windows::core::{w, Result, HSTRING, PCWSTR};
 use windows::Win32::Foundation::HWND;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -14,16 +11,13 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::*;
 
-use super::menu::{Choice, Item};
-use super::sheet::character;
 use super::WM_TRAY;
-use crate::{autostart, keyboard};
+use crate::autostart;
 
 /// Same procedure as the other windows, but easy to find.
 pub const CLASS: PCWSTR = w!("RekaTray");
 
 const ICON: &[u8] = include_bytes!("../../assets/reka.ico");
-const PROJECT: &str = "https://github.com/1337133713377/RekaOS";
 
 pub struct Tray {
     /// Never shown. Also told when Explorer restarts.
@@ -171,44 +165,6 @@ fn image(file: &[u8], size: i32) -> &[u8] {
     let entry = best.unwrap_or(6);
     let start = u32_at(entry + 12);
     &file[start..start + u32_at(entry + 8)]
-}
-
-/// What the menu offers.
-pub fn items(config: &Config, has_bar: bool, has_taskbar: bool) -> Vec<Item> {
-    let run = |icon, label: &str, action: Action| {
-        let keys = shortcut(&config.binds, &action, &character);
-        let command = Command::Run(action);
-        Item::Choice(Choice { icon, label: label.into(), keys, checked: None, command })
-    };
-    let option = |label: &str, action: Action, on| {
-        let keys = shortcut(&config.binds, &action, &character);
-        let command = Command::Run(action);
-        Item::Choice(Choice { icon: "", label: label.into(), keys, checked: Some(on), command })
-    };
-    let starts = autostart::is_enabled();
-    vec![
-        run("\u{e721}", "Lanceur", Action::ShowLauncher),
-        run("\u{e7c4}", "Vue d'ensemble", Action::ShowOverview),
-        run("\u{e8d6}", "Lecteur de musique", Action::ShowPlayer),
-        run("\u{e765}", "Raccourcis clavier", Action::ShowBinds),
-        Item::Separator,
-        run("\u{e713}", "Modifier la configuration", Action::OpenConfig),
-        run("\u{e72c}", "Relire la configuration", Action::ReloadConfig),
-        run("\u{e774}", "Page du projet", Action::Spawn(PROJECT.into())),
-        Item::Separator,
-        option("Barre d'état", Action::ToggleBar, has_bar),
-        option("Barre des tâches de Windows", Action::ToggleTaskbar, has_taskbar),
-        option("Suspendre les raccourcis", Action::ToggleBinds, keyboard::is_suspended()),
-        Item::Choice(Choice {
-            icon: "",
-            label: "Lancer avec Windows".into(),
-            keys: None,
-            checked: Some(starts),
-            command: Command::SetAutostart(!starts),
-        }),
-        Item::Separator,
-        run("\u{e7e8}", "Quitter Reka", Action::Quit),
-    ]
 }
 
 /// Starts Reka with the session from now on, or not anymore.

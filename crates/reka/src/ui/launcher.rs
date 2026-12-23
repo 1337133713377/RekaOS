@@ -4,7 +4,7 @@ use std::ops::Range;
 use std::sync::mpsc::Sender;
 use std::sync::Arc;
 
-use reka_core::action::catalog as every_action;
+use reka_core::action::{catalog as every_action, Power};
 use reka_core::bar::Command;
 use reka_core::field::{Edit, Field};
 use reka_core::keys::Mods;
@@ -477,7 +477,7 @@ pub fn icon_side(scale: f64) -> u32 {
 /// What a window is called, its program, and its workspace.
 fn describe_window(id: WindowId, workspace: u8) -> Option<(Entry, String, u8)> {
     let name = Some(window::title(id)).filter(|title| !title.is_empty())?;
-    let exe = window::exe_path(id);
+    let exe = window::program(id);
     let file = exe.rsplit(['\\', '/']).next().unwrap_or_default();
     let alias = file.rsplit_once('.').map_or(file, |(stem, _)| stem).to_owned();
     Some((Entry { name, aliases: vec![alias], target: Target::Window(id) }, exe, workspace))
@@ -487,7 +487,10 @@ fn describe_window(id: WindowId, workspace: u8) -> Option<(Entry, String, u8)> {
 fn actions(config: &Config) -> Vec<(Entry, Option<String>)> {
     let entry = |(name, description): (&'static str, &'static str)| {
         let action: Action = name.parse().ok()?;
-        if action.needs_mouse() || action == Action::ShowLauncher {
+        // The menu asks before anything that closes everything.
+        let is_drastic =
+            matches!(action, Action::Power(Power::SignOut | Power::Restart | Power::ShutDown));
+        if action.needs_mouse() || action == Action::ShowLauncher || is_drastic {
             return None;
         }
         let keys = shortcut(&config.binds, &action, &character);

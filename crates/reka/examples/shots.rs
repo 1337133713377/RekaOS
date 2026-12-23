@@ -8,10 +8,12 @@ fn main() {}
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     use reka::ui::bar::{collect, draw, Mouse};
     use reka::ui::canvas::{Canvas, Surface};
-    use reka::ui::{menu, player, sheet, tray, Spot};
+    use reka::ui::{calendar, menu, menus, player, sheet, Spot};
     use reka_core::bar::{
-        content, Battery, Network, Screen, Song, Status, Timeline, Volume, TICKS_PER_SECOND,
+        content, Battery, Icon, Network, Screen, Song, Space, Status, Timeline, Volume,
+        TICKS_PER_SECOND,
     };
+    use reka_core::calendar::Date;
     use reka_core::config::Rgba;
     use reka_core::theme::Theme;
     use reka_core::{Config, Rect, Size};
@@ -19,10 +21,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let directory = std::path::PathBuf::from(std::env::args().nth(1).ok_or("which directory?")?);
     let screen = Screen {
         focused: true,
-        workspaces: vec![1, 2, 3, 9],
+        workspaces: [(1, 2), (2, 3), (3, 7), (9, 0)]
+            .map(|(number, windows)| Space { number, windows: (0..windows).map(app).collect() })
+            .to_vec(),
         active: 2,
         title: "Reka — gestionnaire de fenêtres pour Windows".into(),
         suspended: false,
+        awake: true,
     };
     let song = Song {
         title: "Résumé — 夜に駆ける 🎵".into(),
@@ -40,7 +45,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }),
         cover: Some(1),
     };
-    let cover = cover();
+    let cover = std::sync::Arc::new(cover());
+    let picture = |icon: &Icon| match icon {
+        Icon::Cover(_) => Some(cover.clone()),
+        // Some are not known yet.
+        Icon::Program(program) => (&**program != "1.exe").then(|| cover.clone()),
+        _ => None,
+    };
     let status = Status {
         cpu: Some(7),
         memory: Some(93),
@@ -73,7 +84,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         canvas.draw(&surface, scale, options.colors.background, |canvas| {
             // As if the mouse was on the first workspace.
             let mouse = Mouse { hovered: Some((0, 0)), pinned: None };
-            draw(canvas, size, scale as f32, &content, Some(&cover), mouse, &options)
+            draw(canvas, size, scale as f32, &content, &picture, mouse, &options)
         })?;
         save(&name, &surface)?;
     }
@@ -94,8 +105,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let plain = Song { cover: None, can_seek: false, playing: false, ..song.clone() };
     let players = [
-        ("player", "catppuccin-mocha", Some(&song), Some(&cover)),
-        ("player-light", "catppuccin-latte", Some(&song), Some(&cover)),
+        ("player", "catppuccin-mocha", Some(&song), Some(&*cover)),
+        ("player-light", "catppuccin-latte", Some(&song), Some(&*cover)),
         ("player-plain", "gruvbox", Some(&plain), None),
         ("player-empty", "tokyo-night", None, None),
     ];
@@ -112,16 +123,40 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     for theme in ["catppuccin-mocha", "rose-pine-dawn"] {
         let config = Config::parse(&format!("theme = '{theme}'"))?;
-        let items = tray::items(&config, true, true);
-        let layout = menu::Layout::new(&canvas, &items, &config);
-        let surface = Surface::new(layout.size(1.5))?;
+        let menus =
+            [("menu", menus::main(&config, true, true)), ("power", menus::power(&config, true))];
+        for (name, items) in menus {
+            let layout = menu::Layout::new(&canvas, &items, &config);
+            let surface = Surface::new(layout.size(1.5))?;
+            canvas.draw(&surface, 1.5, Rgba::default(), |canvas| {
+                layout.draw(canvas, &items, Some(1), &config);
+                Ok(())
+            })?;
+            save(&format!("{name}-{theme}"), &surface)?;
+        }
+
+        let names = calendar::Names::load();
+        let today = Date { year: 2026, month: 12, day: 23 };
+        let hovered = Some(calendar::Part::Next);
+        let surface = Surface::new(calendar::size(1.5))?;
         canvas.draw(&surface, 1.5, Rgba::default(), |canvas| {
-            layout.draw(canvas, &items, Some(1), &config);
+            calendar::draw(canvas, &names, today.month(), today, hovered, &config);
             Ok(())
         })?;
-        save(&format!("menu-{theme}"), &surface)?;
+        save(&format!("calendar-{theme}"), &surface)?;
     }
     Ok(())
+}
+
+/// The first one has the focus, and the third one is minimized.
+#[cfg(windows)]
+fn app(n: usize) -> reka_core::bar::App {
+    reka_core::bar::App {
+        window: reka_core::WindowId(n as i64),
+        program: format!("{n}.exe").into(),
+        focused: n == 0,
+        minimized: n == 2,
+    }
 }
 
 /// Circles on a gradient.

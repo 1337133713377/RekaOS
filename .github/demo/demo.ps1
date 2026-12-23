@@ -76,6 +76,13 @@ Keys '{ESC}'
 Start-Sleep 0.5
 Ctl show-player
 Shot 'player'
+Ctl show-calendar
+Shot 'calendar' 1
+Ctl toggle-awake
+Ctl show-power-menu
+Shot 'power' 1
+Ctl show-power-menu
+Ctl toggle-awake
 Ctl get panel | Out-File "$Output\player.json"
 Keys '{ESC}'
 Start-Sleep 0.5

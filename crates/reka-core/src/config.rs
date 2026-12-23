@@ -38,6 +38,7 @@ const NEW_BINDS: &[(u32, &[&str])] = &[
             "Mod+Shift+WheelUp",
             "Mod+Shift+WheelDown",
             "Mod+Shift+B",
+            "Mod+Shift+P",
         ],
     ),
 ];

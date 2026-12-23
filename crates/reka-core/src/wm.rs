@@ -872,9 +872,13 @@ impl Wm {
             | Action::ToggleBar
             | Action::ToggleTaskbar
             | Action::ShowBinds
+            | Action::ShowCalendar
             | Action::ShowLauncher
             | Action::ShowOverview
             | Action::ShowPlayer
+            | Action::ShowPowerMenu
+            | Action::ToggleAwake
+            | Action::Power(_)
             | Action::MouseMove
             | Action::MouseResize
             | Action::Quit => return false,

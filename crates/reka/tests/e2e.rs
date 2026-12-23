@@ -91,6 +91,15 @@ fn wait_until(what: &str, mut condition: impl FnMut() -> bool) {
     wait(what, || condition().then_some(()));
 }
 
+/// The same, saying what was found instead.
+fn wait_equal<T: PartialEq + std::fmt::Debug>(what: &str, read: impl Fn() -> T, wanted: T) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while read() != wanted {
+        assert!(Instant::now() < deadline, "timeout: {what}: {:?} is not {wanted:?}", read());
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
 /// Checks that something stays true, for behaviors that could go wrong late.
 fn stays(what: &str, mut condition: impl FnMut() -> bool) {
     let start = Instant::now();
@@ -679,13 +688,18 @@ fn launcher() {
     reka.wait_focus(&b);
     open();
     type_text("T1");
-    let window = |rows: Value| {
-        let rows = rows["rows"].as_array().cloned().unwrap_or_default();
-        rows.into_iter().position(|row| row["kind"] == "window" && row["name"] == "T1")
+    let place = || {
+        let panel = reka.get("panel");
+        let rows = panel["rows"].as_array().filter(|_| panel["text"] == "T1")?;
+        rows.iter().position(|row| row["kind"] == "window" && row["name"] == "T1")
     };
-    for _ in 0..wait("the window", || window(reka.get("panel"))) {
+    let place = wait("the window", place);
+    for _ in 0..place {
         press(&[VK_DOWN]);
     }
+    wait_until("the window to be selected", || {
+        reka.get("panel")["rows"][place]["selected"] == true
+    });
     press(&[VK_RETURN]);
     reka.wait_no_panel();
     reka.wait_focus(&a);
@@ -1075,6 +1089,11 @@ impl Reka {
 
     fn texts(&self, module: &str) -> Vec<String> {
         self.cells(module).iter().map(|c| c["text"].as_str().unwrap().to_owned()).collect()
+    }
+
+    /// Their numbers. Windows are icons.
+    fn workspaces(&self) -> Vec<String> {
+        self.texts("workspaces").into_iter().filter(|text| !text.is_empty()).collect()
     }
 
     fn click_cell(&self, module: &str, index: usize) {
@@ -1472,8 +1491,9 @@ fn the_taskbar_always_comes_back() {
         eprintln!("skipped: the taskbar is not visible");
         return;
     }
-    let (work, before) = (system_work_area(), options());
-    let is_back = || is_visible() && options() == before && system_work_area() == work;
+    // The status bar has its own room, on the other side.
+    let state = || (is_visible(), options(), system_work_area().bottom());
+    let before = state();
 
     let reka = Reka::start_with_bar("taskbar", "");
     let bounds = reka.monitor().0;
@@ -1490,12 +1510,12 @@ fn the_taskbar_always_comes_back() {
     wait_until("the taskbar to be there", is_visible);
     wait_until("the taskbar to go away again", || !is_visible());
     reka.run("toggle-taskbar");
-    wait_until("the taskbar to come back", is_back);
+    wait_equal("the taskbar is back", state, before);
     reka.wait_in_place(&a);
     reka.run("toggle-taskbar");
     wait_until("the taskbar to go away", || !is_visible());
     reka.quit();
-    wait_until("the taskbar to be back after quitting", is_back);
+    wait_equal("the taskbar is back after quitting", state, before);
 
     // The program is killed, then Windows is about to end.
     let hidden = |name| {
@@ -1504,14 +1524,14 @@ fn the_taskbar_always_comes_back() {
         reka
     };
     hidden("taskbar-kill").kill();
-    wait_until("the taskbar to be back after a crash", is_back);
+    wait_equal("the taskbar is back after a crash", state, before);
     let reka = hidden("taskbar-end");
     // SAFETY: no pointers involved.
     unsafe {
         let window = FindWindowW(w!("RekaTray"), None).unwrap();
         SendMessageW(window, WM_ENDSESSION, Some(WPARAM(1)), None);
     }
-    wait_until("the taskbar to be back at the end", is_back);
+    wait_equal("the taskbar is back at the end", state, before);
     stays("the taskbar is back for good", is_visible);
     reka.quit();
 }
@@ -1532,12 +1552,12 @@ fn status_bar() {
     let a = Window::tile(1);
     assert_eq!(reka.wait_in_place(&a).y, work.y + GAP);
     wait_until("the title", || reka.texts("window") == ["T1"]);
-    assert_eq!(reka.texts("workspaces"), ["1"]);
+    assert_eq!(reka.workspaces(), ["1"]);
     assert!(!reka.texts("clock")[0].is_empty());
 
     // Clicking on a workspace goes there, and gives the focus to its window.
     reka.run("focus-workspace 5");
-    wait_until("workspace 5", || reka.texts("workspaces") == ["1", "5"]);
+    wait_until("workspace 5", || reka.workspaces() == ["1", "5"]);
     assert!(reka.texts("window").is_empty());
     reka.click_cell("workspaces", 0);
     wait_until("workspace 1", || reka.workspace() == 1);
@@ -1567,6 +1587,101 @@ fn status_bar() {
     }
     reka.kill();
     wait_until("the room to be given back after a crash", || system_work_area() == whole);
+}
+
+#[test]
+fn window_icons() {
+    let reka = Reka::start_with_bar("icons", WITH_BAR);
+    let (a, b) = (Window::tile(1), Window::tile(2));
+    reka.wait_focus(&b);
+    let icons = || {
+        let cells = reka.cells("workspaces").into_iter();
+        cells.filter(|cell| !cell["icon"].is_null()).collect::<Vec<_>>()
+    };
+    wait_equal("the icons", || icons().len(), 2);
+    wait_until("the pictures", || icons().iter().all(|icon| icon["picture"] == true));
+    assert!(icons()[0]["icon"].as_str().unwrap().contains("testwin.exe"), "{}", icons()[0]);
+    click(rect(&icons()[0]));
+    reka.wait_focus(&a);
+    reka.wait_in_place(&a);
+
+    // From another workspace, and out of the taskbar.
+    reka.run("focus-workspace 5");
+    wait_until("workspace 5", || reka.workspaces() == ["1", "5"]);
+    click(rect(&icons()[1]));
+    reka.wait_focus(&b);
+    show(&a, SW_SHOWMINNOACTIVE);
+    // After the others.
+    wait_until("the window to be minimized", || reka.rect(&a).is_none());
+    wait_equal("the icons", || icons().len(), 2);
+    click(rect(&icons()[1]));
+    reka.wait_focus(&a);
+    reka.wait_in_place(&a);
+
+    // It came back next to the one that had the focus.
+    let middle = [MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP];
+    click_with(rect(&icons()[1]), middle);
+    wait_until("the window to close", || !window::exists(a.id));
+    wait_equal("one icon", || icons().len(), 1);
+    reka.quit();
+}
+
+#[test]
+fn calendar_and_power_menu() {
+    let reka = Reka::start_with_bar("panels", WITH_BAR);
+    let a = Window::tile(1);
+    reka.wait_focus(&a);
+    let work = reka.monitor().1;
+
+    wait_until("the clock", || !reka.cells("clock").is_empty());
+    reka.click_cell("clock", 0);
+    let calendar = reka.wait_panel("calendar");
+    assert!(work.contains_rect(&rect(&calendar)), "{calendar}");
+    assert!(calendar["title"].as_str().unwrap().len() > 5, "{calendar}");
+    let month = || {
+        let month = reka.get("panel")["month"].clone();
+        month[0].as_i64().unwrap_or_default() * 12 + month[1].as_i64().unwrap_or_default()
+    };
+    let current = month();
+    click(rect(&calendar["parts"]["next"]));
+    wait_equal("the next month", month, current + 1);
+    click(rect(&calendar["parts"]["previous"]));
+    wait_equal("the month", month, current);
+    press(&[VK_UP]);
+    wait_equal("the year before", month, current - 12);
+    press(&[VK_NEXT]);
+    wait_equal("one month later", month, current - 11);
+    press(&[VK_HOME]);
+    wait_equal("the current month", month, current);
+    // The clock closes it too.
+    reka.click_cell("clock", 0);
+    reka.wait_no_panel();
+    reka.wait_focus(&a);
+
+    // Nothing else can be tried there.
+    let awake = || reka.cells("power").len() == 2;
+    assert!(!awake());
+    reka.click_cell("power", 0);
+    let menu = reka.wait_panel("power");
+    assert!(work.contains_rect(&rect(&menu)), "{menu}");
+    let row = || {
+        let rows = reka.get("panel")["rows"].as_array().cloned().unwrap_or_default();
+        rows.into_iter().find(|row| row["label"] == "Rester éveillé").unwrap()
+    };
+    assert_eq!(row()["checked"], false);
+    click(rect(&row()));
+    reka.wait_no_panel();
+    wait_until("the cup", awake);
+    assert_eq!(reka.cells("power")[0]["icon"], "Awake");
+    reka.run("show-power-menu");
+    reka.wait_panel("power");
+    assert_eq!(row()["checked"], true);
+    press(&[VK_ESCAPE]);
+    reka.wait_no_panel();
+    reka.click_cell("power", 0);
+    wait_until("no cup", || !awake());
+    reka.wait_focus(&a);
+    reka.quit();
 }
 
 #[test]

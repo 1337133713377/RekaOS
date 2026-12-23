@@ -160,7 +160,7 @@ impl Overview {
         for id in windows.flat_map(|scene| &scene.windows).map(|w| w.id) {
             // The program does not change.
             let exe = known.get(&id).map(|name| name.exe.clone());
-            let exe = exe.unwrap_or_else(|| window::exe_path(id));
+            let exe = exe.unwrap_or_else(|| window::program(id));
             self.names.insert(id, Name { title: window::title(id), exe });
         }
         let is_new = |id: &WindowId| !known.contains_key(id);

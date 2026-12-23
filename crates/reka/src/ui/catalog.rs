@@ -42,6 +42,8 @@ pub enum Message {
     Open(u32),
     /// Icons to read before the others.
     Want(Vec<String>),
+    /// Icons to read when there is time, in this size at least.
+    Need(u32, Vec<String>),
     /// Something was started, designated by its [`Entry::key`].
     Used(String),
 }
@@ -141,6 +143,10 @@ impl Worker {
                     }
                 }
                 Ok(Message::Want(ids)) => self.wanted = ids.into(),
+                Ok(Message::Need(side, ids)) => {
+                    self.set_side(side);
+                    ids.into_iter().for_each(|id| self.others.push_front(id));
+                }
                 Ok(Message::Used(key)) => self.record(&key),
                 Err(RecvTimeoutError::Disconnected) => return,
                 Err(RecvTimeoutError::Timeout) => {}

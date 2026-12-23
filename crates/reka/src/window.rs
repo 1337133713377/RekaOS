@@ -19,6 +19,9 @@ use windows::Win32::Graphics::Dwm::{
     DWMWA_EXTENDED_FRAME_BOUNDS, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DEFAULT, DWMWCP_DONOTROUND,
     DWMWINDOWATTRIBUTE,
 };
+use windows::Win32::Storage::EnhancedStorage::PKEY_AppUserModel_ID;
+use windows::Win32::System::Com::CoTaskMemFree;
+use windows::Win32::System::Com::StructuredStorage::PropVariantToStringAlloc;
 use windows::Win32::System::SystemInformation::{GetTickCount, OSVERSIONINFOW};
 use windows::Win32::System::Threading::{
     GetCurrentProcessId, GetProcessTimes, OpenProcess, QueryFullProcessImageNameW,
@@ -28,6 +31,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, GetLastInputInfo, IsWindowEnabled, SendInput, INPUT, INPUT_MOUSE,
     LASTINPUTINFO, VK_LBUTTON, VK_MBUTTON, VK_RBUTTON,
 };
+use windows::Win32::UI::Shell::PropertiesSystem::{IPropertyStore, SHGetPropertyStoreForWindow};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 pub fn hwnd(id: WindowId) -> HWND {
@@ -342,6 +346,30 @@ pub fn exe_path(id: WindowId) -> String {
         Ok(String::from_utf16_lossy(&buffer[..len as usize]))
     });
     path.unwrap_or_default()
+}
+
+/// What the shell gives the icon of the window for: its program, or its application when
+/// many of them live in the same program.
+pub fn program(id: WindowId) -> String {
+    let path = exe_path(id);
+    if !path.ends_with(r"\ApplicationFrameHost.exe") {
+        return path;
+    }
+    application(id).map_or(path, |id| format!(r"shell:AppsFolder\{id}"))
+}
+
+/// Identifier of the application, for those that come from the store.
+fn application(id: WindowId) -> Option<String> {
+    // SAFETY: the window is only checked by the system. The text is copied before the
+    // memory that it was given with is released.
+    unsafe {
+        let store: IPropertyStore = SHGetPropertyStoreForWindow(hwnd(id)).ok()?;
+        let value = store.GetValue(&PKEY_AppUserModel_ID).ok()?;
+        let text = PropVariantToStringAlloc(&value).ok()?;
+        let copy = text.to_string().ok();
+        CoTaskMemFree(Some(text.0.cast()));
+        copy.filter(|text| !text.is_empty())
+    }
 }
 
 /// When the process owning the window started. Together with its identifier, which

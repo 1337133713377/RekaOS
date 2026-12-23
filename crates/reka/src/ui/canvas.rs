@@ -415,12 +415,17 @@ impl Canvas {
 
     /// Draws a picture over the whole area, with rounded corners.
     pub fn image(&self, image: &Image, area: Area, radius: f32) {
-        if let Err(e) = self.try_image(image, area, radius) {
+        self.faded_image(image, area, radius, 1.0);
+    }
+
+    /// The same, from 0 for an invisible picture to 1.
+    pub fn faded_image(&self, image: &Image, area: Area, radius: f32, opacity: f32) {
+        if let Err(e) = self.try_image(image, area, radius, opacity) {
             log::debug!("could not draw a picture: {e}");
         }
     }
 
-    fn try_image(&self, image: &Image, area: Area, radius: f32) -> Result<()> {
+    fn try_image(&self, image: &Image, area: Area, radius: f32, opacity: f32) -> Result<()> {
         let (mut dpi, mut unused) = (0.0, 0.0);
         // SAFETY: both outputs are writable.
         unsafe { self.target.GetDpi(&mut dpi, &mut unused) };
@@ -450,7 +455,7 @@ impl Canvas {
                 interpolationMode: D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
                 ..Default::default()
             };
-            let look = D2D1_BRUSH_PROPERTIES { opacity: 1.0, transform: place };
+            let look = D2D1_BRUSH_PROPERTIES { opacity, transform: place };
             let brush = self.target.CreateBitmapBrush(&bitmap, Some(&sampling), Some(&look))?;
             self.target.FillRoundedRectangle(&rounded, &brush);
         }

@@ -3,6 +3,7 @@
 use std::collections::BTreeMap;
 use std::ops::Range;
 
+use crate::action::Power::{Lock, Restart, ShutDown, SignOut, Sleep};
 use crate::action::{split_command, Action, MAX_WORKSPACE};
 use crate::geometry::Direction;
 use crate::keys::{is_wheel, Binds, KeyCombo, Mods, WHEEL_DOWN, WHEEL_LEFT, WHEEL_RIGHT, WHEEL_UP};
@@ -139,11 +140,19 @@ fn families(binds: &Binds) -> Vec<Family> {
         one(WORKSPACES, ShowOverview),
         one(REKA, ShowBinds),
         one(REKA, ShowPlayer),
+        one(REKA, ShowCalendar),
         one(REKA, ToggleBar),
         one(REKA, ToggleTaskbar),
         one(REKA, OpenConfig),
         one(REKA, ReloadConfig),
         one(REKA, ToggleBinds),
+        one(REKA, ShowPowerMenu),
+        one(REKA, ToggleAwake),
+        one(REKA, Power(Lock)),
+        one(REKA, Power(Sleep)),
+        one(REKA, Power(SignOut)),
+        one(REKA, Power(Restart)),
+        one(REKA, Power(ShutDown)),
         one(REKA, Quit),
     ]);
     list

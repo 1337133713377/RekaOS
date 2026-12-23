@@ -55,10 +55,24 @@ pub enum Action {
     ToggleTaskbar,
     ToggleBinds,
     ShowBinds,
+    ShowCalendar,
     ShowLauncher,
     ShowOverview,
     ShowPlayer,
+    ShowPowerMenu,
+    ToggleAwake,
+    Power(Power),
     Quit,
+}
+
+/// What the menu of the power button does.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Power {
+    Lock,
+    Sleep,
+    SignOut,
+    Restart,
+    ShutDown,
 }
 
 /// Every action without a free parameter: name, value, description.
@@ -162,9 +176,25 @@ const SIMPLE: &[(&str, Action, &str)] = &[
     ("toggle-taskbar", Action::ToggleTaskbar, "afficher ou masquer la barre des tâches de Windows"),
     ("toggle-binds", Action::ToggleBinds, "suspendre ou reprendre tous les autres raccourcis"),
     ("show-binds", Action::ShowBinds, "afficher ou fermer l'aide-mémoire des raccourcis"),
+    ("show-calendar", Action::ShowCalendar, "afficher ou fermer le calendrier"),
     ("show-launcher", Action::ShowLauncher, "chercher une application, une fenêtre ou une action"),
     ("show-overview", Action::ShowOverview, "voir tous les workspaces et leurs fenêtres"),
     ("show-player", Action::ShowPlayer, "afficher ou fermer le lecteur de musique"),
+    (
+        "show-power-menu",
+        Action::ShowPowerMenu,
+        "verrouiller, mettre en veille, redémarrer ou éteindre",
+    ),
+    (
+        "toggle-awake",
+        Action::ToggleAwake,
+        "empêcher l'écran de s'éteindre et l'ordinateur de se mettre en veille",
+    ),
+    ("lock", Action::Power(Power::Lock), "verrouiller la session"),
+    ("sleep", Action::Power(Power::Sleep), "mettre l'ordinateur en veille"),
+    ("sign-out", Action::Power(Power::SignOut), "fermer la session"),
+    ("restart", Action::Power(Power::Restart), "redémarrer l'ordinateur"),
+    ("shut-down", Action::Power(Power::ShutDown), "éteindre l'ordinateur"),
     ("quit", Action::Quit, "quitter Reka et remettre les fenêtres en place"),
 ];
 

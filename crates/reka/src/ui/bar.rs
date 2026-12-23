@@ -28,6 +28,10 @@ const GAP: f32 = 6.0;
 /// Inside a box, before the first cell and after the last one.
 const BOX_PADDING: f32 = 4.0;
 const CELL_PADDING: f32 = 7.0;
+/// The same for the cells that only have a picture.
+const PICTURE_PADDING: f32 = 5.0;
+/// Of the pictures of what is not there.
+const FADED: f32 = 0.4;
 const ICON_GAP: f32 = 6.0;
 const RADIUS: f32 = 10.0;
 /// Between a highlighted cell and the edge of its box.
@@ -68,12 +72,16 @@ pub fn collect(options: &BarOptions, show: impl Fn(Module) -> Option<Group>) -> 
 /// A cell with its text measured.
 struct Measured {
     icon: Option<Text>,
-    /// The icon has the room of a picture, whether there is one or not. Cells would move
+    /// The side of the picture that goes there, whether it is known or not. Cells would move
     /// under the mouse when it comes otherwise.
-    square: bool,
+    side: Option<f32>,
     text: Option<Text>,
+    padding: f32,
     width: f32,
 }
+
+/// Finds the picture of an icon, if it is known.
+pub type Pictures<'a> = &'a dyn Fn(&Icon) -> Option<Arc<Image>>;
 
 /// What the mouse does to the drawing.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -91,7 +99,7 @@ pub fn draw(
     (width, height): (f32, f32),
     scale: f32,
     content: &Content,
-    cover: Option<&Image>,
+    pictures: Pictures,
     mouse: Mouse,
     options: &BarOptions,
 ) -> Result<Vec<Hit>> {
@@ -123,7 +131,7 @@ pub fn draw(
         let area = Area::new(snap(MARGIN + span.x), snap(top), snap(span.w), snap(box_height));
         let hovered = mouse.hovered.filter(|(group, _)| *group == index).map(|(_, cell)| cell);
         let group = &content.groups[index];
-        let cells = draw_group(canvas, group, &measured[index], area, cover, hovered, options);
+        let cells = draw_group(canvas, group, &measured[index], area, pictures, hovered, options);
         hits.extend(cells.into_iter().enumerate().map(|(cell, area)| Hit {
             group: index,
             cell,
@@ -134,14 +142,18 @@ pub fn draw(
 }
 
 /// The side of a picture, in a bar of this height.
-fn cover_side(height: f32) -> f32 {
-    height * 0.58
+fn picture_side(icon: &Icon, height: f32) -> Option<f32> {
+    match icon {
+        Icon::Cover(_) | Icon::Song => Some(height * 0.58),
+        Icon::Program(_) => Some((height * 0.47).round()),
+        _ => None,
+    }
 }
 
 fn measure(canvas: &Canvas, cell: &Cell, height: f32, options: &BarOptions) -> Result<Measured> {
     let size = options.font_size;
-    let square = matches!(cell.icon, Some((Icon::Cover(_) | Icon::Song, _)));
-    let icon = cell.icon.and_then(|(icon, _)| canvas.icon(glyph(icon), size * 1.1));
+    let side = cell.icon.as_ref().and_then(|(icon, _)| picture_side(icon, height));
+    let icon = cell.icon.as_ref().and_then(|(icon, _)| canvas.icon(glyph(icon), size * 1.1));
     let whole: String = cell.text.iter().map(|(text, _)| text.as_str()).collect();
     let text = canvas.text(&whole, Font { family: &options.font, size, weight: Weight::Bold });
     if let Some(layout) = &text {
@@ -153,10 +165,12 @@ fn measure(canvas: &Canvas, cell: &Cell, height: f32, options: &BarOptions) -> R
         }
     }
     let width = |part: &Option<Text>| part.as_ref().map_or(0.0, |t| t.width);
-    let picture = if square { cover_side(height) } else { width(&icon) };
+    let picture = side.unwrap_or_else(|| width(&icon));
     let gap = if picture > 0.0 && text.is_some() { ICON_GAP } else { 0.0 };
-    let width = 2.0 * CELL_PADDING + picture + gap + width(&text);
-    Ok(Measured { icon, square, text, width })
+    let only_picture = side.is_some() && text.is_none();
+    let padding = if only_picture { PICTURE_PADDING } else { CELL_PADDING };
+    let width = 2.0 * padding + picture + gap + width(&text);
+    Ok(Measured { icon, side, text, padding, width })
 }
 
 fn wish((group, cells): (&Group, &Vec<Measured>)) -> Wish {
@@ -175,7 +189,7 @@ fn draw_group(
     group: &Group,
     cells: &[Measured],
     area: Area,
-    cover: Option<&Image>,
+    pictures: Pictures,
     hovered: Option<usize>,
     options: &BarOptions,
 ) -> Vec<Area> {
@@ -208,29 +222,33 @@ fn draw_group(
             Highlight::None => {}
         }
 
-        let content = measured.width - 2.0 * CELL_PADDING;
-        let mut at = x + CELL_PADDING.max((w - content) / 2.0);
-        if measured.square {
-            let side = cover_side(options.height.into());
+        let content = measured.width - 2.0 * measured.padding;
+        let mut at = x + measured.padding.max((w - content) / 2.0);
+        if let (Some(side), Some((icon, tone))) = (measured.side, &cell.icon) {
             let middle = area.y + area.h / 2.0;
-            let picture = Area::new(at, middle - side / 2.0, side, side);
-            match (cover, &measured.icon) {
-                (Some(cover), None) => canvas.image(cover, picture, 4.0),
-                (_, icon) => {
-                    canvas.fill(picture, 4.0, colors.muted.alpha(60));
-                    if let Some(icon) = icon {
-                        canvas.write(icon, picture, Align::Center, colors.muted);
+            let place = Area::new(at, middle - side / 2.0, side, side);
+            match pictures(icon) {
+                Some(picture) => {
+                    // Icons have their own shape.
+                    let radius = if matches!(icon, Icon::Cover(_)) { 4.0 } else { 0.0 };
+                    let opacity = if *tone == Tone::Muted { FADED } else { 1.0 };
+                    canvas.faded_image(&picture, place, radius, opacity);
+                }
+                None => {
+                    canvas.fill(place, 4.0, colors.muted.alpha(60));
+                    if let Some(icon) = &measured.icon {
+                        canvas.write(icon, place, Align::Center, colors.muted);
                     }
                 }
             }
             at += side + ICON_GAP;
-        } else if let (Some(icon), Some((_, tone))) = (&measured.icon, cell.icon) {
-            let tint = tone_color(tone, cell.highlight, options);
+        } else if let (Some(icon), Some((_, tone))) = (&measured.icon, &cell.icon) {
+            let tint = tone_color(*tone, cell.highlight, options);
             canvas.write(icon, Area { x: at, w: icon.width, ..area }, Align::Left, tint);
             at += icon.width + ICON_GAP;
         }
         if let Some(text) = &measured.text {
-            let room = (x + w - CELL_PADDING - at).max(0.0);
+            let room = (x + w - measured.padding - at).max(0.0);
             canvas.write(text, Area { x: at, w: room, ..area }, Align::Left, colors.foreground);
         }
         areas.push(Area { x, w, ..area });
@@ -252,7 +270,7 @@ fn tone_color(tone: Tone, highlight: Highlight, options: &BarOptions) -> Color {
 }
 
 /// Characters shared by Segoe Fluent Icons and Segoe MDL2 Assets.
-fn glyph(icon: Icon) -> &'static str {
+fn glyph(icon: &Icon) -> &'static str {
     const VOLUMES: [&str; 4] = ["\u{e992}", "\u{e993}", "\u{e994}", "\u{e995}"];
     const WIFI: [&str; 4] = ["\u{e872}", "\u{e873}", "\u{e874}", "\u{e701}"];
     const BATTERIES: [&str; 11] = [
@@ -267,19 +285,23 @@ fn glyph(icon: Icon) -> &'static str {
     match icon {
         // Drawn from the picture itself.
         Icon::Cover(_) => "",
+        // Until its own icon is known.
+        Icon::Program(_) => "\u{ecaa}",
         Icon::Song => "\u{e8d6}",
         Icon::Previous => "\u{e892}",
         Icon::Play => "\u{e768}",
         Icon::Pause => "\u{e769}",
         Icon::Next => "\u{e893}",
-        Icon::Volume(n) => level(&VOLUMES, n),
+        Icon::Volume(n) => level(&VOLUMES, *n),
         Icon::Mute => "\u{e74f}",
-        Icon::Wifi(n) => level(&WIFI, n),
+        Icon::Wifi(n) => level(&WIFI, *n),
         Icon::Ethernet => "\u{e839}",
         Icon::Cellular => "\u{ec3b}",
         Icon::Offline => "\u{f384}",
-        Icon::Battery(n) => level(&BATTERIES, n),
-        Icon::Charging(n) => level(&CHARGING, n),
+        Icon::Battery(n) => level(&BATTERIES, *n),
+        Icon::Charging(n) => level(&CHARGING, *n),
+        Icon::Awake => "\u{ec32}",
+        Icon::Power => "\u{e7e8}",
     }
 }
 
@@ -307,12 +329,15 @@ struct Look {
     rect: Rect,
     scale: f64,
     mouse: Mouse,
+    /// The one of each cell, if it is known.
+    pictures: Vec<Option<u64>>,
     config: Arc<Config>,
 }
 
 impl PartialEq for Look {
     fn eq(&self, other: &Self) -> bool {
         (self.rect, self.scale, self.mouse) == (other.rect, other.scale, other.mouse)
+            && self.pictures == other.pictures
             && Arc::ptr_eq(&self.config, &other.config)
     }
 }
@@ -401,7 +426,7 @@ impl Bar {
         &mut self,
         canvas: &Canvas,
         content: Content,
-        cover: Option<&Image>,
+        pictures: Pictures,
         config: &Arc<Config>,
     ) -> Result<()> {
         if content != self.content {
@@ -409,8 +434,15 @@ impl Bar {
             self.content = content;
             self.drawn = None;
         }
-        let look =
-            Look { rect: self.rect, scale: self.scale, mouse: self.mouse, config: config.clone() };
+        let cells = self.content.groups.iter().flat_map(|group| &group.cells);
+        let picture = |cell: &Cell| Some(pictures(&cell.icon.as_ref()?.0)?.id());
+        let look = Look {
+            rect: self.rect,
+            scale: self.scale,
+            mouse: self.mouse,
+            pictures: cells.map(picture).collect(),
+            config: config.clone(),
+        };
         if self.drawn.as_ref() == Some(&look) || self.rect.w <= 0 || self.rect.h <= 0 {
             return Ok(());
         }
@@ -420,7 +452,7 @@ impl Bar {
         let options = &config.bar;
         let background = options.colors.background;
         self.hits = self.panel.paint(canvas, self.rect, self.scale, background, |canvas| {
-            draw(canvas, size, scale, content, cover, mouse, options)
+            draw(canvas, size, scale, content, pictures, mouse, options)
         })?;
         self.drawn = Some(look);
         Ok(())
@@ -485,6 +517,11 @@ impl Bar {
         self.content.groups.get(hit.group)?.cells.get(hit.cell)?.click.clone()
     }
 
+    pub fn middle_click(&self, at: Point) -> Option<Command> {
+        let hit = self.at(at)?;
+        self.content.groups.get(hit.group)?.cells.get(hit.cell)?.middle_click.clone()
+    }
+
     pub fn right_click(&self, at: Point) -> Option<Command> {
         self.content.groups.get(self.at(at)?.group)?.right_click.clone()
     }
@@ -503,15 +540,19 @@ impl Bar {
     }
 
     pub fn describe(&self) -> Value {
+        let pictures = self.drawn.as_ref().map_or(&[][..], |look| &look.pictures);
         let cell = |hit: &Hit| {
             let group = self.content.groups.get(hit.group)?;
             let cell = group.cells.get(hit.cell)?;
+            let before = &self.content.groups[..hit.group];
+            let index = before.iter().map(|group| group.cells.len()).sum::<usize>() + hit.cell;
             let text: String = cell.text.iter().map(|(text, _)| text.as_str()).collect();
             let r = hit.rect;
             Some(json!({
                 "module": group.module,
                 "text": text,
-                "icon": cell.icon.map(|(icon, _)| format!("{icon:?}")),
+                "icon": cell.icon.as_ref().map(|(icon, _)| format!("{icon:?}")),
+                "picture": pictures.get(index).is_some_and(Option::is_some),
                 "rect": Rect::new(self.rect.x + r.x, self.rect.y + r.y, r.w, r.h),
             }))
         };
@@ -544,25 +585,27 @@ mod tests {
     fn covers_are_displayed() {
         const RED: [u8; 4] = [0, 0, 255, 255];
         let side = 50;
-        let cover = Image::new(Size { w: side, h: side }, RED.repeat(2500)).unwrap();
+        let cover = Arc::new(Image::new(Size { w: side, h: side }, RED.repeat(2500)).unwrap());
         let options = BarOptions::default();
         let canvas = Canvas::new().unwrap();
-        let reds = |cover: Option<&Image>| {
-            let song = Song { title: "T".into(), cover: cover.map(Image::id), ..Song::default() };
+        let reds = |cover: Option<&Arc<Image>>| {
+            let id = cover.map(|cover| cover.id());
+            let song = Song { title: "T".into(), cover: id, ..Song::default() };
             let show = |m| content(m, &Screen::default(), &Status::default(), Some(&song), 0);
             let content = collect(&options, show);
             let (w, h) = (1000, options.thickness(1.0));
             let surface = Surface::new(Size { w, h }).unwrap();
             let size = (w as f32, h as f32);
             let paint = |canvas: &Canvas| {
-                draw(canvas, size, 1.0, &content, cover, Mouse::default(), &options)
+                let pictures = |_: &Icon| cover.cloned();
+                draw(canvas, size, 1.0, &content, &pictures, Mouse::default(), &options)
             };
             canvas.draw(&surface, 1.0, options.colors.background, paint).unwrap();
             surface.pixels().chunks_exact(4).filter(|pixel| **pixel == RED).count()
         };
         assert_eq!(reds(None), 0);
         // Most of its square: the corners are round.
-        let square = cover_side(options.height.into()).powi(2);
+        let square = picture_side(&Icon::Song, options.height.into()).unwrap().powi(2);
         assert!(reds(Some(&cover)) as f32 > 0.8 * square, "{}", reds(Some(&cover)));
     }
 }

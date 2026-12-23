@@ -1,6 +1,8 @@
 //! The status bar: its options, what each module shows, and where modules go. Reading
 //! the state of the system and drawing are up to the `reka` crate.
 
+use std::sync::Arc;
+
 use serde::{Deserialize, Serialize};
 
 use crate::action::Action;
@@ -21,6 +23,7 @@ pub enum Module {
     Volume,
     Battery,
     Clock,
+    Power,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
@@ -42,6 +45,8 @@ pub struct BarOptions {
     pub font_size: f32,
     pub time_format: String,
     pub date_format: String,
+    /// Whether workspaces show the icons of their windows.
+    pub window_icons: bool,
     pub left: Vec<Module>,
     pub center: Vec<Module>,
     pub right: Vec<Module>,
@@ -76,6 +81,7 @@ impl Default for BarOptions {
             font_size: 13.0,
             time_format: "HH:mm".into(),
             date_format: "ddd d MMM".into(),
+            window_icons: true,
             left: vec![Module::Workspaces, Module::Window],
             center: vec![Module::Music],
             right: vec![
@@ -85,6 +91,7 @@ impl Default for BarOptions {
                 Module::Volume,
                 Module::Battery,
                 Module::Clock,
+                Module::Power,
             ],
             background: None,
             module_background: None,
@@ -178,12 +185,31 @@ pub struct Screen {
     /// The keyboard is on this monitor.
     pub focused: bool,
     /// In increasing order, with the one displayed.
-    pub workspaces: Vec<u8>,
+    pub workspaces: Vec<Space>,
     pub active: u8,
     /// Title of the focused window of the workspace.
     pub title: String,
     /// The key bindings are.
     pub suspended: bool,
+    /// The computer does not go to sleep on its own.
+    pub awake: bool,
+}
+
+/// A workspace.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Space {
+    pub number: u8,
+    /// Those that are displayed as icons.
+    pub windows: Vec<App>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct App {
+    pub window: WindowId,
+    /// What has the icon, for the shell of the system.
+    pub program: Arc<str>,
+    pub focused: bool,
+    pub minimized: bool,
 }
 
 /// What the system says. Unavailable things are `None`, and not shown.
@@ -285,10 +311,12 @@ pub enum Tone {
     Warning,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Icon {
     /// The picture of the song, with its identifier.
     Cover(u64),
+    /// The one of a program, as the shell of the system calls it.
+    Program(Arc<str>),
     /// Music without a picture, or whose picture is not there yet.
     Song,
     Previous,
@@ -306,6 +334,8 @@ pub enum Icon {
     /// From 0 to 10.
     Battery(u8),
     Charging(u8),
+    Awake,
+    Power,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -348,6 +378,7 @@ pub struct Cell {
     pub text: Vec<(String, Tone)>,
     pub highlight: Highlight,
     pub click: Option<Command>,
+    pub middle_click: Option<Command>,
 }
 
 /// What a module shows, in its own box.
@@ -378,6 +409,8 @@ impl Cell {
     }
 }
 
+/// Windows of one workspace that have an icon. When there are more, the others are counted.
+const MOST_ICONS: usize = 5;
 const VOLUME_STEP: i8 = 5;
 const LOW_BATTERY: u8 = 15;
 
@@ -418,21 +451,22 @@ pub fn content(
                 group.cells.push(Cell { text, click, ..cell });
             }
             let go = |n: u8| Command::Run(Action::FocusWorkspace(n));
-            for n in &screen.workspaces {
-                let active = *n == screen.active;
+            for space in &screen.workspaces {
+                let n = space.number;
+                let active = n == screen.active;
                 let tone = if active { Tone::Normal } else { Tone::Muted };
                 let highlight = match (active, screen.focused) {
                     (false, _) => Highlight::None,
                     (true, false) => Highlight::Soft,
                     (true, true) => Highlight::Strong,
                 };
-                let cell = Cell::text(n.to_string(), tone).on_click(go(*n));
+                let cell = Cell::text(n.to_string(), tone).on_click(go(n));
                 group.cells.push(Cell { highlight, ..cell });
+                group.cells.extend(icons(&space.windows, active));
             }
-            let lower = screen.workspaces.iter().filter(|n| **n < screen.active).max();
-            let higher = screen.workspaces.iter().filter(|n| **n > screen.active).min();
-            group.wheel_up = lower.copied().map(go);
-            group.wheel_down = higher.copied().map(go);
+            let numbers = || screen.workspaces.iter().map(|space| space.number);
+            group.wheel_up = numbers().filter(|n| *n < screen.active).max().map(go);
+            group.wheel_down = numbers().filter(|n| *n > screen.active).min().map(go);
             group.right_click = Some(Command::ShowMenu);
         }
         Module::Window => {
@@ -504,8 +538,8 @@ pub fn content(
             group.cells.push(Cell {
                 icon: Some((icon, tone)),
                 text: vec![(format!("{}%", volume.percent), tone)],
-                highlight: Highlight::None,
                 click: Some(Command::ToggleMute),
+                ..Cell::default()
             });
             group.right_click = Some(open("ms-settings:sound"));
             group.wheel_up = Some(Command::ChangeVolume(VOLUME_STEP));
@@ -520,17 +554,51 @@ pub fn content(
             group.cells.push(Cell {
                 icon: Some((icon, tone)),
                 text: vec![(format!("{}%", battery.percent), tone)],
-                highlight: Highlight::None,
                 click: Some(open("ms-settings:powersleep")),
+                ..Cell::default()
             });
         }
         Module::Clock => {
             if !status.clock.is_empty() {
-                group.cells.push(Cell::text(status.clock.as_str(), Tone::Normal));
+                let cell = Cell::text(status.clock.as_str(), Tone::Normal);
+                group.cells.push(cell.on_click(Command::Run(Action::ShowCalendar)));
             }
+        }
+        Module::Power => {
+            if screen.awake {
+                let cell = Cell::icon(Icon::Awake, Tone::Normal);
+                group.cells.push(cell.on_click(Command::Run(Action::ToggleAwake)));
+            }
+            let cell = Cell::icon(Icon::Power, Tone::Normal);
+            group.cells.push(cell.on_click(Command::Run(Action::ShowPowerMenu)));
         }
     }
     (!group.cells.is_empty()).then_some(group)
+}
+
+/// The windows of a workspace.
+fn icons(windows: &[App], active: bool) -> Vec<Cell> {
+    let mut shown: Vec<&App> = windows.iter().collect();
+    if windows.len() > MOST_ICONS {
+        // The one that has the focus is always there.
+        let focused = windows.iter().position(|app| app.focused);
+        let end = focused.map_or(0, |n| n + 1).max(MOST_ICONS - 1);
+        shown = shown[end + 1 - MOST_ICONS..end].to_vec();
+    }
+    let left = windows.len() - shown.len();
+    let icon = |app: &App| Cell {
+        icon: Some((
+            Icon::Program(app.program.clone()),
+            if app.minimized { Tone::Muted } else { Tone::Normal },
+        )),
+        highlight: if app.focused && active { Highlight::Soft } else { Highlight::None },
+        click: Some(Command::Run(Action::FocusWindow(app.window))),
+        middle_click: Some(Command::CloseWindow(app.window)),
+        ..Cell::default()
+    };
+    let more = Cell::text(format!("+{left}"), Tone::Muted);
+    let more = more.on_click(Command::Run(Action::ShowOverview));
+    shown.into_iter().map(icon).chain((left > 0).then_some(more)).collect()
 }
 
 /// Titles come from applications and web pages: anything can be in there.
@@ -626,10 +694,10 @@ mod tests {
     fn screen() -> Screen {
         Screen {
             focused: true,
-            workspaces: vec![1, 2, 5],
+            workspaces: [1, 2, 5].map(|number| Space { number, windows: Vec::new() }).to_vec(),
             active: 2,
             title: "Bloc-notes".into(),
-            suspended: false,
+            ..Screen::default()
         }
     }
 
@@ -682,6 +750,46 @@ mod tests {
         let group = content(Module::Workspaces, &suspended, &Status::default(), None, 0).unwrap();
         assert_eq!(group.cells.len(), 4);
         assert_eq!(group.cells[0].click, Some(Command::Run(Action::ToggleBinds)));
+    }
+
+    #[test]
+    fn windows_are_icons() {
+        let app = |n: i64| App {
+            window: WindowId(n),
+            program: format!("{n}.exe").into(),
+            focused: n == 7,
+            minimized: n == 9,
+        };
+        let shown = |numbers: std::ops::Range<i64>, active| {
+            let cells = icons(&numbers.map(app).collect::<Vec<_>>(), active);
+            let name = |cell: &Cell| match &cell.icon {
+                Some((Icon::Program(program), _)) => program.trim_end_matches(".exe").to_owned(),
+                _ => cell.text[0].0.clone(),
+            };
+            (cells.iter().map(name).collect::<Vec<_>>().join(" "), cells)
+        };
+        assert_eq!(shown(1..6, true).0, "1 2 3 4 5");
+        assert_eq!(shown(1..7, true).0, "1 2 3 4 +2");
+        // The one that has the focus is always there.
+        assert_eq!(shown(1..10, true).0, "4 5 6 7 +5");
+        assert_eq!(shown(1..1, true).0, "");
+        let (_, cells) = shown(7..10, true);
+        assert_eq!(cells[0].highlight, Highlight::Soft);
+        assert_eq!(cells[0].click, Some(Command::Run(Action::FocusWindow(WindowId(7)))));
+        assert_eq!(cells[0].middle_click, Some(Command::CloseWindow(WindowId(7))));
+        assert_eq!(cells[2].icon.as_ref().unwrap().1, Tone::Muted);
+        assert_eq!(shown(7..10, false).1[0].highlight, Highlight::None);
+    }
+
+    #[test]
+    fn the_power_button_says_when_the_computer_stays_awake() {
+        let cells = |awake| {
+            let screen = Screen { awake, ..screen() };
+            content(Module::Power, &screen, &Status::default(), None, 0).unwrap().cells
+        };
+        assert_eq!(cells(false).len(), 1);
+        assert_eq!(cells(true)[0].click, Some(Command::Run(Action::ToggleAwake)));
+        assert_eq!(cells(true)[1..], cells(false));
     }
 
     #[test]
@@ -754,7 +862,8 @@ mod tests {
 
     #[test]
     fn icons_follow_levels() {
-        let icon = |status: Status, module| show(module, &status, None).unwrap().cells[0].icon;
+        let icon =
+            |status: Status, module| show(module, &status, None).unwrap().cells[0].icon.clone();
         let volume = |percent, muted| {
             let status = Status { volume: Some(Volume { percent, muted }), ..Status::default() };
             icon(status, Module::Volume).unwrap().0

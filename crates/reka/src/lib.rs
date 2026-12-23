@@ -13,6 +13,7 @@ pub mod listener;
 pub mod logger;
 pub mod monitors;
 pub mod mouse;
+pub mod power;
 pub mod programs;
 pub mod session;
 pub mod shell;

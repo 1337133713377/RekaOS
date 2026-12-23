@@ -14,12 +14,12 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use reka_core::anim::{path_is_clear, Animator};
-use reka_core::bar::{BarOptions, Screen};
+use reka_core::bar::{self, BarOptions, Screen, Space};
 use reka_core::config::{Color, HideMethod, Rgba, RuleMode};
 use reka_core::launcher::Launch;
 use reka_core::overview::Choice;
 use reka_core::ring::Ring;
-use reka_core::wm::Target;
+use reka_core::wm::{Snapshot, Target, WorkspaceState};
 use reka_core::{
     Action, Config, Fullscreen, MonitorInfo, NewWindow, Placement, Point, Rect, Visibility,
     WindowId, Wm,
@@ -41,7 +41,7 @@ use crate::shell::Shell;
 use crate::ui::borders::{self, Border};
 use crate::ui::{Overlay, Spot};
 use crate::window::{self, Class, Margins};
-use crate::{keyboard, launch, monitors, mouse, ui, Event, WindowEvent};
+use crate::{keyboard, launch, monitors, mouse, power, ui, Event, WindowEvent};
 
 mod grab;
 
@@ -81,6 +81,8 @@ enum Hidden {
 
 /// What we know about, and did to, a managed window.
 struct Managed {
+    /// What the shell gives its icon for.
+    program: Arc<str>,
     original: Original,
     margins: Margins,
     /// Visible frame we last asked for; `None` when it must be placed again.
@@ -868,6 +870,7 @@ impl App {
         self.managed.insert(
             id,
             Managed {
+                program: window::program(id).into(),
                 original,
                 margins,
                 // Floating windows stay where they opened.
@@ -995,6 +998,13 @@ impl App {
                     self.toggle_panel(Overlay::Overview(stages, choice));
                 }
                 Action::ShowPlayer => self.toggle_panel(Overlay::Player),
+                Action::ShowCalendar => self.toggle_panel(Overlay::Calendar),
+                Action::ShowPowerMenu => self.toggle_panel(Overlay::Power),
+                Action::ToggleAwake => {
+                    power::toggle_awake();
+                    ui::wake();
+                }
+                Action::Power(what) => power::run(*what),
                 Action::Quit => self.quit = true,
                 other => log::error!("unhandled action: {other}"),
             }
@@ -1058,6 +1068,26 @@ impl App {
 
     // ----- Status bar -----
 
+    /// The windows of a workspace, for the bar.
+    fn icons(&self, workspace: &WorkspaceState, snapshot: &Snapshot) -> Vec<bar::App> {
+        if !self.config.bar.window_icons {
+            return Vec::new();
+        }
+        let icon = |id: WindowId, minimized| {
+            Some(bar::App {
+                window: id,
+                program: self.managed.get(&id)?.program.clone(),
+                focused: workspace.focused_window == Some(id),
+                minimized,
+            })
+        };
+        // Those that are minimized have no place in the layout.
+        let shown = workspace.windows.iter().filter_map(|id| icon(*id, false));
+        let minimized =
+            snapshot.windows.iter().filter(|w| w.workspace == workspace.id && w.minimized);
+        shown.chain(minimized.filter_map(|w| icon(w.id, true))).collect()
+    }
+
     fn publish_bar(&mut self) {
         ui::hide_taskbar(self.hides_taskbar);
         if !self.config.bar.enabled || !self.bar_shown {
@@ -1072,7 +1102,8 @@ impl App {
         let places = snapshot.monitors.iter().map(|m| {
             let mut screen = Screen { focused: m.focused, ..Screen::default() };
             for workspace in snapshot.workspaces.iter().filter(|w| w.monitor == m.id) {
-                screen.workspaces.push(workspace.id);
+                let windows = self.icons(workspace, &snapshot);
+                screen.workspaces.push(Space { number: workspace.id, windows });
                 if workspace.active {
                     screen.active = workspace.id;
                     screen.title = workspace.focused_window.map(window::title).unwrap_or_default();
