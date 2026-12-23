@@ -140,6 +140,7 @@ fn families(binds: &Binds) -> Vec<Family> {
         one(REKA, ShowBinds),
         one(REKA, ShowPlayer),
         one(REKA, ToggleBar),
+        one(REKA, ToggleTaskbar),
         one(REKA, OpenConfig),
         one(REKA, ReloadConfig),
         one(REKA, ToggleBinds),

@@ -58,6 +58,7 @@ use self::player::Player;
 use self::sheet::Sheet;
 use self::tray::Tray;
 use crate::keyboard::VK_NOTHING;
+use crate::taskbar::{self, Taskbar};
 use crate::{keyboard, launch, monitors, send, session, window, Event};
 
 /// One monitor, for [`publish`].
@@ -182,6 +183,8 @@ struct Shared {
     config: Arc<Config>,
     /// Where the bars go. Empty when there are none.
     places: Vec<Place>,
+    /// Whether the taskbar of Windows must go away.
+    hides_taskbar: bool,
     status: Status,
     playing: Option<Playing>,
     /// Opens a panel, or closes it if it is already there.
@@ -211,6 +214,7 @@ fn shared() -> MutexGuard<'static, Shared> {
         Mutex::new(Shared {
             config: Arc::default(),
             places: Vec::new(),
+            hides_taskbar: false,
             status: Status::default(),
             playing: None,
             toggle: None,
@@ -275,6 +279,11 @@ pub fn publish(config: &Arc<Config>, places: Vec<Place>) {
     if changed {
         wake();
     }
+}
+
+/// Hides the taskbar of Windows, or brings it back.
+pub fn hide_taskbar(hide: bool) {
+    change(|shared| &mut shared.hides_taskbar, hide);
 }
 
 /// Opens a panel, or closes it.
@@ -472,6 +481,8 @@ unsafe extern "system" fn on_message(h: HWND, message: u32, w: WPARAM, l: LPARAM
         // The cursor is chosen when the mouse moves.
         WM_SETCURSOR => return LRESULT(1),
         WM_CLOSE => note(Input::Close),
+        // The program can end as soon as this returns.
+        WM_ENDSESSION if w.0 != 0 => taskbar::on_session_end(),
         WM_APPBAR if w.0 as u32 == ABN_POSCHANGED => note(Input::Rearrange),
         WM_APPBAR => {}
         WM_TRAY if matches!(l.0 as u32 & 0xFFFF, WM_CONTEXTMENU | NIN_SELECT | NIN_KEYSELECT) => {
@@ -548,6 +559,7 @@ fn run() {
         listening: false,
         tray: Tray::new().inspect_err(|e| log::error!("no notification icon: {e}")).ok(),
         tray_due: None,
+        taskbar: Taskbar::default(),
         canvas: None,
         bars: Vec::new(),
         saved: Vec::new(),
@@ -572,6 +584,7 @@ fn run() {
     ui.tray = None;
     ui.bars.clear();
     ui.save();
+    ui.taskbar.refresh(false);
 }
 
 /// Returns when a message comes, or at the deadline.
@@ -620,6 +633,7 @@ struct Ui {
     tray: Option<Tray>,
     /// When to try again to put the icon in the notification area.
     tray_due: Option<Instant>,
+    taskbar: Taskbar,
     canvas: Option<Canvas>,
     bars: Vec<Bar>,
     /// Those that the crash recovery knows about.
@@ -634,7 +648,7 @@ struct Ui {
 impl Ui {
     /// Makes the windows match the shared state. Returns false to stop.
     fn refresh(&mut self) -> bool {
-        let (config, places, status, playing, toggle, stages, steps) = {
+        let (config, places, hides_taskbar, status, playing, toggle, stages, steps) = {
             let mut shared = shared();
             if shared.quit.is_some() {
                 return false;
@@ -643,8 +657,9 @@ impl Ui {
             shared.occupied |= toggle.is_some();
             let (stages, steps) = (shared.stages.take(), std::mem::take(&mut shared.steps));
             let Shared { config, places, status, playing, .. } = &*shared;
+            let (config, places) = (config.clone(), places.clone());
             let (status, playing) = (status.clone(), playing.clone());
-            (config.clone(), places.clone(), status, playing, toggle, stages, steps)
+            (config, places, shared.hides_taskbar, status, playing, toggle, stages, steps)
         };
         let live = Live { playing: playing.as_ref(), now: media::now() };
         let suspended = keyboard::is_suspended();
@@ -652,6 +667,7 @@ impl Ui {
             let again = tray.refresh(config.tray_icon, suspended);
             self.tray_due = again.then(|| Instant::now() + TRAY_DELAY);
         }
+        self.taskbar.refresh(hides_taskbar);
         self.bars.retain(|bar| places.iter().any(|p| p.monitor == bar.monitor));
         for place in &places {
             let screen = Screen { suspended, ..place.screen.clone() };
@@ -701,7 +717,8 @@ impl Ui {
         let is_moving =
             open.is_some_and(|open| open.view.is_moving()) || self.bars.iter().any(Bar::is_moving);
         let tick = is_moving.then(|| now + TICK);
-        closing.into_iter().chain(self.tray_due).chain(frame).chain(next).chain(tick).min()
+        let services = self.tray_due.into_iter().chain(self.taskbar.due);
+        closing.into_iter().chain(services).chain(frame).chain(next).chain(tick).min()
     }
 
     fn refresh_panel(&mut self, live: &Live) -> Result<()> {
@@ -867,11 +884,11 @@ impl Ui {
         let distance = |m: &&MonitorInfo| m.bounds.distance_sq(anchor.center());
         let Some(monitor) = monitors.iter().min_by_key(distance) else { return };
         let spot = Spot { work: monitor.work, scale: monitor.scale };
-        let (config, has_bar) = {
+        let (config, has_bar, has_taskbar) = {
             let shared = shared();
-            (shared.config.clone(), !shared.places.is_empty())
+            (shared.config.clone(), !shared.places.is_empty(), !shared.hides_taskbar)
         };
-        let items = tray::items(&config, has_bar);
+        let items = tray::items(&config, has_bar, has_taskbar);
         let menu = self.canvas().and_then(|c| Menu::open(c, spot, anchor, items, &config));
         self.show(menu, None, &config);
     }

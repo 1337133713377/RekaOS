@@ -162,6 +162,7 @@ pub struct App {
     rings_due: bool,
     /// Toggled by the user, until the next start.
     bar_shown: bool,
+    hides_taskbar: bool,
     /// Something that the bar shows may have changed.
     bar_due: bool,
     dirty: bool,
@@ -190,6 +191,7 @@ impl App {
         let now = Instant::now();
         let mut app = Self {
             events,
+            hides_taskbar: config.hide_taskbar,
             config: Arc::new(config),
             config_path,
             loaded_stamp,
@@ -306,6 +308,9 @@ impl App {
                 self.configure();
                 if old.bar != self.config.bar {
                     self.on_displays_changed();
+                }
+                if old.hide_taskbar != self.config.hide_taskbar {
+                    self.hides_taskbar = self.config.hide_taskbar;
                 }
             }
             Err(e) => report(format!("{e}\n\nLa configuration précédente reste active.")),
@@ -973,6 +978,10 @@ impl App {
                     self.bar_shown = !self.bar_shown;
                     self.on_displays_changed();
                 }
+                Action::ToggleTaskbar => {
+                    self.hides_taskbar = !self.hides_taskbar;
+                    ui::hide_taskbar(self.hides_taskbar);
+                }
                 Action::ShowBinds => self.toggle_panel(Overlay::Sheet),
                 Action::ShowLauncher => {
                     let windows = self.wm.recent_windows();
@@ -1050,6 +1059,7 @@ impl App {
     // ----- Status bar -----
 
     fn publish_bar(&mut self) {
+        ui::hide_taskbar(self.hides_taskbar);
         if !self.config.bar.enabled || !self.bar_shown {
             return ui::publish(&self.config, Vec::new());
         }

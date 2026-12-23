@@ -174,7 +174,7 @@ fn image(file: &[u8], size: i32) -> &[u8] {
 }
 
 /// What the menu offers.
-pub fn items(config: &Config, has_bar: bool) -> Vec<Item> {
+pub fn items(config: &Config, has_bar: bool, has_taskbar: bool) -> Vec<Item> {
     let run = |icon, label: &str, action: Action| {
         let keys = shortcut(&config.binds, &action, &character);
         let command = Command::Run(action);
@@ -197,6 +197,7 @@ pub fn items(config: &Config, has_bar: bool) -> Vec<Item> {
         run("\u{e774}", "Page du projet", Action::Spawn(PROJECT.into())),
         Item::Separator,
         option("Barre d'état", Action::ToggleBar, has_bar),
+        option("Barre des tâches de Windows", Action::ToggleTaskbar, has_taskbar),
         option("Suspendre les raccourcis", Action::ToggleBinds, keyboard::is_suspended()),
         Item::Choice(Choice {
             icon: "",

@@ -70,6 +70,7 @@ modifier la configuration, de suspendre les raccourcis et de lancer Reka avec Wi
 | `Win+Ctrl+Maj+flèches` | envoyer la fenêtre sur un autre écran |
 | `Win+M` | lecteur de musique |
 | `Win+B` | masquer ou afficher la barre |
+| `Win+Maj+B` | masquer ou afficher la barre des tâches de Windows |
 | `Win+Échap` | suspendre les raccourcis (jeux), refaire pour les réactiver |
 
 Et à la souris, le pointeur n'importe où sur une fenêtre :
@@ -144,8 +145,9 @@ bas), les couleurs, la police et le format de l'heure. Pour s'en passer :
 enabled = false
 ```
 
-La barre des tâches de Windows reste en place. Pour gagner de la hauteur, activez son
-masquage automatique dans les paramètres de Windows.
+La barre des tâches de Windows reste en place, sauf avec `hide-taskbar = true` : les fenêtres
+prennent alors toute la hauteur de l'écran. `Win+Maj+B` la montre et la masque à tout moment.
+Elle revient telle qu'elle était dès que Reka s'arrête, même brutalement.
 
 ## Configuration
 

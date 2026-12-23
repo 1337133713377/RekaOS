@@ -37,6 +37,7 @@ const NEW_BINDS: &[(u32, &[&str])] = &[
             "Mod+WheelDown",
             "Mod+Shift+WheelUp",
             "Mod+Shift+WheelDown",
+            "Mod+Shift+B",
         ],
     ),
 ];
@@ -70,6 +71,8 @@ pub struct Config {
     pub binds: Binds,
     pub startup: Vec<String>,
     pub tray_icon: bool,
+    /// Whether the taskbar of Windows goes away while Reka is there.
+    pub hide_taskbar: bool,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -439,6 +442,8 @@ struct RawConfig {
     #[serde(default = "yes")]
     tray_icon: bool,
     #[serde(default)]
+    hide_taskbar: bool,
+    #[serde(default)]
     layout: LayoutOptions,
     #[serde(default)]
     animations: Animations,
@@ -530,6 +535,7 @@ impl RawConfig {
             binds,
             startup: self.startup,
             tray_icon: self.tray_icon,
+            hide_taskbar: self.hide_taskbar,
         })
     }
 

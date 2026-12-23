@@ -27,7 +27,9 @@ use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 use windows::Win32::System::Threading::*;
 use windows::Win32::UI::Accessibility::NotifyWinEvent;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
-use windows::Win32::UI::Shell::{IShellLinkW, ShellLink};
+use windows::Win32::UI::Shell::{
+    IShellLinkW, SHAppBarMessage, ShellLink, ABM_GETSTATE, APPBARDATA,
+};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
@@ -171,16 +173,20 @@ struct Reka {
 
 impl Reka {
     fn start(name: &str) -> Self {
-        Self::start_with(name, |dir| {
+        Self::start_with_config(name, CONFIG)
+    }
+
+    fn start_with_config(name: &str, config: &str) -> Self {
+        Self::start_with(name, config, |dir| {
             Self::command(env!("CARGO_BIN_EXE_reka"), dir).spawn().unwrap().into()
         })
     }
 
-    fn start_with(name: &str, spawn: impl FnOnce(&Path) -> OwnedHandle) -> Self {
+    fn start_with(name: &str, config: &str, spawn: impl FnOnce(&Path) -> OwnedHandle) -> Self {
         let alone = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
         let dir = std::env::temp_dir().join(format!("reka-e2e-{}-{name}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("config.toml"), CONFIG).unwrap();
+        std::fs::write(dir.join("config.toml"), config).unwrap();
         let reka = Self { process: spawn(&dir), dir, _alone: alone };
         wait_until("reka to answer", || reka.ctl(&["get", "version"]).status.success());
         reka
@@ -276,13 +282,19 @@ impl Reka {
         !window::is_cloaked(w.id) && self.monitors().iter().any(|(b, _)| frame.intersects(b))
     }
 
+    /// For good: before that, it may slide out of the screen.
     fn wait_hidden(&self, w: &Window) {
         let deadline = Instant::now() + Duration::from_secs(10);
-        while self.on_screen(w) {
+        let state = || (w.frame(), window::is_cloaked(w.id));
+        loop {
+            let before = state();
+            std::thread::sleep(Duration::from_millis(50));
+            if !self.on_screen(w) && state() == before {
+                return;
+            }
             if Instant::now() > deadline {
                 panic!("{} is still at {:?}\n{}", window::title(w.id), w.frame(), self.log());
             }
-            std::thread::sleep(Duration::from_millis(20));
         }
     }
 
@@ -316,7 +328,7 @@ impl Reka {
     fn quit(self) {
         self.run("quit");
         wait_until("reka to exit", || self.has_exited());
-        for file in ["session.json", "bars.json"] {
+        for file in ["session.json", "bars.json", "taskbar.json"] {
             assert!(!self.dir.join("reka").join(file).exists(), "{file} is still there");
         }
     }
@@ -821,7 +833,7 @@ fn recovery_does_not_mistake_windows() {
         "windows": [original(&a, Some(start(&a))), original(&b, Some(start(&b) - 1))],
     });
 
-    let reka = Reka::start_with("recovery", |dir| {
+    let reka = Reka::start_with("recovery", CONFIG, |dir| {
         // Reka must not manage them, to see the recovery alone.
         std::fs::write(dir.join("config.toml"), "[[rules]]\nmode = 'ignore'\ntitle = ''").unwrap();
         std::fs::create_dir_all(dir.join("reka")).unwrap();
@@ -1042,7 +1054,7 @@ impl Reka {
     fn start_with_bar(name: &str, options: &str) -> Self {
         let config = CONFIG.replace("[bar]\nenabled = false", options);
         assert_ne!(config, CONFIG);
-        let reka = Self::start_with(name, |dir| {
+        let reka = Self::start_with(name, CONFIG, |dir| {
             std::fs::write(dir.join("config.toml"), &config).unwrap();
             Self::command(env!("CARGO_BIN_EXE_reka"), dir).spawn().unwrap().into()
         });
@@ -1331,8 +1343,10 @@ fn overview() {
     stays("the overview is open", || reka.get("panel")["panel"] == "overview");
 
     // Shortcuts work there too, on what is chosen.
-    holding(&[VK_LWIN], || press(&[VK_LEFT]));
-    stays("nothing on the left", || chosen() == Some((5, Some(b.id.0))));
+    let is_on_the_left = |(bounds, _): &(Rect, Rect)| bounds.x < work.x;
+    let nowhere = if reka.monitors().iter().any(is_on_the_left) { VK_RIGHT } else { VK_LEFT };
+    holding(&[VK_LWIN], || press(&[nowhere]));
+    stays("nothing on this side", || chosen() == Some((5, Some(b.id.0))));
     reka.run("move-to-workspace 7");
     wait_choice(7, Some(&b));
     // The same shortcut goes there, a number elsewhere.
@@ -1438,6 +1452,68 @@ fn autostart() {
         reka::autostart::disable().unwrap();
         assert!(!reka::autostart::is_enabled());
     }
+}
+
+#[test]
+fn the_taskbar_always_comes_back() {
+    // SAFETY: the name is null-terminated.
+    let Ok(taskbar) = (unsafe { FindWindowW(w!("Shell_TrayWnd"), None) }) else {
+        eprintln!("skipped: there is no taskbar");
+        return;
+    };
+    // SAFETY: plain queries.
+    let is_visible = || unsafe { IsWindowVisible(taskbar) }.as_bool();
+    // SAFETY: the structure is writable and its size is set.
+    let options = || unsafe {
+        let size = std::mem::size_of::<APPBARDATA>() as u32;
+        SHAppBarMessage(ABM_GETSTATE, &mut APPBARDATA { cbSize: size, ..Default::default() })
+    };
+    if !is_visible() {
+        eprintln!("skipped: the taskbar is not visible");
+        return;
+    }
+    let (work, before) = (system_work_area(), options());
+    let is_back = || is_visible() && options() == before && system_work_area() == work;
+
+    let reka = Reka::start_with_bar("taskbar", "");
+    let bounds = reka.monitor().0;
+    // Windows use the whole height of the screen, if the system lets them.
+    let has_room = || is_wine() || reka.monitor().1.bottom() == bounds.bottom();
+    let a = Window::tile(1);
+    reka.wait_in_place(&a);
+    reka.run("toggle-taskbar");
+    wait_until("the taskbar to go away", || !is_visible() && has_room());
+    reka.wait_in_place(&a);
+    // Explorer may show it again.
+    // SAFETY: plain request.
+    let _ = unsafe { ShowWindowAsync(taskbar, SW_SHOWNA) };
+    wait_until("the taskbar to be there", is_visible);
+    wait_until("the taskbar to go away again", || !is_visible());
+    reka.run("toggle-taskbar");
+    wait_until("the taskbar to come back", is_back);
+    reka.wait_in_place(&a);
+    reka.run("toggle-taskbar");
+    wait_until("the taskbar to go away", || !is_visible());
+    reka.quit();
+    wait_until("the taskbar to be back after quitting", is_back);
+
+    // The program is killed, then Windows is about to end.
+    let hidden = |name| {
+        let reka = Reka::start_with_config(name, &format!("hide-taskbar = true{CONFIG}"));
+        wait_until("the taskbar to go away from the start", || !is_visible());
+        reka
+    };
+    hidden("taskbar-kill").kill();
+    wait_until("the taskbar to be back after a crash", is_back);
+    let reka = hidden("taskbar-end");
+    // SAFETY: no pointers involved.
+    unsafe {
+        let window = FindWindowW(w!("RekaTray"), None).unwrap();
+        SendMessageW(window, WM_ENDSESSION, Some(WPARAM(1)), None);
+    }
+    wait_until("the taskbar to be back at the end", is_back);
+    stays("the taskbar is back for good", is_visible);
+    reka.quit();
 }
 
 #[test]
@@ -1828,7 +1904,7 @@ fn administrator_windows_are_left_alone() {
     }
     let a = Window::tile(1);
     let before = a.frame();
-    let reka = Reka::start_with("administrator", spawn_unprivileged);
+    let reka = Reka::start_with("administrator", CONFIG, spawn_unprivileged);
     wait_until("the window to be noticed", || reka.log().contains("runs as administrator"));
     assert!(reka.state(&a).is_none());
     stays("the window does not move", || a.frame() == before);

@@ -112,7 +112,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     for theme in ["catppuccin-mocha", "rose-pine-dawn"] {
         let config = Config::parse(&format!("theme = '{theme}'"))?;
-        let items = tray::items(&config, true);
+        let items = tray::items(&config, true, true);
         let layout = menu::Layout::new(&canvas, &items, &config);
         let surface = Surface::new(layout.size(1.5))?;
         canvas.draw(&surface, 1.5, Rgba::default(), |canvas| {

@@ -24,6 +24,10 @@ startup = []
 # barre ouvre le même.
 tray-icon = true
 
+# Masque la barre des tâches de Windows tant que Reka est là. Elle revient dans tous les cas
+# en le quittant, et à tout moment avec le raccourci « toggle-taskbar ».
+hide-taskbar = false
+
 [layout]
 # Disposition des nouveaux workspaces :
 #   "scrolling"  colonnes sur une bande horizontale infinie, comme niri
@@ -220,6 +224,7 @@ mode = "ignore"
 "Mod+F1" = "show-binds"
 "Mod+M" = "show-player"
 "Mod+B" = "toggle-bar"
+"Mod+Shift+B" = "toggle-taskbar"
 "Mod+Shift+R" = "reload-config"
 # Suspend tous les raccourcis de Reka, par exemple pour un jeu. Refaire pour revenir.
 "Mod+Escape" = "toggle-binds"

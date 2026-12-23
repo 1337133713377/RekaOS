@@ -870,6 +870,7 @@ impl Wm {
             | Action::ReloadConfig
             | Action::ToggleBinds
             | Action::ToggleBar
+            | Action::ToggleTaskbar
             | Action::ShowBinds
             | Action::ShowLauncher
             | Action::ShowOverview

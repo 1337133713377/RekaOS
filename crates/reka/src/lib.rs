@@ -16,6 +16,7 @@ pub mod mouse;
 pub mod programs;
 pub mod session;
 pub mod shell;
+pub mod taskbar;
 pub mod ui;
 pub mod window;
 
