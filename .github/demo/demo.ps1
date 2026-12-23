@@ -76,6 +76,9 @@ Keys '{ESC}'
 Start-Sleep 0.5
 Ctl show-player
 Shot 'player'
+Ctl get panel | Out-File "$Output\player.json"
+Keys '{ESC}'
+Start-Sleep 0.5
 Ctl show-calendar
 Shot 'calendar' 1
 Ctl toggle-awake
@@ -83,8 +86,6 @@ Ctl show-power-menu
 Shot 'power' 1
 Ctl show-power-menu
 Ctl toggle-awake
-Ctl get panel | Out-File "$Output\player.json"
-Keys '{ESC}'
 Start-Sleep 0.5
 
 Ctl show-launcher
@@ -109,6 +110,16 @@ Shot 'overview-down' 1
 Keys '{ENTER}'
 Shot 'overview-done' 1
 Ctl focus-workspace 1
+Start-Sleep 0.5
+
+# ----- The scratchpad, over the rest -----
+Ctl move-to-scratchpad
+Ctl toggle-scratchpad
+Shot 'scratchpad' 1.5
+Ctl toggle-scratchpad
+Start-Sleep 0.5
+Ctl toggle-scratchpad
+Ctl move-to-scratchpad
 Start-Sleep 0.5
 
 if (Test-Path "$PSScriptRoot\scenes.ps1") { . "$PSScriptRoot\scenes.ps1" }

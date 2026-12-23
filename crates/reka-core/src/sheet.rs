@@ -139,6 +139,8 @@ fn families(binds: &Binds) -> Vec<Family> {
         many(WORKSPACES, numbers(MoveToWorkspaceSilent), "L'envoyer sans la suivre"),
         many(WORKSPACES, vec![FocusWorkspacePrev, FocusWorkspaceNext], "Précédent, suivant"),
         one(WORKSPACES, FocusWorkspaceLast),
+        many(WORKSPACES, vec![ToggleScratchpad], "Afficher ou masquer le scratchpad"),
+        many(WORKSPACES, vec![MoveToScratchpad], "Y ranger la fenêtre, ou l'en sortir"),
         many(WORKSPACES, directions(MoveWorkspaceToMonitor), "Envoyer sur un autre écran"),
         one(PROGRAMS, ShowLauncher),
         one(WORKSPACES, ShowOverview),

@@ -14,6 +14,10 @@ use crate::geometry::{gap_sq, neighbor, Candidate, Direction, Point, Rect, Size}
 use crate::layout::{LayoutCtx, LayoutKind, Place, Tiling};
 use crate::overview::{Actor, Scene, Stage};
 
+/// The workspace that appears over the others on demand, and goes away when something else
+/// gets the focus. It is never the one that a monitor shows.
+pub const SCRATCHPAD: u8 = 0;
+
 /// Opaque window handle (an `HWND` on Windows).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(transparent)]
@@ -59,6 +63,8 @@ pub struct Placement {
     pub rect: Rect,
     pub visibility: Visibility,
     pub floating: bool,
+    /// In the scratchpad, above everything else.
+    pub scratchpad: bool,
     pub fullscreen: Option<Fullscreen>,
     /// Has all the room for itself, and neither gaps nor border.
     pub bare: bool,
@@ -138,6 +144,9 @@ pub struct Wm {
     workspaces: BTreeMap<u8, Workspace>,
     windows: BTreeMap<WindowId, Window>,
     focused_monitor: usize,
+    /// The scratchpad is over the workspace of the focused monitor, with the focus. Only
+    /// when there is something in it.
+    scratchpad_open: bool,
     previous_workspace: Option<u8>,
     clock: u64,
 }
@@ -151,6 +160,7 @@ impl Wm {
             workspaces: BTreeMap::new(),
             windows: BTreeMap::new(),
             focused_monitor: 0,
+            scratchpad_open: false,
             previous_workspace: None,
             clock: 0,
         };
@@ -171,8 +181,27 @@ impl Wm {
         self.windows.keys().copied().collect()
     }
 
+    /// Including the scratchpad.
     pub fn focused_workspace(&self) -> u8 {
+        if self.scratchpad_open {
+            SCRATCHPAD
+        } else {
+            self.shown_workspace()
+        }
+    }
+
+    /// The one of the focused monitor, maybe with the scratchpad over it.
+    fn shown_workspace(&self) -> u8 {
         self.monitors[self.focused_monitor].active
+    }
+
+    pub fn is_scratchpad_open(&self) -> bool {
+        self.scratchpad_open
+    }
+
+    /// Whether the scratchpad is open over this window.
+    pub fn is_under_scratchpad(&self, id: WindowId) -> bool {
+        self.scratchpad_open && self.windows.get(&id).is_some_and(|w| w.workspace != SCRATCHPAD)
     }
 
     /// The window that should have the keyboard; `None` on an empty workspace.
@@ -201,7 +230,11 @@ impl Wm {
 
     /// Whether the window is on a workspace that is currently shown.
     pub fn on_active_workspace(&self, id: WindowId) -> bool {
-        self.windows.get(&id).is_some_and(|w| self.monitors.iter().any(|m| m.active == w.workspace))
+        self.windows.get(&id).is_some_and(|w| self.is_shown(w.workspace))
+    }
+
+    fn is_shown(&self, n: u8) -> bool {
+        n == SCRATCHPAD && self.scratchpad_open || self.monitors.iter().any(|m| m.active == n)
     }
 
     pub fn monitor_bounds(&self) -> impl Iterator<Item = Rect> + '_ {
@@ -286,6 +319,9 @@ impl Wm {
         self.focused_monitor = old_focus
             .and_then(|id| self.monitors.iter().position(|m| m.info.id == id))
             .unwrap_or(0);
+        let focused = &self.monitors[self.focused_monitor].info.id;
+        self.scratchpad_open &=
+            self.workspaces.get(&SCRATCHPAD).is_some_and(|ws| ws.monitor == *focused);
         self.prune_workspaces();
         true
     }
@@ -323,7 +359,7 @@ impl Wm {
             .workspaces
             .keys()
             .copied()
-            .filter(|n| !self.has_windows(*n) && self.monitors.iter().all(|m| m.active != *n))
+            .filter(|n| !self.has_windows(*n) && !self.is_shown(*n))
             .collect();
         for n in dead {
             self.workspaces.remove(&n);
@@ -337,20 +373,20 @@ impl Wm {
         };
         self.workspaces
             .iter()
-            .filter(|(n, ws)| {
-                ws.monitor == monitor && self.monitors.iter().all(|m| m.active != **n)
-            })
+            .filter(|(n, ws)| **n != SCRATCHPAD && ws.monitor == monitor && !self.is_shown(**n))
             .map(|(n, _)| *n)
             .max_by_key(|n| (last_use(*n), std::cmp::Reverse(*n)))
     }
 
     fn create_workspace(&mut self, n: u8, monitor: &str) {
+        // A window alone takes all of the scratchpad.
+        let layout = if n == SCRATCHPAD { LayoutKind::Dwindle } else { self.options.default };
         self.workspaces.insert(
             n,
             Workspace {
                 monitor: monitor.to_owned(),
                 home: monitor.to_owned(),
-                tiling: Tiling::new(self.options.default),
+                tiling: Tiling::new(layout),
                 floating: Vec::new(),
                 focus: None,
             },
@@ -372,15 +408,42 @@ impl Wm {
         }
     }
 
+    /// Shows the scratchpad over the focused monitor, unless there is nothing in it.
+    fn open_scratchpad(&mut self) {
+        let info = self.monitors[self.focused_monitor].info.clone();
+        let Some(ws) = self.workspaces.get_mut(&SCRATCHPAD) else { return };
+        let Some(focus) = ws.focus else { return };
+        let from = std::mem::replace(&mut ws.monitor, info.id.clone());
+        ws.home.clone_from(&info.id);
+        if let Some(from) = self.monitor(&from).map(|m| m.info.work) {
+            for w in self.windows.values_mut().filter(|w| w.workspace == SCRATCHPAD) {
+                w.float_rect = carry_over(w.float_rect, &from, &info.work);
+            }
+        }
+        self.scratchpad_open = true;
+        self.touch(focus);
+    }
+
+    fn close_scratchpad(&mut self) {
+        self.scratchpad_open = false;
+        if let Some(id) = self.focused_window() {
+            self.touch(id);
+        }
+    }
+
     /// Shows a workspace on its monitor and moves the focus there.
     fn focus_workspace(&mut self, n: u8) {
+        if n == SCRATCHPAD {
+            return self.open_scratchpad();
+        }
+        self.scratchpad_open = false;
         self.ensure_workspace(n);
         let Some(ws) = self.workspaces.get(&n) else { return };
         let focus = ws.focus;
         let Some(index) = self.monitors.iter().position(|m| m.info.id == ws.monitor) else {
             return;
         };
-        let current = self.focused_workspace();
+        let current = self.shown_workspace();
         if current != n {
             self.previous_workspace = Some(current);
         }
@@ -397,10 +460,13 @@ impl Wm {
     }
 
     fn step_workspace(&mut self, forward: bool) {
-        let current = self.focused_workspace();
+        let current = self.shown_workspace();
         let monitor = self.monitors[self.focused_monitor].info.id.clone();
-        let mut here =
-            self.workspaces.iter().filter(|(_, ws)| ws.monitor == monitor).map(|(n, _)| *n);
+        let mut here = self
+            .workspaces
+            .iter()
+            .filter(|(n, ws)| **n != SCRATCHPAD && ws.monitor == monitor)
+            .map(|(n, _)| *n);
         let next = if forward {
             here.find(|n| *n > current).or_else(|| {
                 // Past the last one, open a new workspace, unless this one is empty.
@@ -410,13 +476,15 @@ impl Wm {
         } else {
             here.take_while(|n| *n < current).last()
         };
-        if let Some(n) = next {
-            self.focus_workspace(n);
+        match next {
+            Some(n) => self.focus_workspace(n),
+            None => self.leave_scratchpad(),
         }
     }
 
     fn move_workspace_to_monitor(&mut self, dir: Direction) {
         let Some(target) = self.monitor_towards(dir, true) else { return };
+        self.scratchpad_open = false;
         let (from, n) = (self.focused_monitor, self.focused_workspace());
         let from_info = self.monitors[from].info.clone();
         let to_info = self.monitors[target].info.clone();
@@ -445,7 +513,7 @@ impl Wm {
         }
         let n = match new.target {
             Target::Focused => self.focused_workspace(),
-            Target::Workspace(n) => n.clamp(1, MAX_WORKSPACE),
+            Target::Workspace(n) => n.min(MAX_WORKSPACE),
             Target::MonitorAt(p) => self.monitors[self.monitor_at(p)].active,
         };
         self.ensure_workspace(n);
@@ -566,7 +634,7 @@ impl Wm {
         };
         w.float_rect = rect;
         let n = w.workspace;
-        let target = self.monitors[self.monitor_at(rect.center())].active;
+        let target = self.workspace_under(n, rect.center());
         if self.on_active_workspace(id) && target != n {
             self.detach(id);
             if let Some(w) = self.windows.get_mut(&id) {
@@ -585,7 +653,7 @@ impl Wm {
         };
         w.float_rect = rect;
         let n = w.workspace;
-        let target = self.monitors[self.monitor_at(rect.center())].active;
+        let target = self.workspace_under(n, rect.center());
         if target != n {
             self.detach(id);
             if let Some(w) = self.windows.get_mut(&id) {
@@ -596,9 +664,26 @@ impl Wm {
         self.focus(id);
     }
 
+    /// The workspace where a floating window of the workspace `from` is, given its center.
+    fn workspace_under(&self, from: u8, p: Point) -> u8 {
+        let monitor = self.monitor_at(p);
+        // The scratchpad has no limits for them, other than its monitor.
+        let is_over = from == SCRATCHPAD && self.scratchpad_open && monitor == self.focused_monitor;
+        if is_over {
+            SCRATCHPAD
+        } else {
+            self.monitors[monitor].active
+        }
+    }
+
     /// The workspace displayed at some point, and its tile there.
     fn tile_at(&mut self, p: Point) -> (u8, Option<(WindowId, Rect)>) {
-        let n = self.monitors[self.monitor_at(p)].active;
+        let area = self.with_layout(SCRATCHPAD, |_, ctx| ctx.area);
+        let n = if self.scratchpad_open && area.is_some_and(|area| area.contains(p)) {
+            SCRATCHPAD
+        } else {
+            self.monitors[self.monitor_at(p)].active
+        };
         let tiles = self.with_layout(n, |tiling, ctx| tiling.arrange(ctx)).unwrap_or_default();
         (n, tiles.into_iter().find(|(_, r)| r.contains(p)))
     }
@@ -662,6 +747,13 @@ impl Wm {
         let index = self.monitor_at(p);
         if index != self.focused_monitor {
             self.focus_monitor(index);
+        }
+    }
+
+    /// Hides the scratchpad, if it is there.
+    pub fn leave_scratchpad(&mut self) {
+        if self.scratchpad_open {
+            self.close_scratchpad();
         }
     }
 
@@ -759,6 +851,9 @@ impl Wm {
                 (Some(t), _) => Some(t),
                 (None, f) => f,
             };
+            if n == SCRATCHPAD && ws.focus.is_none() {
+                self.scratchpad_open = false;
+            }
         }
         if let (Some(share), Some(w)) = (share, windows.get_mut(&id)) {
             w.share = share;
@@ -776,7 +871,7 @@ impl Wm {
         let Some(from) = self.windows.get(&id).filter(|w| !w.minimized).map(|w| w.workspace) else {
             return;
         };
-        if n == from || !(1..=MAX_WORKSPACE).contains(&n) {
+        if n == from || n > MAX_WORKSPACE {
             return;
         }
         self.ensure_workspace(n);
@@ -925,6 +1020,13 @@ impl Wm {
                     self.focus_workspace(n);
                 }
             }
+            Action::ToggleScratchpad if self.scratchpad_open => self.close_scratchpad(),
+            Action::ToggleScratchpad => self.open_scratchpad(),
+            // Or out of it, in front of us.
+            Action::MoveToScratchpad if self.scratchpad_open => {
+                self.move_to_workspace(self.shown_workspace(), true);
+            }
+            Action::MoveToScratchpad => self.move_to_workspace(SCRATCHPAD, false),
             Action::MoveToWorkspace(n) => self.move_to_workspace(n, true),
             Action::MoveToWorkspaceSilent(n) => self.move_to_workspace(n, false),
             Action::MoveWorkspaceToMonitor(dir) => self.move_workspace_to_monitor(dir),
@@ -972,9 +1074,16 @@ impl Wm {
         let ws = workspaces.get_mut(&n)?;
         let info = &monitors.iter().find(|m| m.info.id == ws.monitor)?.info;
         let px = |logical: u16| (f64::from(logical) * info.scale).round() as i32;
-        let bare = options.smart_gaps && ws.tiling.is_filled_by_one();
+        let area = info.work.inset(px(options.gaps_outer));
         let ctx = LayoutCtx {
-            area: if bare { info.work } else { info.work.inset(px(options.gaps_outer)) },
+            area: match n {
+                SCRATCHPAD => {
+                    let part = |length| (f64::from(length) * options.scratchpad_size) as i32;
+                    area.centered(Size { w: part(area.w).max(1), h: part(area.h).max(1) })
+                }
+                _ if options.smart_gaps && ws.tiling.is_filled_by_one() => info.work,
+                _ => area,
+            },
             gap: px(options.gaps_inner),
             center_focused: options.center_focused_column,
             center_single: options.center_single_column,
@@ -1127,8 +1236,9 @@ impl Wm {
             let Some(ws) = self.workspaces.get(&n) else { continue };
             let Some(monitor) = self.monitor(&ws.monitor) else { continue };
             let bounds = monitor.info.bounds;
-            let shown = monitor.active == n;
-            let bare = self.options.smart_gaps && ws.tiling.is_filled_by_one();
+            let shown = self.is_shown(n);
+            let scratchpad = n == SCRATCHPAD;
+            let bare = self.options.smart_gaps && ws.tiling.is_filled_by_one() && !scratchpad;
 
             let floats = ws.floating.iter().map(|id| (*id, Rect::default()));
             for (id, tile) in tiles.into_iter().chain(floats) {
@@ -1158,6 +1268,7 @@ impl Wm {
                         (true, true) => Visibility::Visible,
                     },
                     floating: w.floating,
+                    scratchpad,
                     fullscreen: w.fullscreen,
                     bare: bare && !w.floating && w.fullscreen.is_none(),
                     away,
@@ -1185,7 +1296,7 @@ impl Wm {
     pub fn stages(&mut self) -> Vec<Stage> {
         let placements = self.arrange();
         let stage = |index: usize, monitor: &Monitor| {
-            let here = |ws: &Workspace| ws.monitor == monitor.info.id;
+            let here = |n: u8, ws: &Workspace| n != SCRATCHPAD && ws.monitor == monitor.info.id;
             let scene = |(n, _): (&u8, &Workspace)| {
                 let mut windows = Vec::new();
                 for p in &placements {
@@ -1201,7 +1312,7 @@ impl Wm {
                 Scene { number: *n, active: monitor.active == *n, windows }
             };
             let mut workspaces: Vec<Scene> =
-                self.workspaces.iter().filter(|(_, ws)| here(ws)).map(scene).collect();
+                self.workspaces.iter().filter(|(n, ws)| here(**n, ws)).map(scene).collect();
             if let Some(last) = workspaces.last().filter(|last| !last.windows.is_empty()) {
                 let is_free = |n: &u8| !self.workspaces.contains_key(n);
                 let next = (last.number..=MAX_WORKSPACE).find(is_free);
@@ -1212,6 +1323,40 @@ impl Wm {
             Stage { area: monitor.info.work, scale: monitor.info.scale, workspaces }
         };
         self.monitors.iter().enumerate().map(|(index, m)| stage(index, m)).collect()
+    }
+
+    /// The windows to bring to the front, one after the other, given the ones displayed with
+    /// the frontmost first. Floating windows are in front of the tiles of their workspace,
+    /// and the scratchpad is in front of everything, including while it goes away. The
+    /// system takes care of the focused window, but not of what must be in front of it.
+    pub fn to_raise(&self, displayed: &[WindowId]) -> Vec<WindowId> {
+        let focused = self.focused_window();
+        let is_on_tile = focused
+            .and_then(|id| self.windows.get(&id))
+            .is_some_and(|w| !w.floating && w.fullscreen.is_none() && w.workspace != SCRATCHPAD);
+        let here = self.focused_workspace();
+        // From the lowest to the highest, without changing more than needed.
+        let mut wanted: Vec<(WindowId, &Window)> = displayed
+            .iter()
+            .rev()
+            .filter_map(|id| Some((*id, self.windows.get(id)?)))
+            .filter(|(_, w)| {
+                w.workspace == SCRATCHPAD || is_on_tile && w.floating && w.workspace == here
+            })
+            .collect();
+        wanted.sort_by_key(|(id, w)| {
+            let is_first = focused == Some(*id) && (w.floating || w.fullscreen.is_some());
+            (w.workspace == SCRATCHPAD, is_first, w.floating)
+        });
+        let mut wanted: Vec<WindowId> = wanted.into_iter().map(|(id, _)| id).collect();
+        // The lowest ones may already be in front of everything else.
+        let are_right = |count: &usize| {
+            let (right, others) = wanted.split_at(*count);
+            let rest = displayed.iter().filter(|id| !others.contains(id));
+            rest.take(*count).eq(right.iter().rev())
+        };
+        let count = (0..=wanted.len()).rev().find(are_right).unwrap_or(0);
+        wanted.split_off(count)
     }
 
     /// Serializable view of the state, for `rekactl get`.
@@ -1240,7 +1385,7 @@ impl Wm {
                     id: *n,
                     monitor: ws.monitor.clone(),
                     layout: ws.tiling.kind(),
-                    active: self.monitors.iter().any(|m| m.active == *n),
+                    active: self.is_shown(*n),
                     focused: *n == current,
                     focused_window: ws.focus,
                     windows: ws

@@ -337,9 +337,12 @@ impl Reka {
     fn quit(self) {
         self.run("quit");
         wait_until("reka to exit", || self.has_exited());
-        for file in ["session.json", "bars.json", "taskbar.json"] {
-            assert!(!self.dir.join("reka").join(file).exists(), "{file} is still there");
+        let is_there = |file| self.dir.join("reka").join(file).exists();
+        for file in ["session.json", "bars.json"] {
+            assert!(!is_there(file), "{file} is still there");
         }
+        // The watchdog makes sure that the taskbar is back.
+        wait_until("the watchdog to end its work", || !is_there("taskbar.json"));
     }
 }
 
@@ -1532,6 +1535,9 @@ fn the_taskbar_always_comes_back() {
         SendMessageW(window, WM_ENDSESSION, Some(WPARAM(1)), None);
     }
     wait_equal("the taskbar is back at the end", state, before);
+    // Explorer does things in its own time.
+    std::thread::sleep(Duration::from_millis(500));
+    wait_equal("the taskbar is still there", state, before);
     stays("the taskbar is back for good", is_visible);
     reka.quit();
 }
@@ -1763,6 +1769,80 @@ fn border(w: &Window) -> Option<Rect> {
     };
     let edges = [top.bottom() == left.y, left.bottom() == bottom.y, right.right() == top.right()];
     edges.iter().all(|e| *e).then(|| Rect::new(top.x, top.y, top.w, bottom.bottom() - top.y))
+}
+
+#[test]
+fn scratchpad() {
+    let reka = Reka::start_with_bar("scratchpad", WITH_BAR);
+    let work = reka.monitor().1;
+    let [a, b, c] = [1, 2, 3].map(Window::tile);
+    reka.wait_focus(&c);
+    let float = Rect::new(work.x + 40, work.y + 40, 260, 160);
+    let d = Window::open("F4", float, &[]).focused();
+    reka.wait_focus(&d);
+    reka.run("move-to-scratchpad");
+    reka.wait_hidden(&d);
+    reka.wait_focus(&c);
+    reka.run("move-to-scratchpad");
+    reka.wait_hidden(&c);
+    reka.wait_focus(&b);
+    let below = (reka.wait_in_place(&a), reka.wait_in_place(&b));
+
+    // Over the others, which do not move.
+    let bar = || reka.bar().unwrap_or_default()["cells"].clone();
+    let is_open = || bar().as_array().unwrap().iter().any(|cell| cell["icon"] == "Layers");
+    wait_until("its button", is_open);
+    let on_top = |w: &Window, p: Point| window::at(p) == Some(w.id);
+    let show = || {
+        reka.run("toggle-scratchpad");
+        reka.wait_focus(&c);
+        let frame = reka.wait_in_place(&c);
+        assert!((frame.center().x - work.center().x).abs() <= 1, "{frame:?} in {work:?}");
+        assert!(frame.w < work.w && frame.h < work.h && frame.x > work.x, "{frame:?} in {work:?}");
+        wait_until("the tile to be in front", || on_top(&c, frame.center()));
+        wait_until("the floating window to be above it", || on_top(&d, d.frame().center()));
+        assert_eq!((a.frame(), b.frame()), below);
+        frame
+    };
+    let frame = show();
+    for w in [&d, &c] {
+        reka.run("switch-focus-floating");
+        reka.wait_focus(w);
+        // The tile comes to the front when its application wants.
+        std::thread::sleep(Duration::from_millis(150));
+        wait_until("the floating window to be above it", || on_top(&d, d.frame().center()));
+        stays("the floating window stays above", || on_top(&d, d.frame().center()));
+    }
+    reka.run("toggle-scratchpad");
+    reka.wait_hidden(&c);
+    reka.wait_hidden(&d);
+    reka.wait_focus(&b);
+
+    // Clicking outside of it closes it too.
+    show();
+    let side = Rect::new(below.0.x + 2, frame.center().y, (frame.x - below.0.x - 4).max(2), 2);
+    click(side);
+    reka.wait_focus(&a);
+    reka.wait_hidden(&c);
+
+    // From the bar, and back to the workspace.
+    let button = || {
+        let cells = reka.cells("workspaces");
+        rect(cells.iter().find(|cell| cell["icon"] == "Layers").unwrap())
+    };
+    click(button());
+    reka.wait_focus(&c);
+    reka.run("move-to-scratchpad");
+    wait_equal("the workspace of the window", || reka.state(&c).unwrap()["workspace"].clone(), {
+        json!(1)
+    });
+    reka.wait_focus(&c);
+    reka.wait_in_place(&c);
+    reka.wait_hidden(&d);
+    assert!(is_open());
+    d.close();
+    wait_until("the button to go away", || !is_open());
+    reka.quit();
 }
 
 #[test]

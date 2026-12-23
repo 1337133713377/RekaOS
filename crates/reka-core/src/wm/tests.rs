@@ -90,6 +90,7 @@ fn check(wm: &mut Wm) {
 
     // Each monitor shows a distinct workspace that belongs to it.
     for (i, m) in wm.monitors.iter().enumerate() {
+        assert_ne!(m.active, SCRATCHPAD);
         assert_eq!(wm.workspaces[&m.active].monitor, m.info.id);
         assert!(wm.monitors[i + 1..].iter().all(|o| o.active != m.active));
     }
@@ -98,6 +99,10 @@ fn check(wm: &mut Wm) {
     for (n, ws) in &wm.workspaces {
         assert!(wm.monitor(&ws.monitor).is_some(), "workspace {n} on a missing monitor");
         assert!(wm.has_windows(*n) || wm.monitors.iter().any(|m| m.active == *n));
+        if *n == SCRATCHPAD && wm.scratchpad_open {
+            assert!(ws.focus.is_some());
+            assert_eq!(ws.monitor, wm.monitors[wm.focused_monitor].info.id);
+        }
         let tiles = ws.tiling.windows();
         for w in &tiles {
             assert!(!wm.windows[w].floating && !wm.windows[w].minimized);
@@ -136,6 +141,17 @@ fn check(wm: &mut Wm) {
         assert!(wm.workspaces.contains_key(&w.workspace));
     }
 
+    // Once windows are raised, there is nothing left to raise.
+    let mut displayed: Vec<WindowId> = wm.windows.keys().copied().collect();
+    for id in wm.to_raise(&displayed) {
+        displayed.retain(|other| *other != id);
+        displayed.insert(0, id);
+    }
+    assert_eq!(wm.to_raise(&displayed), []);
+
+    assert!(!wm.scratchpad_open || wm.workspaces.contains_key(&SCRATCHPAD));
+    assert_ne!(wm.previous_workspace, Some(SCRATCHPAD));
+
     let placements = wm.arrange();
     assert_eq!(placements, wm.arrange(), "arrange must be idempotent");
     assert_eq!(placements.len(), expected.len());
@@ -143,6 +159,11 @@ fn check(wm: &mut Wm) {
     for p in &placements {
         assert!(p.rect.w > 0 && p.rect.h > 0);
         let home = wm.bounds_for(p.id).unwrap();
+        assert_eq!(p.scratchpad, wm.windows[&p.id].workspace == SCRATCHPAD);
+        if p.scratchpad {
+            assert_eq!(p.visibility != Visibility::Inactive, wm.scratchpad_open);
+            assert!(!p.bare);
+        }
         if p.visibility == Visibility::Visible && !p.floating && !p.self_placed() {
             // Tiles never leak onto another monitor.
             assert!(p.rect.intersects(&home));
@@ -172,12 +193,18 @@ fn check(wm: &mut Wm) {
         assert_eq!(stage.workspaces.iter().filter(|s| s.active).count(), 1);
         assert!(stage.workspaces.windows(2).all(|two| two[0].number < two[1].number));
         for scene in &stage.workspaces {
+            assert_ne!(scene.number, SCRATCHPAD);
             let known = wm.workspaces.get(&scene.number);
             assert!(known.is_none_or(|ws| ws.monitor == monitor.info.id));
             assert!(known.is_some() || scene.windows.is_empty());
             shown.extend(scene.windows.iter().map(|w| w.id));
         }
     }
+    shown.extend(
+        wm.windows
+            .iter()
+            .filter_map(|(id, w)| (w.workspace == SCRATCHPAD && !w.minimized).then_some(*id)),
+    );
     shown.sort_unstable();
     assert_eq!(shown, listed);
     // Tiles of a workspace never overlap, as long as they have a sane size.
@@ -244,9 +271,141 @@ fn any_window_can_be_sent_away() {
     assert_eq!(visible(&mut wm), [1, 2]);
     // Nonsense changes nothing.
     wm.send(id(42), 2, true);
-    wm.send(id(1), 0, true);
+    wm.send(id(1), 200, true);
     assert_eq!((workspace_of(&wm, 1), wm.focused_workspace()), (1, 1));
     check(&mut wm);
+}
+
+#[test]
+fn the_scratchpad_comes_and_goes() {
+    let mut wm = single();
+    // There is nothing to show yet.
+    run(&mut wm, "toggle-scratchpad");
+    assert!(!wm.is_scratchpad_open());
+    for n in 1..=3 {
+        open(&mut wm, n);
+    }
+    run(&mut wm, "move-to-scratchpad");
+    assert_eq!((wm.focused_window(), visible(&mut wm)), (Some(id(2)), vec![1, 2]));
+    assert_eq!(wm.workspaces.keys().copied().collect::<Vec<_>>(), [SCRATCHPAD, 1]);
+    // From above, in the middle of the screen.
+    assert_eq!(place(&mut wm, 3).away, Some(-600));
+    run(&mut wm, "toggle-scratchpad");
+    assert_eq!((wm.focused_window(), visible(&mut wm)), (Some(id(3)), vec![1, 2, 3]));
+    assert_eq!(place(&mut wm, 3).rect, Rect::new(108, 64, 784, 432));
+
+    // New windows open there, and actions are about them.
+    open(&mut wm, 4);
+    assert_eq!(workspace_of(&wm, 4), SCRATCHPAD);
+    let right = place(&mut wm, 4).rect;
+    run(&mut wm, "move-left");
+    assert_ne!(place(&mut wm, 4).rect, right);
+    run(&mut wm, "focus-right");
+    assert_eq!(wm.focused_window(), Some(id(3)));
+    run(&mut wm, "toggle-scratchpad");
+    assert_eq!((wm.focused_window(), visible(&mut wm)), (Some(id(2)), vec![1, 2]));
+
+    // It goes away with the focus, wherever that goes.
+    for action in ["focus-window 1", "focus-workspace 1", "focus-workspace-prev"] {
+        run(&mut wm, "toggle-scratchpad");
+        assert!(wm.is_scratchpad_open());
+        run(&mut wm, action);
+        assert_eq!((wm.is_scratchpad_open(), wm.focused_workspace()), (false, 1), "{action}");
+    }
+    run(&mut wm, "focus-workspace 5, toggle-scratchpad, focus-workspace 7, focus-workspace-last");
+    assert_eq!(wm.focused_workspace(), 5);
+
+    // Windows leave it for the workspace below, and it closes with the last one.
+    run(&mut wm, "toggle-scratchpad, move-to-scratchpad");
+    assert_eq!((workspace_of(&wm, 3), wm.is_scratchpad_open()), (5, false));
+    run(&mut wm, "toggle-scratchpad");
+    wm.remove_window(id(4));
+    check(&mut wm);
+    assert!(!wm.is_scratchpad_open() && !wm.workspaces.contains_key(&SCRATCHPAD));
+    assert_eq!(wm.focused_window(), Some(id(3)));
+}
+
+#[test]
+fn the_scratchpad_is_above_everything() {
+    let mut wm = single();
+    // What to raise, given what is displayed: the frontmost first.
+    let raise = |wm: &Wm, displayed: &[i64]| {
+        let displayed: Vec<WindowId> = displayed.iter().map(|n| id(*n)).collect();
+        wm.to_raise(&displayed).iter().map(|id| id.0).collect::<Vec<_>>()
+    };
+    let nothing: [i64; 0] = [];
+    for n in 1..=2 {
+        open(&mut wm, n);
+        open_floating(&mut wm, n + 10);
+    }
+    // Floating windows can be in any order.
+    assert_eq!(raise(&wm, &[1, 11, 2, 12]), nothing);
+    run(&mut wm, "focus-window 1");
+    assert_eq!(raise(&wm, &[1, 11, 2, 12]), [12, 11]);
+    assert_eq!(raise(&wm, &[12, 1, 11, 2]), [11, 12]);
+    assert_eq!(raise(&wm, &[12, 11, 1, 2]), nothing);
+    assert_eq!(raise(&wm, &[11, 12, 1, 2]), nothing);
+    assert_eq!(raise(&wm, &[1, 2]), nothing);
+
+    for n in 3..=4 {
+        open(&mut wm, n);
+        run(&mut wm, "move-to-scratchpad");
+        open_floating(&mut wm, n + 10);
+        run(&mut wm, "move-to-scratchpad");
+    }
+    // It goes away in front of the others.
+    run(&mut wm, "focus-window 1");
+    assert_eq!(raise(&wm, &[1, 13, 3, 11, 12]), [12, 11, 3, 13]);
+    assert_eq!(raise(&wm, &[13, 3, 11, 12, 1]), nothing);
+    run(&mut wm, "toggle-scratchpad");
+    assert_eq!(wm.focused_window(), Some(id(14)));
+    assert_eq!(raise(&wm, &[14, 1, 12, 11, 3, 4, 13]), [4, 3, 13, 14]);
+    assert_eq!(raise(&wm, &[14, 13, 4, 3, 1, 12, 11]), nothing);
+    run(&mut wm, "focus-window 13");
+    assert_eq!(raise(&wm, &[14, 13, 4, 3, 1, 12, 11]), [13]);
+    run(&mut wm, "focus-window 3");
+    assert_eq!(raise(&wm, &[3, 14, 13, 4, 1, 12, 11]), [13, 14]);
+    assert!(wm.is_under_scratchpad(id(1)) && !wm.is_under_scratchpad(id(3)));
+    run(&mut wm, "toggle-fullscreen");
+    assert_eq!(raise(&wm, &[14, 13, 4, 3, 1, 12, 11]), [3]);
+    run(&mut wm, "toggle-scratchpad, focus-window 1, toggle-fullscreen");
+    assert_eq!(raise(&wm, &[1, 11, 2, 12]), nothing);
+}
+
+#[test]
+fn the_scratchpad_follows_the_focus_to_another_monitor() {
+    let mut wm = wm(two_monitors());
+    open_floating(&mut wm, 1);
+    open(&mut wm, 2);
+    run(&mut wm, "move-to-scratchpad, move-to-scratchpad");
+    let before = place(&mut wm, 1).rect;
+    run(&mut wm, "focus-monitor-right, toggle-scratchpad");
+    assert_eq!(place(&mut wm, 1).rect, before.offset(1000, 0));
+    assert_eq!(place(&mut wm, 2).rect.x, 1108);
+    // Moved with the mouse, on the same monitor and then to the other one.
+    wm.float_moved(id(1), Rect::new(1010, 10, 300, 200));
+    check(&mut wm);
+    assert_eq!(workspace_of(&wm, 1), SCRATCHPAD);
+    wm.float_moved(id(1), Rect::new(10, 10, 300, 200));
+    check(&mut wm);
+    assert_eq!((workspace_of(&wm, 1), wm.is_scratchpad_open()), (1, false));
+    // A tile dropped outside of it goes to the workspace below.
+    run(&mut wm, "focus-monitor-right, toggle-scratchpad");
+    let tile = place(&mut wm, 2).rect;
+    wm.drag_end(id(2), tile, tile.offset(20, 20), Point { x: 1300, y: 300 });
+    assert_eq!(workspace_of(&wm, 2), SCRATCHPAD);
+    wm.drag_end(id(2), tile, tile.offset(-90, 20), Point { x: 1020, y: 300 });
+    check(&mut wm);
+    assert_eq!((workspace_of(&wm, 2), wm.focused_window()), (2, Some(id(2))));
+
+    // The monitor that has it goes away: it is on the one that remains.
+    run(&mut wm, "move-to-scratchpad, toggle-scratchpad");
+    wm.set_monitors(vec![monitor("A", LEFT)]);
+    check(&mut wm);
+    assert_eq!((wm.is_scratchpad_open(), wm.focused_window()), (true, Some(id(2))));
+    assert_eq!(place(&mut wm, 2).rect.x, 108);
+    run(&mut wm, "toggle-scratchpad");
+    assert_eq!(wm.focused_window(), Some(id(1)));
 }
 
 #[test]

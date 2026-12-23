@@ -13,6 +13,8 @@ Un gestionnaire de fenêtres en tuiles pour Windows 10 et 11, dans l'esprit de
 - **Souris** : `Win` + clic déplace ou redimensionne une fenêtre depuis n'importe où, en
   montrant où elle ira. `Win` + molette change de workspace. Focus au survol en option.
 - **Lanceur** (`Win+D`) d'applications, de fenêtres et d'actions, qui calcule aussi.
+- **Scratchpad** (`Win+S`), comme sur Hyprland : un workspace à part, qui descend par-dessus
+  les autres pour un terminal, des notes ou la musique, et repart dès qu'on va ailleurs.
 - **Vue d'ensemble** (`Win+O`) : tous les workspaces de loin, avec leurs fenêtres en direct,
   à la souris ou au clavier.
 - **Barre d'état** en haut de chaque écran, comme Waybar : workspaces avec les icônes de
@@ -70,6 +72,8 @@ modifier la configuration, de suspendre les raccourcis et de lancer Reka avec Wi
 | `Win+Maj+1` … | y envoyer la fenêtre |
 | `Win+Page suivante` / `précédente` | workspace suivant / précédent |
 | `Win+Retour arrière` | dernier workspace visité |
+| `Win+S` | montrer ou cacher le scratchpad |
+| `Win+Ctrl+S` | y ranger la fenêtre, ou l'en sortir |
 | `Win+Ctrl+Maj+flèches` | envoyer la fenêtre sur un autre écran |
 | `Win+M` | lecteur de musique |
 | `Win+B` | masquer ou afficher la barre |
@@ -130,6 +134,7 @@ en dessous. Elle s'efface devant les jeux et les vidéos en plein écran.
 | Module | Souris |
 | --- | --- |
 | Workspaces | clic : y aller ; molette : précédent, suivant ; clic droit : menu de Reka |
+| Scratchpad, s'il contient quelque chose | clic : le montrer ou le cacher |
 | Icônes des fenêtres | clic : y aller, même si elle est réduite ; clic molette : fermer |
 | Musique | précédent, lecture ou pause, suivant ; clic sur le titre : ouvrir le lecteur |
 | Volume | clic : couper le son ; molette : régler ; clic droit : paramètres |

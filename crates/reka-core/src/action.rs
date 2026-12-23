@@ -50,6 +50,8 @@ pub enum Action {
     FocusWorkspaceLast,
     MoveToWorkspace(u8),
     MoveToWorkspaceSilent(u8),
+    ToggleScratchpad,
+    MoveToScratchpad,
     MoveWorkspaceToMonitor(Direction),
     // Session
     Spawn(String),
@@ -167,6 +169,16 @@ const SIMPLE: &[(&str, Action, &str)] = &[
     ("focus-workspace-prev", Action::FocusWorkspacePrev, "workspace précédent de cet écran"),
     ("focus-workspace-last", Action::FocusWorkspaceLast, "dernier workspace visité"),
     (
+        "toggle-scratchpad",
+        Action::ToggleScratchpad,
+        "afficher ou masquer le scratchpad, par-dessus tout le reste",
+    ),
+    (
+        "move-to-scratchpad",
+        Action::MoveToScratchpad,
+        "ranger la fenêtre dans le scratchpad, ou l'en sortir",
+    ),
+    (
         "move-workspace-to-monitor-left",
         Action::MoveWorkspaceToMonitor(Left),
         "envoyer le workspace sur l'écran de gauche",
@@ -265,6 +277,7 @@ impl Action {
                 | Self::MouseResize
                 | Self::MoveToWorkspace(_)
                 | Self::MoveToWorkspaceSilent(_)
+                | Self::MoveToScratchpad
         )
     }
 

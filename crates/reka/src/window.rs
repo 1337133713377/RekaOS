@@ -564,8 +564,13 @@ fn set_foreground(h: HWND) -> bool {
         SetForegroundWindow(h).as_bool()
     };
     // SAFETY: no preconditions.
-    let is_there = unsafe { GetForegroundWindow() } == h;
-    is_there || (0..ATTEMPTS).any(|_| attempt())
+    let before = unsafe { GetForegroundWindow() };
+    before == h || {
+        let done = (0..ATTEMPTS).any(|_| attempt());
+        let (h, before) = (id(h), id(before));
+        log::debug!("asked for the foreground: {h:?} instead of {before:?}, granted: {done}");
+        done
+    }
 }
 
 /// Puts a window above the other normal ones without giving it the focus.

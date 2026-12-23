@@ -14,12 +14,12 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use reka_core::anim::{path_is_clear, Animator};
-use reka_core::bar::{self, BarOptions, Screen, Space};
+use reka_core::bar::{self, BarOptions, Scratchpad, Screen, Space};
 use reka_core::config::{Color, HideMethod, Rgba, RuleMode};
 use reka_core::launcher::Launch;
 use reka_core::overview::Choice;
 use reka_core::ring::Ring;
-use reka_core::wm::{Snapshot, Target, WorkspaceState};
+use reka_core::wm::{Snapshot, Target, WorkspaceState, SCRATCHPAD};
 use reka_core::{
     Action, Config, Fullscreen, MonitorInfo, NewWindow, Placement, Point, Rect, Visibility,
     WindowId, Wm,
@@ -62,6 +62,8 @@ const LONGEST_FALLBACK_DELAY: Duration = Duration::from_secs(1);
 const FOREGROUND_DELAY: Duration = Duration::from_millis(10);
 /// The focus was given to a window: when to check that it stays there, the first time.
 const FOCUS_DELAY: Duration = Duration::from_millis(40);
+/// Windows are changing places in front of each other: when to look again, the first time.
+const STACK_DELAY: Duration = Duration::from_millis(15);
 /// Windows sends several notifications for one display change.
 const DISPLAY_DELAY: Duration = Duration::from_millis(300);
 /// Interval between two checks of everything, including the configuration file.
@@ -81,6 +83,8 @@ enum Hidden {
 
 /// What we know about, and did to, a managed window.
 struct Managed {
+    /// When it appeared.
+    since: Instant,
     /// What the shell gives its icon for.
     program: Arc<str>,
     original: Original,
@@ -115,6 +119,11 @@ impl Managed {
     fn check_at(&mut self, when: Instant) {
         self.check = Some(self.check.map_or(when, |c| c.min(when)));
     }
+
+    /// Whether it appeared so recently that the system may not have given it the focus yet.
+    fn is_new(&self, now: Instant) -> bool {
+        now.duration_since(self.since) < FOCUS_DELAY
+    }
 }
 
 pub struct App {
@@ -137,7 +146,7 @@ pub struct App {
     os_focus: Option<WindowId>,
     /// An action ran: make sure that the focus really is where it should be.
     refocus: bool,
-    /// Focused window at the time floating windows were last raised.
+    /// Focused window at the time the others were last brought to the front.
     raised_for: Option<WindowId>,
     /// Window that something else than us is moving or resizing, or that the mouse holds,
     /// and its initial frame.
@@ -152,6 +161,8 @@ pub struct App {
     focus_due: Option<(Instant, Duration)>,
     /// The window that had it before.
     focus_before: Option<WindowId>,
+    /// The windows in front may not be there yet: when to look again, after how long.
+    stack_due: Option<(Instant, Duration)>,
     /// When the window that had the focus was closed or minimized.
     focus_lost: Option<Instant>,
     /// Checks in a row that found no foreground window.
@@ -215,6 +226,7 @@ impl App {
             foreground_due: None,
             focus_due: None,
             focus_before: None,
+            stack_due: None,
             focus_lost: None,
             unfocused: 0,
             spawned: None,
@@ -363,8 +375,12 @@ impl App {
         log::trace!("{event:?} {id:?}");
         let now = Instant::now();
         // Often announced a little early, when no window has the foreground.
-        if event == WindowEvent::Foreground && window::foreground() != Some(id) {
-            self.foreground_due = Some((now + FOREGROUND_DELAY, FOREGROUND_DELAY));
+        if event == WindowEvent::Foreground {
+            let foreground = window::foreground();
+            if foreground != Some(id) {
+                log::debug!("{id:?} got the foreground, but now it is {foreground:?}");
+                self.foreground_due = Some((now + FOREGROUND_DELAY, FOREGROUND_DELAY));
+            }
         }
         if !self.managed.contains_key(&id) {
             match event {
@@ -514,6 +530,7 @@ impl App {
             return; // The mouse is still holding a window.
         }
         let Some((dragged, before)) = self.drag.take() else { return };
+        self.raised_for = None;
         let (Some(after), true) = (window::frame_rect(id), dragged == id) else { return };
         self.dirty = true;
         if !window::is_maximized(id) {
@@ -536,7 +553,9 @@ impl App {
             self.managed.contains_key(&f)
                 || matches!(window::class_name(f).as_str(), "Progman" | "WorkerW")
         });
-        if settled && self.is_shown(id) && self.drag.is_none() && self.grab.is_none() {
+        // The scratchpad stays there until something else is really chosen.
+        let can_have_it = self.is_shown(id) && !self.wm.is_under_scratchpad(id);
+        if settled && can_have_it && self.drag.is_none() && self.grab.is_none() {
             self.wm.focus(id);
             self.dirty = true;
         }
@@ -583,6 +602,7 @@ impl App {
             .chain(self.displays_due)
             .chain(self.foreground_due.map(|(when, _)| when))
             .chain(self.focus_due.map(|(when, _)| when))
+            .chain(self.stack_due.map(|(when, _)| when))
             .fold(self.next_sweep, Instant::min);
         next.saturating_duration_since(Instant::now())
     }
@@ -608,6 +628,9 @@ impl App {
         }
         if let Some((_, delay)) = self.focus_due.take_if(|(when, _)| now >= *when) {
             self.check_focus(now, delay);
+        }
+        if let Some((_, delay)) = self.stack_due.take_if(|(when, _)| now >= *when) {
+            self.check_stack(now, delay);
         }
         if let Some((id, _)) = self.jump.take_if(|(_, when)| now >= *when) {
             self.on_jump(id, now);
@@ -859,6 +882,9 @@ impl App {
             || expected
             || window::foreground() == Some(id)
             || self.wm.focused_window().is_none();
+        if floating {
+            self.raised_for = None; // In front of the tiles, even without the focus.
+        }
         self.wm.add_window(NewWindow {
             id,
             rect: if maximized { rect } else { frame },
@@ -871,6 +897,7 @@ impl App {
         self.managed.insert(
             id,
             Managed {
+                since: Instant::now(),
                 program: window::program(id).into(),
                 original,
                 margins,
@@ -1101,18 +1128,26 @@ impl App {
             .and_then(window::outer_rect);
         let snapshot = self.wm.snapshot();
         let places = snapshot.monitors.iter().map(|m| {
-            let mut screen = Screen { focused: m.focused, ..Screen::default() };
-            for workspace in snapshot.workspaces.iter().filter(|w| w.monitor == m.id) {
+            let mut screen =
+                Screen { focused: m.focused, active: m.active_workspace, ..Screen::default() };
+            // The last one that is there is above: the scratchpad has the lowest number.
+            for workspace in snapshot.workspaces.iter().rev().filter(|w| w.monitor == m.id) {
                 let windows = self.icons(workspace, &snapshot);
-                screen.workspaces.push(Space { number: workspace.id, windows });
+                if workspace.id == SCRATCHPAD {
+                    screen.scratchpad = Some(Scratchpad { open: workspace.active, windows });
+                } else {
+                    screen.workspaces.insert(0, Space { number: workspace.id, windows });
+                }
                 if workspace.active {
-                    screen.active = workspace.id;
                     screen.title = workspace.focused_window.map(window::title).unwrap_or_default();
                 }
             }
+            let is_here = |n: u8| {
+                snapshot.workspaces.iter().any(|w| w.id == n && w.active && w.monitor == m.id)
+            };
             let covered = snapshot.windows.iter().any(|w| {
                 w.visible
-                    && w.workspace == m.active_workspace
+                    && is_here(w.workspace)
                     && matches!(w.fullscreen, Some(Fullscreen::Managed | Fullscreen::App))
             });
             ui::Place {
@@ -1140,7 +1175,7 @@ impl App {
         for p in placements.iter().filter(|p| p.visibility != Visibility::Visible) {
             self.conceal(p, now);
         }
-        self.sync_focus(&placements);
+        self.sync_focus();
         if let Some((id, _)) = self.drag.filter(|_| self.grab.is_some()) {
             // The mouse can take a window to another workspace.
             if placements.iter().any(|p| p.id == id && p.visibility != Visibility::Visible) {
@@ -1326,7 +1361,7 @@ impl App {
         }
     }
 
-    fn sync_focus(&mut self, placements: &[Placement]) {
+    fn sync_focus(&mut self) {
         if ui::choice().is_some() {
             // The overview has the keyboard, and shows where it will go.
             return;
@@ -1334,8 +1369,12 @@ impl App {
         let want = self.wm.focused_window();
         let astray = std::mem::take(&mut self.refocus) && window::foreground() != want;
         if want != self.os_focus || astray {
-            self.focus_before = window::foreground();
+            self.focus_before = window::foreground().or(self.os_focus);
+            let now = Instant::now();
+            let is_new = |id: WindowId| self.managed.get(&id).is_some_and(|m| m.is_new(now));
             let done = match want {
+                // The system is about to do it by itself, and does not like to be disturbed.
+                Some(id) if is_new(id) => true,
                 Some(id) => window::focus(id),
                 None => window::focus_desktop(),
             };
@@ -1343,22 +1382,31 @@ impl App {
                 log::debug!("the system refused to focus {want:?}");
             }
             self.os_focus = want;
-            self.focus_due = want.map(|_| (Instant::now() + FOCUS_DELAY, FOCUS_DELAY));
+            self.focus_due = want.map(|_| (now + FOCUS_DELAY, FOCUS_DELAY));
         }
 
-        // Focusing a tile brings it to the front: keep floating windows above.
         if want != self.raised_for {
             self.raised_for = want;
-            let on_tile =
-                want.is_some_and(|id| !self.wm.is_floating(id) && self.wm.fullscreen(id).is_none());
-            if on_tile {
-                for p in placements {
-                    if p.floating && p.visibility == Visibility::Visible {
-                        window::raise(p.id);
-                    }
-                }
+            self.check_stack(Instant::now(), STACK_DELAY);
+        }
+    }
+
+    /// Brings to the front what must be there. Applications do that when they want, and so
+    /// does the one of the focused window: this is checked several times.
+    fn check_stack(&mut self, now: Instant, delay: Duration) {
+        // The window that the mouse holds stays in front.
+        if self.drag.is_none() {
+            let can_move = |id: &WindowId| {
+                self.is_shown(*id) && !self.wm.is_minimized(*id) && !window::is_topmost(*id)
+            };
+            let displayed: Vec<WindowId> = window::all().into_iter().filter(can_move).collect();
+            let low = self.wm.to_raise(&displayed);
+            if !low.is_empty() {
+                low.into_iter().for_each(window::raise);
+                borders::restack();
             }
         }
+        self.stack_due = (delay < SWEEP / 4).then(|| (now + delay, delay * 2));
     }
 
     fn sync_borders(&mut self) {

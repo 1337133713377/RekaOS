@@ -292,6 +292,7 @@ fn glyph(icon: &Icon) -> &'static str {
         Icon::Play => "\u{e768}",
         Icon::Pause => "\u{e769}",
         Icon::Next => "\u{e893}",
+        Icon::Layers => "\u{e81e}",
         Icon::Volume(n) => level(&VOLUMES, *n),
         Icon::Mute => "\u{e74f}",
         Icon::Wifi(n) => level(&WIFI, *n),

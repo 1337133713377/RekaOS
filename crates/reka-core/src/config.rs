@@ -42,6 +42,8 @@ const NEW_BINDS: &[(u32, &[&str])] = &[
             "Mod+Shift+C",
             "Mod+Ctrl+F",
             "Mod+Tab",
+            "Mod+S",
+            "Mod+Ctrl+S",
         ],
     ),
 ];
@@ -91,6 +93,8 @@ pub struct LayoutOptions {
     pub center_single_column: bool,
     /// Whether a window that fills its workspace has neither gaps nor border.
     pub smart_gaps: bool,
+    /// Part of the screen that the scratchpad takes, in both directions.
+    pub scratchpad_size: f64,
 }
 
 impl Default for LayoutOptions {
@@ -104,6 +108,7 @@ impl Default for LayoutOptions {
             center_focused_column: CenterFocused::Never,
             center_single_column: false,
             smart_gaps: false,
+            scratchpad_size: 0.8,
         }
     }
 }
@@ -508,6 +513,9 @@ impl RawConfig {
         if layout.preset_column_widths.windows(2).any(|w| w[0] >= w[1]) {
             return Err("layout.preset-column-widths: widths must be in increasing order".into());
         }
+        if !(0.2..=1.0).contains(&layout.scratchpad_size) {
+            return Err("layout.scratchpad-size: must be between 0.2 and 1".into());
+        }
         if self.animations.duration_ms > 2000 {
             return Err("animations.duration-ms: must be at most 2000".into());
         }
@@ -605,8 +613,8 @@ impl RawRule {
         if self.exe.is_none() && self.class.is_none() && self.title.is_none() {
             return Err("needs at least one of exe, class or title".into());
         }
-        if let Some(n) = self.workspace.filter(|n| !(1..=MAX_WORKSPACE).contains(n)) {
-            return Err(format!("workspace {n} is not between 1 and {MAX_WORKSPACE}"));
+        if let Some(n) = self.workspace.filter(|n| *n > MAX_WORKSPACE) {
+            return Err(format!("workspace {n} is more than {MAX_WORKSPACE}"));
         }
         if let Some(width) = self.column_width {
             check_width("column-width", width)?;
@@ -831,7 +839,8 @@ mod tests {
             ("[bar]\nbackground = '#112233é'", "#112233é"),
             ("[[rules]]\nmode = 'float'", "rules[0]"),
             ("[[rules]]\nexe = '('", "rules[0]"),
-            ("[[rules]]\nexe = 'a'\nworkspace = 0", "workspace 0"),
+            ("[[rules]]\nexe = 'a'\nworkspace = 100", "workspace 100"),
+            ("[layout]\nscratchpad-size = 1.5", "layout.scratchpad-size"),
             ("[binds]\n'Mod+A' = 'nope'", "nope"),
             ("[binds]\n'Mod+L' = 'focus-right'", "Win+L"),
             ("[binds]\n'Mod+A' = 'quit'\n'Super+A' = 'quit'", "bound twice"),

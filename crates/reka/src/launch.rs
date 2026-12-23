@@ -5,17 +5,21 @@ use std::time::Duration;
 
 use reka_core::launcher::Launch;
 use windows::core::{w, Result, HSTRING, PCWSTR};
-use windows::Win32::Foundation::{GlobalFree, HANDLE};
+use windows::Win32::Foundation::{GlobalFree, HANDLE, HWND};
 use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
 use windows::Win32::System::DataExchange::{
-    CloseClipboard, EmptyClipboard, GetClipboardData, OpenClipboard, SetClipboardData,
+    CloseClipboard, EmptyClipboard, GetClipboardData, IsClipboardFormatAvailable, OpenClipboard,
+    SetClipboardData,
 };
 use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
 use windows::Win32::System::Ole::CF_UNICODETEXT;
 use windows::Win32::UI::Shell::{
     ShellExecuteExW, SEE_MASK_FLAG_NO_UI, SEE_MASK_NOASYNC, SHELLEXECUTEINFOW,
 };
-use windows::Win32::UI::WindowsAndMessaging::{AllowSetForegroundWindow, ASFW_ANY, SW_SHOWNORMAL};
+use windows::Win32::UI::WindowsAndMessaging::{
+    AllowSetForegroundWindow, CreateWindowExW, DestroyWindow, ASFW_ANY, HWND_MESSAGE,
+    SW_SHOWNORMAL, WINDOW_EX_STYLE, WINDOW_STYLE,
+};
 
 pub fn start(launch: Launch) {
     in_background("launch", move || {
@@ -56,29 +60,54 @@ fn in_background(name: &str, f: impl FnOnce() + Send + 'static) {
 
 // ----- Clipboard -----
 
-/// Another program may be using it: tries again for a while.
-fn with_clipboard<T>(f: impl FnOnce() -> Result<T>) -> Result<T> {
+/// Another program may be using it, or interfere: tries again for a while.
+fn with_clipboard<T>(owner: Option<HWND>, f: impl Fn() -> Result<T>) -> Result<T> {
     const ATTEMPTS: u32 = 30;
     let mut attempt = 0;
-    // SAFETY: closed right after its use.
-    unsafe {
-        while let Err(e) = OpenClipboard(None) {
-            attempt += 1;
-            if attempt == ATTEMPTS {
-                return Err(e);
-            }
-            std::thread::sleep(Duration::from_millis(10));
+    loop {
+        // SAFETY: closed right after its use.
+        let result = unsafe {
+            OpenClipboard(owner).and_then(|()| {
+                let result = f();
+                let _ = CloseClipboard();
+                result
+            })
+        };
+        attempt += 1;
+        if result.is_ok() || attempt == ATTEMPTS {
+            return result;
         }
-        let result = f();
-        let _ = CloseClipboard();
-        result
+        std::thread::sleep(Duration::from_millis(10));
     }
 }
 
 pub fn copy(text: String) {
     in_background("copy", move || {
-        if let Err(e) = with_clipboard(|| set_clipboard(&text)) {
+        // Without an owner, what is in the clipboard may be refused.
+        // SAFETY: a window of a class of the system, that this thread destroys.
+        let owner = unsafe {
+            let none = (WINDOW_EX_STYLE(0), WINDOW_STYLE(0));
+            CreateWindowExW(
+                none.0,
+                w!("Static"),
+                None,
+                none.1,
+                0,
+                0,
+                0,
+                0,
+                Some(HWND_MESSAGE),
+                None,
+                None,
+                None,
+            )
+        };
+        if let Err(e) = with_clipboard(owner.as_ref().ok().copied(), || set_clipboard(&text)) {
             log::error!("could not copy a text: {e}");
+        }
+        if let Ok(owner) = owner {
+            // SAFETY: created above.
+            let _ = unsafe { DestroyWindow(owner) };
         }
     });
 }
@@ -102,6 +131,8 @@ fn set_clipboard(text: &str) -> Result<()> {
 
 /// The text of the clipboard, if there is one.
 pub fn paste() -> Option<String> {
+    // SAFETY: plain query.
+    unsafe { IsClipboardFormatAvailable(CF_UNICODETEXT.0.into()) }.ok()?;
     let read = || {
         // SAFETY: a text of the clipboard ends with a zero, and stays valid until the
         // clipboard is closed.
@@ -114,5 +145,5 @@ pub fn paste() -> Option<String> {
             Ok(String::from_utf16_lossy(&copy))
         }
     };
-    with_clipboard(read).ok()
+    with_clipboard(None, read).ok()
 }

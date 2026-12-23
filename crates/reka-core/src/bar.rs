@@ -184,10 +184,12 @@ impl BarOptions {
 pub struct Screen {
     /// The keyboard is on this monitor.
     pub focused: bool,
-    /// In increasing order, with the one displayed.
+    /// In increasing order, with the one displayed, and without the scratchpad.
     pub workspaces: Vec<Space>,
     pub active: u8,
-    /// Title of the focused window of the workspace.
+    /// If there is something in it.
+    pub scratchpad: Option<Scratchpad>,
+    /// Title of the focused window of the workspace, or of the scratchpad.
     pub title: String,
     /// The key bindings are.
     pub suspended: bool,
@@ -200,6 +202,13 @@ pub struct Screen {
 pub struct Space {
     pub number: u8,
     /// Those that are displayed as icons.
+    pub windows: Vec<App>,
+}
+
+/// What appears over the workspaces on demand.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Scratchpad {
+    pub open: bool,
     pub windows: Vec<App>,
 }
 
@@ -323,6 +332,8 @@ pub enum Icon {
     Play,
     Pause,
     Next,
+    /// The scratchpad.
+    Layers,
     /// From 0 (silent) to 3.
     Volume(u8),
     Mute,
@@ -451,11 +462,13 @@ pub fn content(
                 group.cells.push(Cell { text, click, ..cell });
             }
             let go = |n: u8| Command::Run(Action::FocusWorkspace(n));
+            let is_covered = screen.scratchpad.as_ref().is_some_and(|scratchpad| scratchpad.open);
+            let has_focus = screen.focused && !is_covered;
             for space in &screen.workspaces {
                 let n = space.number;
                 let active = n == screen.active;
                 let tone = if active { Tone::Normal } else { Tone::Muted };
-                let highlight = match (active, screen.focused) {
+                let highlight = match (active, has_focus) {
                     (false, _) => Highlight::None,
                     (true, false) => Highlight::Soft,
                     (true, true) => Highlight::Strong,
@@ -463,6 +476,13 @@ pub fn content(
                 let cell = Cell::text(n.to_string(), tone).on_click(go(n));
                 group.cells.push(Cell { highlight, ..cell });
                 group.cells.extend(icons(&space.windows, active));
+            }
+            if let Some(Scratchpad { open, windows }) = &screen.scratchpad {
+                let cell = Cell::icon(Icon::Layers, if *open { Tone::Normal } else { Tone::Muted });
+                let highlight = if *open { Highlight::Strong } else { Highlight::None };
+                let cell = cell.on_click(Command::Run(Action::ToggleScratchpad));
+                group.cells.push(Cell { highlight, ..cell });
+                group.cells.extend(icons(windows, *open));
             }
             let numbers = || screen.workspaces.iter().map(|space| space.number);
             group.wheel_up = numbers().filter(|n| *n < screen.active).max().map(go);
@@ -744,6 +764,21 @@ mod tests {
         let group = content(Module::Workspaces, &last, &Status::default(), None, 0).unwrap();
         assert_eq!((group.wheel_up, group.wheel_down), (go(2), None));
         assert_eq!(group.cells[2].highlight, Highlight::Soft);
+
+        // The scratchpad is over them, and has the focus.
+        let app =
+            App { window: WindowId(7), program: "a.exe".into(), focused: true, minimized: false };
+        let highlights = |open, screen: Screen| {
+            let scratchpad = Some(Scratchpad { open, windows: vec![app.clone()] });
+            let screen = Screen { scratchpad, ..screen };
+            let group = content(Module::Workspaces, &screen, &Status::default(), None, 0).unwrap();
+            assert_eq!(group.cells[3].click, Some(Command::Run(Action::ToggleScratchpad)));
+            assert_eq!((group.wheel_up, group.wheel_down), (go(1), go(5)));
+            group.cells.iter().skip(1).map(|c| c.highlight).collect::<Vec<_>>()
+        };
+        let (none, soft, strong) = (Highlight::None, Highlight::Soft, Highlight::Strong);
+        assert_eq!(highlights(false, screen()), [strong, none, none, none]);
+        assert_eq!(highlights(true, screen()), [soft, none, strong, soft]);
 
         // Bindings that do nothing would be puzzling otherwise.
         let suspended = Screen { suspended: true, ..screen() };

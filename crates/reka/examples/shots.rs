@@ -10,7 +10,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     use reka::ui::canvas::{Canvas, Surface};
     use reka::ui::{calendar, menu, menus, player, sheet, Spot};
     use reka_core::bar::{
-        content, Battery, Icon, Network, Screen, Song, Space, Status, Timeline, Volume,
+        content, Battery, Icon, Network, Scratchpad, Screen, Song, Space, Status, Timeline, Volume,
         TICKS_PER_SECOND,
     };
     use reka_core::calendar::Date;
@@ -25,6 +25,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             .map(|(number, windows)| Space { number, windows: (0..windows).map(app).collect() })
             .to_vec(),
         active: 2,
+        scratchpad: Some(Scratchpad { open: false, windows: vec![app(5)] }),
         title: "Reka — gestionnaire de fenêtres pour Windows".into(),
         suspended: false,
         awake: true,

@@ -48,6 +48,10 @@ center-focused-column = "never"
 # Centre la colonne quand elle est seule sur le workspace.
 center-single-column = false
 
+# Part de l'écran que prend le scratchpad : un workspace à part, qui apparaît par-dessus les
+# autres avec Mod+S et disparaît de même, ou dès qu'on va ailleurs.
+scratchpad-size = 0.8
+
 # Ni espaces ni contour autour d'une fenêtre qui occupe à elle seule tout son workspace.
 smart-gaps = false
 
@@ -229,6 +233,10 @@ mode = "ignore"
 "Mod+Shift+8" = "move-to-workspace 8"
 "Mod+Shift+9" = "move-to-workspace 9"
 "Mod+Shift+0" = "move-to-workspace 10"
+
+# Scratchpad : le montrer ou le cacher, y ranger la fenêtre active ou l'en sortir
+"Mod+S" = "toggle-scratchpad"
+"Mod+Ctrl+S" = "move-to-scratchpad"
 
 # Session
 "Mod+F1" = "show-binds"

@@ -24,6 +24,10 @@ use crate::{session, window};
 
 /// Explorer may show it again on its own, for example with the Start menu.
 const CHECK: Duration = Duration::from_secs(1);
+/// It does things in its own time: for how long to make sure that the taskbar is back, and
+/// how often.
+const RETURN: Duration = Duration::from_secs(2);
+const RETURN_CHECK: Duration = Duration::from_millis(100);
 
 /// Set when Windows is about to end the program.
 static OVER: AtomicBool = AtomicBool::new(false);
@@ -39,8 +43,11 @@ pub struct Original {
 
 #[derive(Default)]
 pub struct Taskbar {
-    /// Set while it is hidden.
+    /// Set while it is hidden, and until it is back for sure.
     original: Option<Original>,
+    is_hidden: bool,
+    /// Until when to make sure that it is back.
+    returning: Option<Instant>,
     /// When to look at it again.
     pub due: Option<Instant>,
 }
@@ -48,18 +55,36 @@ pub struct Taskbar {
 impl Taskbar {
     /// Hides it or shows it. To call again when it is due.
     pub fn refresh(&mut self, hide: bool) {
-        if !hide || OVER.load(Ordering::Acquire) {
-            self.due = None;
-            if let Some(original) = self.original.take() {
-                restore(&original);
-                let _ = session::save_taskbar(None);
-            }
-            return;
-        }
+        let hide = hide && !OVER.load(Ordering::Acquire);
         let now = Instant::now();
-        if self.due.is_some_and(|when| now < when) {
+        if hide == self.is_hidden && self.due.is_none_or(|when| now < when) {
             return;
         }
+        self.is_hidden = hide;
+        if hide {
+            self.hide(now);
+        } else {
+            self.bring_back(now);
+        }
+    }
+
+    /// Whoever ends the program before the last check leaves the rest to the watchdog.
+    fn bring_back(&mut self, now: Instant) {
+        self.due = None;
+        let Some(original) = &self.original else { return };
+        if !is_back(original) {
+            restore(original);
+        }
+        if now < *self.returning.get_or_insert(now + RETURN) {
+            self.due = Some(now + RETURN_CHECK);
+        } else {
+            (self.original, self.returning) = (None, None);
+            let _ = session::save_taskbar(None);
+        }
+    }
+
+    fn hide(&mut self, now: Instant) {
+        self.returning = None;
         self.due = Some(now + CHECK);
         // It comes with the Start menu, and goes away with it.
         if window::foreground().is_some_and(|id| window::is_shell(id) && !window::is_desktop(id)) {
@@ -101,10 +126,16 @@ pub fn on_session_end() {
 /// Puts everything back.
 pub fn restore(original: &Original) {
     set_state(original.state);
-    // Explorer may have restarted: other windows are none of our business.
-    for id in windows().into_iter().filter(|id| original.windows.contains(id)) {
-        show(id, SW_SHOWNA);
-    }
+    ours(original).for_each(|id| show(id, SW_SHOWNA));
+}
+
+fn is_back(original: &Original) -> bool {
+    state() == original.state && ours(original).all(|id| is_visible(&id))
+}
+
+/// The taskbars that we hid. Explorer may have restarted: others are none of our business.
+fn ours(original: &Original) -> impl Iterator<Item = WindowId> + '_ {
+    windows().into_iter().filter(|id| original.windows.contains(id))
 }
 
 /// The taskbars of all monitors.
