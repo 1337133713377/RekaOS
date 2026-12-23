@@ -48,6 +48,8 @@ const SETTLE: Duration = Duration::from_millis(100);
 const CLOAK_DELAY: Duration = Duration::from_millis(500);
 /// A window hidden on another workspace got the focus: time to find out why.
 const JUMP_DELAY: Duration = Duration::from_millis(30);
+/// The foreground window is about to change: when to look again, the first time.
+const FOREGROUND_DELAY: Duration = Duration::from_millis(10);
 /// Windows sends several notifications for one display change.
 const DISPLAY_DELAY: Duration = Duration::from_millis(300);
 /// Interval between two checks of everything, including the configuration file.
@@ -118,6 +120,8 @@ pub struct App {
     drag: Option<(WindowId, Rect)>,
     jump: Option<(WindowId, Instant)>,
     displays_due: Option<Instant>,
+    /// The foreground window was changing: when to look again, after how long.
+    foreground_due: Option<(Instant, Duration)>,
     spawned: Option<Instant>,
     borders_supported: bool,
     bar: Arc<BarOptions>,
@@ -167,6 +171,7 @@ impl App {
             drag: None,
             jump: None,
             displays_due: None,
+            foreground_due: None,
             spawned: None,
             borders_supported: true,
             bar,
@@ -282,6 +287,10 @@ impl App {
     fn on_window(&mut self, event: WindowEvent, id: WindowId) {
         log::trace!("{event:?} {id:?}");
         let now = Instant::now();
+        // Often announced a little early, when no window has the foreground.
+        if event == WindowEvent::Foreground && window::foreground() != Some(id) {
+            self.foreground_due = Some((now + FOREGROUND_DELAY, FOREGROUND_DELAY));
+        }
         if !self.managed.contains_key(&id) {
             match event {
                 WindowEvent::Appeared => {
@@ -453,6 +462,7 @@ impl App {
         let next = checks
             .chain(self.jump.map(|(_, when)| when))
             .chain(self.displays_due)
+            .chain(self.foreground_due.map(|(when, _)| when))
             .fold(self.next_sweep, Instant::min);
         next.saturating_duration_since(Instant::now())
     }
@@ -468,6 +478,13 @@ impl App {
         if self.displays_due.is_some_and(|when| now >= when) {
             self.displays_due = None;
             self.on_displays_changed();
+        }
+        if let Some((_, delay)) = self.foreground_due.take_if(|(when, _)| now >= *when) {
+            // After a while, leave it to the sweep: there may be none at all.
+            if window::foreground().is_none() && delay < SWEEP / 4 {
+                self.foreground_due = Some((now + delay * 2, delay * 2));
+            }
+            self.check_foreground(now);
         }
         if let Some((id, _)) = self.jump.take_if(|(_, when)| now >= *when) {
             self.on_jump(id);
@@ -497,8 +514,13 @@ impl App {
         for m in self.managed.values_mut() {
             m.check_at(now);
         }
+        self.check_foreground(now);
+    }
+
+    fn check_foreground(&mut self, now: Instant) {
         let foreground = window::foreground().filter(|f| self.managed.contains_key(f));
         if let Some(id) = foreground.filter(|_| foreground != self.os_focus) {
+            log::trace!("{id:?} has the foreground");
             self.on_foreground(id, now);
         }
     }

@@ -251,14 +251,17 @@ impl Reka {
         wait_until("the window to be hidden", || !self.on_screen(w));
     }
 
+    /// Waits until both the system and Reka give the focus to the window.
     fn wait_focus(&self, w: &Window) {
         let deadline = Instant::now() + Duration::from_secs(10);
-        while window::foreground() != Some(w.id) {
+        let known = || self.state(w).is_some_and(|s| s["focused"] == true);
+        while window::foreground() != Some(w.id) || !known() {
             if Instant::now() > deadline {
                 panic!(
-                    "{:?} has the focus instead of {:?}\n{}",
+                    "{:?} has the focus instead of {:?} (for Reka: {})\n{}",
                     window::foreground().map(window::title),
                     window::title(w.id),
+                    known(),
                     self.log()
                 );
             }
