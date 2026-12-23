@@ -139,9 +139,10 @@ en dessous. Elle s'efface devant les jeux et les vidéos en plein écran.
 | Scratchpad, s'il contient quelque chose | clic : le montrer ou le cacher |
 | Icônes des fenêtres | clic : y aller, même si elle est réduite ; clic molette : fermer |
 | Musique | précédent, lecture ou pause, suivant ; clic sur le titre : ouvrir le lecteur |
-| Volume | clic : couper le son ; molette : régler ; clic droit : paramètres |
+| Volume | clic : couper le son ; molette : régler ; clic droit : volume de chaque application |
 | Processeur, mémoire | clic : gestionnaire des tâches |
-| Réseau | clic : paramètres réseau |
+| Réseau, et débit s'il est demandé | clic : paramètres réseau |
+| Place libre sur le disque, si elle est demandée | clic : stockage |
 | Heure | clic : calendrier, avec les numéros de semaine |
 | Marche/arrêt | clic : verrouiller, mettre en veille, redémarrer, éteindre |
 
@@ -154,8 +155,25 @@ se déplacer. Au clavier : espace pour la pause, flèches pour changer de morcea
 La musique vient de la même source que les contrôles multimédias de Windows. Spotify et
 les navigateurs s'y annoncent ; un lecteur qui ne le fait pas, comme VLC 3, n'apparaît pas.
 
+Le panneau du volume (`Win+Ctrl+V`) règle chaque application séparément et envoie le son vers
+une autre sortie. Glisser le curseur, tourner la molette au-dessus ou utiliser les flèches ;
+un clic sur l'icône, ou `M`, coupe le son.
+
 La section `[bar]` de la configuration choisit les modules, leur ordre, la position (haut ou
-bas), les couleurs, la police et le format de l'heure. Pour s'en passer :
+bas), les couleurs, la police et le format de l'heure. Un module peut aussi montrer ce qu'écrit
+une commande, comme la météo :
+
+```toml
+[bar]
+right = ["custom:meteo", "traffic", "disk", "volume", "clock", "power"]
+
+[bar.custom.meteo]
+command = 'curl -s "https://wttr.in/Paris?format=%t"'
+interval = 900
+label = "Paris"
+```
+
+Pour se passer de la barre :
 
 ```toml
 [bar]

@@ -18,7 +18,9 @@ use serde::{Deserialize, Serialize};
 use windows::core::{Error, Interface, Result, GUID, HSTRING, PWSTR};
 use windows::Win32::Foundation::{E_FAIL, SIZE};
 use windows::Win32::Graphics::Gdi::DeleteObject;
-use windows::Win32::Storage::FileSystem::FILE_FLAGS_AND_ATTRIBUTES;
+use windows::Win32::Storage::FileSystem::{
+    GetFileVersionInfoSizeW, GetFileVersionInfoW, VerQueryValueW, FILE_FLAGS_AND_ATTRIBUTES,
+};
 use windows::Win32::System::Com::{CoInitializeEx, CoTaskMemFree, COINIT_APARTMENTTHREADED};
 use windows::Win32::System::Threading::{BELOW_NORMAL_PRIORITY_CLASS, CREATE_NO_WINDOW};
 use windows::Win32::UI::Shell::{
@@ -54,6 +56,41 @@ struct List {
 struct Picture {
     w: i32,
     h: i32,
+}
+
+/// What a program is called, from what it says about itself, or from its file.
+pub fn name_of(path: &str) -> String {
+    let file = path.rsplit(['\\', '/']).next().unwrap_or(path);
+    let known = description(path).filter(|name| !name.trim().is_empty());
+    known.unwrap_or_else(|| file.trim_end_matches(".exe").to_owned())
+}
+
+fn description(path: &str) -> Option<String> {
+    let path = HSTRING::from(path);
+    // SAFETY: the buffer has the size that the system asks for. What is found inside points
+    // to it, in a number of characters given with it, and is copied before it goes away.
+    unsafe {
+        let size = GetFileVersionInfoSizeW(&path, None);
+        let mut data = vec![0u8; size as usize];
+        GetFileVersionInfoW(&path, None, size, data.as_mut_ptr().cast()).ok()?;
+        let find = |what: &str| {
+            let (mut found, mut length) = (std::ptr::null_mut(), 0);
+            let is_there =
+                VerQueryValueW(data.as_ptr().cast(), &HSTRING::from(what), &mut found, &mut length);
+            (is_there.as_bool() && !found.is_null() && length > 0).then_some((found, length))
+        };
+        // A language and an encoding.
+        const PAIR: u32 = 4;
+        let (languages, _) =
+            find(r"\VarFileInfo\Translation").filter(|(_, length)| *length >= PAIR)?;
+        let [language, encoding] = languages.cast::<[u16; 2]>().read_unaligned();
+        let name = format!(r"\StringFileInfo\{language:04x}{encoding:04x}\FileDescription");
+        let (text, length) = find(&name)?;
+        let units: Vec<u16> =
+            (0..length as usize).map(|n| text.cast::<u16>().add(n).read_unaligned()).collect();
+        let end = units.iter().position(|unit| *unit == 0).unwrap_or(units.len());
+        Some(String::from_utf16_lossy(&units[..end]))
+    }
 }
 
 // ----- The side that asks -----

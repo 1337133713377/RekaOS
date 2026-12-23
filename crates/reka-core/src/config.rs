@@ -46,6 +46,7 @@ const NEW_BINDS: &[(u32, &[&str])] = &[
             "Mod+S",
             "Mod+Ctrl+S",
             "Mod+Ctrl+T",
+            "Mod+Ctrl+V",
         ],
     ),
 ];

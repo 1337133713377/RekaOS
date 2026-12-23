@@ -1,8 +1,8 @@
 //! A bare window for the end-to-end tests.
 //!
 //! `testwin <title> <x> <y> <width> <height> [option...]`, where options are
-//! `fixed` (not resizable), `tool`, `popup`, `maximized`, `min=<width>`, or `music` to
-//! pretend to be a media player.
+//! `fixed` (not resizable), `tool`, `popup`, `maximized`, `min=<width>`, `music` to
+//! pretend to be a media player, or `sound` to use the sound card, silently.
 
 #[cfg(not(windows))]
 fn main() {}
@@ -29,6 +29,13 @@ mod imp {
         DataWriter, InMemoryRandomAccessStream, RandomAccessStreamReference,
     };
     use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+    use windows::Win32::Media::Audio::{
+        eMultimedia, eRender, IAudioClient, IMMDeviceEnumerator, MMDeviceEnumerator,
+        AUDCLNT_SHAREMODE_SHARED,
+    };
+    use windows::Win32::System::Com::{
+        CoCreateInstance, CoInitializeEx, CoTaskMemFree, CLSCTX_ALL, COINIT_APARTMENTTHREADED,
+    };
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::Win32::System::WinRT::ISystemMediaTransportControlsInterop;
     use windows::Win32::UI::HiDpi::{
@@ -88,12 +95,32 @@ mod imp {
             let _ = ShowWindow(h, if has("maximized") { SW_SHOWMAXIMIZED } else { SW_SHOWNORMAL });
             // Kept until the end: dropping it would stop the music.
             let _player = if has("music") { Some(play(h)?) } else { None };
+            let _sound = if has("sound") { Some(make_sound()?) } else { None };
             let mut message = MSG::default();
             while GetMessageW(&mut message, None, 0, 0).0 > 0 {
                 DispatchMessageW(&message);
             }
         }
         Ok(())
+    }
+
+    /// Until it is dropped.
+    fn make_sound() -> Result<IAudioClient> {
+        const BUFFER: i64 = SECOND / 5;
+        // SAFETY: the format comes from the system, which copies it before it is freed.
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+            let devices: IMMDeviceEnumerator =
+                CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
+            let device = devices.GetDefaultAudioEndpoint(eRender, eMultimedia)?;
+            let client: IAudioClient = device.Activate(CLSCTX_ALL, None)?;
+            let format = client.GetMixFormat()?;
+            let result = client.Initialize(AUDCLNT_SHAREMODE_SHARED, 0, BUFFER, 0, format, None);
+            CoTaskMemFree(Some(format.cast()));
+            result?;
+            client.Start()?;
+            Ok(client)
+        }
     }
 
     /// Announces a song, and obeys the buttons.

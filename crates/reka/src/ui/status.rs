@@ -6,63 +6,79 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use reka_core::bar::{BarOptions, Battery, Disk, Module, Network, Status, Traffic, Volume};
+use reka_core::launcher::Launch;
+use reka_core::mixer::{Mixer, Target};
 use reka_core::Config;
-use windows::core::{implement, Result, HSTRING, PCWSTR};
+use windows::core::{HSTRING, PCWSTR};
 use windows::Networking::Connectivity::NetworkInformation;
 use windows::Win32::Foundation::{FILETIME, SYSTEMTIME};
 use windows::Win32::Globalization::{
     GetDateFormatEx, GetTimeFormatEx, ENUM_DATE_FORMATS_FLAGS, TIME_FORMAT_FLAGS,
-};
-use windows::Win32::Media::Audio::Endpoints::{
-    IAudioEndpointVolume, IAudioEndpointVolumeCallback, IAudioEndpointVolumeCallback_Impl,
-};
-use windows::Win32::Media::Audio::{
-    eMultimedia, eRender, IMMDevice, IMMDeviceEnumerator, MMDeviceEnumerator,
-    AUDIO_VOLUME_NOTIFICATION_DATA,
 };
 use windows::Win32::NetworkManagement::IpHelper::{
     GetBestInterface, GetBestInterfaceEx, GetIfEntry2, MIB_IF_ROW2,
 };
 use windows::Win32::Networking::WinSock::{AF_INET6, IN6_ADDR, IN6_ADDR_0, SOCKADDR_IN6};
 use windows::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
-use windows::Win32::System::Com::{
-    CoCreateInstance, CoInitializeEx, CoTaskMemFree, CLSCTX_ALL, COINIT_MULTITHREADED,
-};
+use windows::Win32::System::Com::{CoInitializeEx, COINIT_MULTITHREADED};
 use windows::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
 use windows::Win32::System::SystemInformation::{
     GetLocalTime, GlobalMemoryStatusEx, MEMORYSTATUSEX,
 };
 use windows::Win32::System::Threading::GetSystemTimes;
 
+use super::audio::{self, Audio, Names};
+
 #[derive(Clone, Debug)]
 pub enum Message {
     /// What to show, or nothing at all.
     Watch(Option<Arc<Config>>),
+    /// Whether to tell what the mixer shows.
+    WatchMixer(bool),
     ToggleMute,
     /// In percentage points.
     ChangeVolume(i8),
+    SetVolume(Target, Volume),
+    SetOutput(Arc<str>),
     VolumeChanged,
 }
 
-/// Starts the thread, which reports the state to `publish`, at least once per second.
-pub fn start(publish: impl Fn(Status) + Send + 'static) -> std::io::Result<Sender<Message>> {
+/// How often the mixer is read while it is open: applications do not say when they start or
+/// stop making sound.
+const MIXER_PERIOD: Duration = Duration::from_millis(250);
+
+/// Starts the thread, which reports the state to `publish`, at least once per second, and the
+/// mixer to `publish_mixer`.
+pub fn start(
+    publish: impl Fn(Status) + Send + 'static,
+    publish_mixer: impl Fn(Option<Mixer>) + Send + 'static,
+) -> std::io::Result<Sender<Message>> {
     let (sender, messages) = mpsc::channel();
     let notify = sender.clone();
     std::thread::Builder::new().name("status".into()).spawn(move || {
         // SAFETY: first COM call of this thread.
         let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
-        let mut probe = Probe { notify, audio: None, times: None, counters: None, ticks: 0 };
+        let mut probe = Probe {
+            notify,
+            audio: None,
+            names: Names::default(),
+            times: None,
+            counters: None,
+            ticks: 0,
+        };
         let mut config: Option<Arc<Config>> = None;
+        let mut has_mixer = false;
         let mut status = Status::default();
+        let mut second = None;
         loop {
-            let message = match &config {
-                Some(_) => messages.recv_timeout(until_next_second()),
-                None => messages.recv().map_err(|_| RecvTimeoutError::Disconnected),
+            let message = match (&config, has_mixer) {
+                (Some(_), false) => messages.recv_timeout(until_next_second()),
+                (_, true) => messages.recv_timeout(until_next_second().min(MIXER_PERIOD)),
+                (None, false) => messages.recv().map_err(|_| RecvTimeoutError::Disconnected),
             };
             if matches!(message, Err(RecvTimeoutError::Disconnected)) {
                 return;
             }
-            let tick = message.is_err();
             for message in message.into_iter().chain(messages.try_iter()) {
                 match message {
                     Message::Watch(new) => {
@@ -72,14 +88,28 @@ pub fn start(publish: impl Fn(Status) + Send + 'static) -> std::io::Result<Sende
                         let Status { cpu, traffic, .. } = status;
                         status = Status { cpu, traffic, ..Status::default() };
                     }
-                    Message::ToggleMute => probe.control(|audio| audio.toggle_mute()),
+                    Message::WatchMixer(on) => {
+                        has_mixer = on;
+                        publish_mixer(None);
+                    }
+                    Message::ToggleMute => probe.control(Audio::toggle_mute),
                     Message::ChangeVolume(by) => probe.control(|audio| audio.change(by)),
+                    Message::SetVolume(target, volume) => {
+                        probe.control(|audio| audio.set(&target, volume));
+                    }
+                    Message::SetOutput(id) => probe.set_output(&id),
                     Message::VolumeChanged => {}
                 }
             }
+            // Messages may come all the time.
+            let now = now().wSecond;
+            let tick = second.replace(now) != Some(now);
             if let Some(config) = &config {
                 probe.read(&mut status, &config.bar, tick);
                 publish(status.clone());
+            }
+            if has_mixer {
+                publish_mixer(Some(probe.mixer()));
             }
         }
     })?;
@@ -99,6 +129,7 @@ fn until_next_second() -> Duration {
 struct Probe {
     notify: Sender<Message>,
     audio: Option<Audio>,
+    names: Names,
     times: Option<Times>,
     counters: Option<Counters>,
     /// Seconds since the options changed. Slow things are read less often.
@@ -155,26 +186,41 @@ impl Probe {
 
     fn volume(&mut self, check_device: bool) -> Option<Volume> {
         if check_device || self.audio.is_none() {
-            let known = self.audio.as_ref().map(|a| a.id.as_str());
-            match default_device() {
-                Ok((id, _)) if Some(id.as_str()) == known => {}
-                Ok((id, device)) => {
-                    self.audio = Audio::open(id, &device, self.notify.clone())
-                        .inspect_err(|e| log::debug!("no volume: {e}"))
-                        .ok();
-                }
-                // No sound card, or everything unplugged.
-                Err(_) => self.audio = None,
-            }
+            self.open_audio();
         }
         self.audio.as_ref()?.read().ok()
     }
 
-    fn control(&mut self, change: impl Fn(&Audio) -> Result<()>) {
+    fn open_audio(&mut self) {
+        let notify = self.notify.clone();
+        let changed = move || {
+            let _ = notify.send(Message::VolumeChanged);
+        };
+        // There may be no sound card, or everything may be unplugged.
+        self.audio = Audio::current(self.audio.take(), changed)
+            .inspect_err(|e| log::debug!("no volume: {e}"))
+            .ok();
+    }
+
+    fn mixer(&mut self) -> Mixer {
+        self.open_audio();
+        self.audio.as_ref().map(|audio| audio.mixer(&mut self.names)).unwrap_or_default()
+    }
+
+    fn control(&mut self, change: impl Fn(&Audio) -> windows::core::Result<()>) {
         if let Some(Err(e)) = self.audio.as_ref().map(change) {
             log::warn!("could not change the volume: {e}");
             self.audio = None;
         }
+    }
+
+    fn set_output(&mut self, id: &str) {
+        if let Err(e) = audio::set_output(id) {
+            log::warn!("could not change the output: {e}");
+            // It can still be done there.
+            crate::send(crate::Event::Launch(Launch::command("ms-settings:sound")));
+        }
+        self.open_audio();
     }
 }
 
@@ -327,82 +373,5 @@ impl Counters {
         }
         let interface = row.InterfaceIndex;
         Some(Self { interface, at: Instant::now(), down: row.InOctets, up: row.OutOctets })
-    }
-}
-
-// ----- Volume -----
-
-fn default_device() -> Result<(String, IMMDevice)> {
-    // SAFETY: COM is initialized on this thread. The identifier is a string that we
-    // must free, after its last use.
-    unsafe {
-        let devices: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
-        let device = devices.GetDefaultAudioEndpoint(eRender, eMultimedia)?;
-        let id = device.GetId()?;
-        let text = id.to_string().unwrap_or_default();
-        CoTaskMemFree(Some(id.0.cast()));
-        Ok((text, device))
-    }
-}
-
-struct Audio {
-    id: String,
-    volume: IAudioEndpointVolume,
-    callback: IAudioEndpointVolumeCallback,
-}
-
-impl Audio {
-    fn open(id: String, device: &IMMDevice, notify: Sender<Message>) -> Result<Self> {
-        let callback = OnVolume(notify).into();
-        // SAFETY: no parameters needed. The callback is unregistered on drop.
-        unsafe {
-            let volume: IAudioEndpointVolume = device.Activate(CLSCTX_ALL, None)?;
-            volume.RegisterControlChangeNotify(&callback)?;
-            Ok(Self { id, volume, callback })
-        }
-    }
-
-    fn read(&self) -> Result<Volume> {
-        // SAFETY: no preconditions.
-        let (level, muted) =
-            unsafe { (self.volume.GetMasterVolumeLevelScalar()?, self.volume.GetMute()?) };
-        let percent = (level * 100.0).round().clamp(0.0, 100.0) as u8;
-        Ok(Volume { percent, muted: muted.as_bool() })
-    }
-
-    fn toggle_mute(&self) -> Result<()> {
-        let muted = self.read()?.muted;
-        // SAFETY: the context may be null.
-        unsafe { self.volume.SetMute(!muted, std::ptr::null()) }
-    }
-
-    fn change(&self, by: i8) -> Result<()> {
-        let Volume { percent, muted } = self.read()?;
-        let level = (i16::from(percent) + i16::from(by)).clamp(0, 100);
-        // SAFETY: the context may be null.
-        unsafe {
-            // As the volume keys do.
-            if muted && by > 0 {
-                self.volume.SetMute(false, std::ptr::null())?;
-            }
-            self.volume.SetMasterVolumeLevelScalar(f32::from(level) / 100.0, std::ptr::null())
-        }
-    }
-}
-
-impl Drop for Audio {
-    fn drop(&mut self) {
-        // SAFETY: registered in `open`.
-        let _ = unsafe { self.volume.UnregisterControlChangeNotify(&self.callback) };
-    }
-}
-
-#[implement(IAudioEndpointVolumeCallback)]
-struct OnVolume(Sender<Message>);
-
-impl IAudioEndpointVolumeCallback_Impl for OnVolume_Impl {
-    fn OnNotify(&self, _: *mut AUDIO_VOLUME_NOTIFICATION_DATA) -> Result<()> {
-        let _ = self.0.send(Message::VolumeChanged);
-        Ok(())
     }
 }

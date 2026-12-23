@@ -1092,6 +1092,7 @@ impl App {
                     self.toggle_panel(Overlay::Overview(stages, choice));
                 }
                 Action::ShowPlayer => self.toggle_panel(Overlay::Player),
+                Action::ShowMixer => self.toggle_panel(Overlay::Mixer),
                 Action::ShowCalendar => self.toggle_panel(Overlay::Calendar),
                 Action::ShowPowerMenu => self.toggle_panel(Overlay::Power),
                 Action::ShowThemes => {

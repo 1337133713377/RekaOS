@@ -151,6 +151,7 @@ fn families(binds: &Binds) -> Vec<Family> {
         one(WORKSPACES, ShowOverview),
         one(REKA, ShowBinds),
         one(REKA, ShowPlayer),
+        one(REKA, ShowMixer),
         one(REKA, ShowCalendar),
         one(REKA, ShowThemes),
         one(REKA, ToggleBar),

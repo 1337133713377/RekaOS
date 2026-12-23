@@ -99,7 +99,8 @@ font-size = 13
 #   disk        place libre sur le disque ; clic : stockage
 #   network     clic : paramètres réseau
 #   traffic     débits de réception et d'envoi du réseau
-#   volume      clic : couper le son ; molette : régler ; clic droit : paramètres
+#   volume      clic : couper le son ; molette : régler ; clic droit : volume de chaque
+#               application et choix de la sortie
 #   battery     masqué sur un PC sans batterie
 #   clock       date et heure ; clic : calendrier
 #   power       verrouiller, mettre en veille, redémarrer, éteindre
@@ -273,6 +274,7 @@ mode = "ignore"
 "Mod+Shift+B" = "toggle-taskbar"
 "Mod+Shift+P" = "show-power-menu"
 "Mod+Ctrl+T" = "show-themes"
+"Mod+Ctrl+V" = "show-mixer"
 "Mod+Shift+R" = "reload-config"
 # Suspend tous les raccourcis de Reka, par exemple pour un jeu. Refaire pour revenir.
 "Mod+Escape" = "toggle-binds"

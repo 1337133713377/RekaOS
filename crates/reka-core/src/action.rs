@@ -63,6 +63,7 @@ pub enum Action {
     ToggleBinds,
     ShowBinds,
     ShowCalendar,
+    ShowMixer,
     ShowLauncher,
     ShowOverview,
     ShowPlayer,
@@ -209,6 +210,7 @@ const SIMPLE: &[(&str, Action, &str)] = &[
     ("show-binds", Action::ShowBinds, "afficher ou fermer l'aide-mémoire des raccourcis"),
     ("show-calendar", Action::ShowCalendar, "afficher ou fermer le calendrier"),
     ("show-launcher", Action::ShowLauncher, "chercher une application, une fenêtre ou une action"),
+    ("show-mixer", Action::ShowMixer, "régler le volume de chaque application"),
     ("show-overview", Action::ShowOverview, "voir tous les workspaces et leurs fenêtres"),
     ("show-player", Action::ShowPlayer, "afficher ou fermer le lecteur de musique"),
     (

@@ -5,6 +5,7 @@
 //! and the media players, and windows redraw when something they show changed. None of
 //! them ever waits for this thread, and nothing here can block the window manager.
 
+pub mod audio;
 pub mod bar;
 pub mod borders;
 pub mod calendar;
@@ -16,6 +17,7 @@ pub mod launcher;
 pub mod media;
 pub mod menu;
 pub mod menus;
+pub mod mixer;
 pub mod overview;
 pub mod panel;
 pub mod player;
@@ -35,6 +37,7 @@ use std::time::{Duration, Instant};
 
 use reka_core::bar::{content, Command, Icon, Module, Screen, Status};
 use reka_core::keys::Mods;
+use reka_core::mixer::Mixer;
 use reka_core::overview::{Choice, Stage};
 use reka_core::tints::Tints;
 use reka_core::{Action, Config, MonitorInfo, Point, Rect, WindowId};
@@ -61,6 +64,7 @@ use self::commands::Commands;
 use self::launcher::Launcher;
 use self::media::Playing;
 use self::menu::Menu;
+use self::mixer::MixerPanel;
 use self::overview::Overview;
 use self::panel::Panel;
 use self::player::Player;
@@ -87,6 +91,7 @@ pub struct Place {
 pub enum Overlay {
     Sheet,
     Player,
+    Mixer,
     Calendar,
     Power,
     Themes,
@@ -106,6 +111,8 @@ pub struct Spot {
 /// What changes while a view is open.
 struct Live<'a> {
     playing: Option<&'a Playing>,
+    /// Once it is known, while its panel is open.
+    mixer: Option<&'a Mixer>,
     /// The colors of the wallpaper, once something needed them.
     tints: Option<&'a Tints>,
     /// Time of the system clock.
@@ -126,6 +133,10 @@ trait View {
     }
     /// Whether it appears little by little.
     fn fades(&self) -> bool {
+        true
+    }
+    /// Whether it knows what to show. It is invisible until then.
+    fn is_ready(&self) -> bool {
         true
     }
     fn handle(&mut self, input: Input) -> Reaction;
@@ -204,6 +215,7 @@ struct Shared {
     /// What the commands of the user say.
     said: BTreeMap<&'static str, String>,
     playing: Option<Playing>,
+    mixer: Option<Mixer>,
     tints: Option<Tints>,
     /// Opens a panel, or closes it if it is already there.
     toggle: Option<(Overlay, Spot)>,
@@ -236,6 +248,7 @@ fn shared() -> MutexGuard<'static, Shared> {
             status: Status::default(),
             said: BTreeMap::new(),
             playing: None,
+            mixer: None,
             tints: None,
             toggle: None,
             occupied: false,
@@ -576,7 +589,10 @@ fn run() {
         }
         THREAD.store(GetCurrentThreadId(), Ordering::Release);
     }
-    let status = status::start(|status| change(|s| &mut s.status, status));
+    let status = status::start(
+        |status| change(|s| &mut s.status, status),
+        |mixer| change(|s| &mut s.mixer, mixer),
+    );
     let media = media::start(|playing| change(|s| &mut s.playing, playing));
     let programs = catalog::start(wake);
     let complain = |e: &std::io::Error| log::error!("could not start a thread: {e}");
@@ -589,6 +605,7 @@ fn run() {
         asked: HashSet::new(),
         watching: None,
         listening: false,
+        mixing: false,
         tray: Tray::new().inspect_err(|e| log::error!("no notification icon: {e}")).ok(),
         tray_due: None,
         taskbar: Taskbar::default(),
@@ -665,6 +682,7 @@ struct Ui {
     /// What the first two threads were told about.
     watching: Option<Arc<Config>>,
     listening: bool,
+    mixing: bool,
     tray: Option<Tray>,
     /// When to try again to put the icon in the notification area.
     tray_due: Option<Instant>,
@@ -683,7 +701,7 @@ struct Ui {
 impl Ui {
     /// Makes the windows match the shared state. Returns false to stop.
     fn refresh(&mut self) -> bool {
-        let (config, places, hides_taskbar, status, playing, tints, toggle, stages, steps) = {
+        let (config, places, hides_taskbar, status, live, toggle, stages, steps) = {
             let mut shared = shared();
             if shared.quit.is_some() {
                 return false;
@@ -694,11 +712,16 @@ impl Ui {
             let Shared { config, places, status, playing, .. } = &*shared;
             let (config, places) = (config.clone(), places.clone());
             let status = Status { custom: shared.said.clone(), ..status.clone() };
-            let playing = playing.clone();
-            let (hides_taskbar, tints) = (shared.hides_taskbar, shared.tints);
-            (config, places, hides_taskbar, status, playing, tints, toggle, stages, steps)
+            let live = (playing.clone(), shared.mixer.clone(), shared.tints);
+            (config, places, shared.hides_taskbar, status, live, toggle, stages, steps)
         };
-        let live = Live { playing: playing.as_ref(), tints: tints.as_ref(), now: media::now() };
+        let (playing, mixer, tints) = &live;
+        let live = Live {
+            playing: playing.as_ref(),
+            mixer: mixer.as_ref(),
+            tints: tints.as_ref(),
+            now: media::now(),
+        };
         let suspended = keyboard::is_suspended();
         if let Some(tray) = &mut self.tray {
             let again = tray.refresh(config.tray_icon, suspended);
@@ -773,7 +796,9 @@ impl Ui {
                 window::focus(panel);
             }
         }
-        if let Some((start, length)) = open.fading {
+        if let Some((start, length)) = open.fading.as_mut().filter(|_| !open.view.is_ready()) {
+            (*start, *length) = (Instant::now(), *length);
+        } else if let Some((start, length)) = open.fading {
             let part = start.elapsed().as_secs_f64() / length.as_secs_f64();
             if part >= 1.0 {
                 open.fading = None;
@@ -896,6 +921,14 @@ impl Ui {
                     .and_then(|canvas| Menu::open("power", canvas, spot, anchor, items, config));
                 self.show(menu, Some(kind), config);
             }
+            Overlay::Mixer => {
+                let Some(programs) = self.programs.clone() else { return };
+                let anchor = self.anchor(Module::Volume, spot.work);
+                let mixer = self.canvas().and_then(|canvas| {
+                    MixerPanel::open(canvas, spot, anchor, &programs, live, config)
+                });
+                self.show(mixer, Some(kind), config);
+            }
             Overlay::Themes => {
                 let themes =
                     self.canvas().and_then(|canvas| Themes::open(canvas, spot, live, config));
@@ -941,7 +974,8 @@ impl Ui {
         match opened {
             Ok(mut view) => {
                 let length = config.animations.duration().min(Duration::from_millis(150));
-                let fading = (view.fades() && !length.is_zero()).then(|| (Instant::now(), length));
+                let fades = view.fades() && !length.is_zero() || !view.is_ready();
+                let fading = fades.then(|| (Instant::now(), length.max(FRAME)));
                 if fading.is_some() {
                     view.panel().set_opacity(0);
                 }
@@ -1011,6 +1045,15 @@ impl Ui {
         if music != self.listening {
             self.tell_media(media::Message::Watch(music));
             self.listening = music;
+        }
+        let kind = std::mem::discriminant(&Overlay::Mixer);
+        let mixing = self
+            .open
+            .as_ref()
+            .is_some_and(|open| open.closing.is_none() && open.overlay == Some(kind));
+        if mixing != self.mixing {
+            self.tell_status(status::Message::WatchMixer(mixing));
+            self.mixing = mixing;
         }
         if !self.prepared {
             self.prepare(config);
@@ -1121,6 +1164,10 @@ impl Ui {
             Some(Command::ChangeVolume(by)) => {
                 self.tell_status(status::Message::ChangeVolume(by));
             }
+            Some(Command::SetVolume(target, volume)) => {
+                self.tell_status(status::Message::SetVolume(target, volume));
+            }
+            Some(Command::SetOutput(id)) => self.tell_status(status::Message::SetOutput(id)),
             Some(Command::SetAutostart(on)) => tray::set_autostart(on),
             Some(Command::ShowMenu) => self.open_menu(anchor),
             Some(Command::Launch(launch)) => send(Event::Launch(launch)),

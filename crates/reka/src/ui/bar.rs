@@ -270,7 +270,7 @@ fn tone_color(tone: Tone, highlight: Highlight, options: &BarOptions) -> Color {
 }
 
 /// Characters shared by Segoe Fluent Icons and Segoe MDL2 Assets.
-fn glyph(icon: &Icon) -> &'static str {
+pub fn glyph(icon: &Icon) -> &'static str {
     const VOLUMES: [&str; 4] = ["\u{e992}", "\u{e993}", "\u{e994}", "\u{e995}"];
     const WIFI: [&str; 4] = ["\u{e872}", "\u{e873}", "\u{e874}", "\u{e701}"];
     const BATTERIES: [&str; 11] = [

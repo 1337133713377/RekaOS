@@ -14,6 +14,7 @@ use std::time::{Duration, Instant};
 
 use reka::ipc::{self, Request, Response, Topic};
 use reka::monitors;
+use reka::ui::audio;
 use reka::wallpaper;
 use reka::window::{self, Class};
 use reka_core::config::DEFAULT_TOML;
@@ -1123,6 +1124,16 @@ impl Reka {
         let settle = || std::thread::sleep(Duration::from_millis(if is_wine() { 200 } else { 0 }));
         settle();
         press(&[VK_LWIN, key]);
+        if is_wine() {
+            // Even so, on a busy computer.
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while self.get("panel")["panel"] != name && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            if self.get("panel").is_null() {
+                press(&[VK_LWIN, key]);
+            }
+        }
         let panel = self.wait_panel(name);
         let has_keyboard =
             || window::foreground().is_some_and(|id| window::exe_name(id) == "reka.exe");
@@ -1714,7 +1725,7 @@ fn modules() {
         label = "Say"
         click = "focus-workspace 3"
         [bar.custom.random]
-        command = 'cmd /c "echo %RANDOM%"'
+        command = 'cmd /c "echo %TIME% %RANDOM%"'
         [bar.custom.broken]
         command = "echo no& exit 1"
         interval = 1"#;
@@ -1725,7 +1736,8 @@ fn modules() {
     };
     let (hello, random) = ("custom:hello", "custom:random");
     wait_equal("the text of the command", || text(hello), Some("Say Hello".into()));
-    wait_until("the other one", || text(random).is_some_and(|text| text.parse::<u16>().is_ok()));
+    // For Windows, both runs may draw the same number. For Wine, they are in the same minute.
+    wait_until("the other one", || text(random).is_some_and(|text| text.contains(':')));
     // Clicking on it asks again, unless it has something else to do.
     let before = text(random);
     reka.click_cell(random, 0);
@@ -1745,6 +1757,87 @@ fn modules() {
     reka.configure(&options.replace("echo Hello", "echo Bye").replace("\"custom:random\", ", ""));
     wait_equal("the new text", || text(hello), Some("Say Bye".into()));
     assert_eq!(text(random), None);
+    reka.quit();
+}
+
+/// Most of it needs a sound card, even a virtual one: the computers of GitHub have none.
+#[test]
+fn mixer() {
+    let options = "[bar]\nenabled = true\ncenter = []\nright = ['volume']";
+    let reka = Reka::start_with_bar("mixer", options);
+    let work = reka.monitor().1;
+    let a = Window::open("T1", Rect::new(130, 130, 400, 300), &[]).focused();
+    reka.wait_focus(&a);
+    let rows = || reka.get("panel")["rows"].as_array().cloned().unwrap_or_default();
+
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while reka.cells("volume").is_empty() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    if reka.cells("volume").is_empty() {
+        assert!(std::env::var_os("REKA_SOUND").is_none(), "there should be a sound card");
+        eprintln!("only partly tested: no sound card");
+        reka.run("show-mixer");
+        let panel = reka.wait_panel("mixer");
+        assert!(work.contains_rect(&rect(&panel)), "{panel}");
+        assert_eq!(rows().len(), 1);
+        assert_eq!(rows()[0]["settings"], true);
+        press(&[VK_ESCAPE]);
+        reka.wait_no_panel();
+        reka.wait_focus(&a);
+        return reka.quit();
+    }
+
+    let _noisy = Window::open("T2", Rect::new(160, 160, 400, 300), &["sound"]).focused();
+    right_click(rect(&reka.cells("volume")[0]));
+    reka.wait_panel("mixer");
+    let is_app = |row: &Value| {
+        row["program"].as_str().is_some_and(|program| program.ends_with("testwin.exe"))
+    };
+    let app = || rows().into_iter().find(is_app).unwrap_or_default();
+    assert!(work.contains_rect(&rect(&reka.wait_panel("mixer"))), "{}", reka.get("panel"));
+    let percent = |row: Value| row["percent"].as_i64().unwrap_or_default();
+    press(&[VK_HOME]);
+    let master = || percent(rows()[0].clone());
+    wait_until("the volume of everything", || rows()[0]["selected"] == true);
+    let before = master();
+    // This version of Wine does not know the applications, and is always as loud.
+    if !is_wine() {
+        wait_until("the application", || app() != Value::Null);
+        assert_eq!((&app()["percent"], &app()["name"]), (&json!(100), &json!("testwin")));
+
+        // A quarter of the way.
+        let slider = rect(&json!({ "rect": app()["slider"] }));
+        click(Rect { w: slider.w / 2, ..slider });
+        wait_until("a quarter", || (24..=26).contains(&percent(app())));
+        press(&[VK_M]);
+        wait_until("silence", || app()["muted"] == true);
+        press(&[VK_RIGHT]);
+        wait_until("some more", || (29..=31).contains(&percent(app())) && app()["muted"] == false);
+        // This is not only what was asked.
+        press(&[VK_ESCAPE]);
+        reka.wait_no_panel();
+        reka.run("show-mixer");
+        reka.wait_panel("mixer");
+        wait_until("the same volume", || (29..=31).contains(&percent(app())));
+
+        // The only output is chosen again, which changes nothing.
+        let devices = audio::outputs("").unwrap();
+        audio::set_output(&devices[0].id).unwrap();
+        wait_until("the same volume", || (29..=31).contains(&percent(app())));
+
+        // Everything at once, like the bar.
+        press(&[VK_HOME]);
+        wait_until("the first line", || rows()[0]["selected"] == true);
+        press(&[VK_LEFT]);
+        let quieter = (before - 5).max(0);
+        wait_equal("the volume", master, quieter);
+        wait_until("the bar", || reka.texts("volume")[0] == format!("{quieter}%"));
+        press(&[VK_RIGHT]);
+        wait_equal("the volume again", master, before.max(5));
+    }
+    press(&[VK_ESCAPE]);
+    reka.wait_no_panel();
     reka.quit();
 }
 

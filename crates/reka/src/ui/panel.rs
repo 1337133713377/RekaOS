@@ -1,5 +1,6 @@
 //! A window that shows a drawing, with transparency.
 
+use std::cell::Cell;
 use std::mem::size_of;
 
 use reka_core::config::Rgba;
@@ -51,6 +52,7 @@ pub struct Panel {
     /// Of an opaque window.
     rect: Option<Rect>,
     visible: bool,
+    opacity: Cell<u8>,
 }
 
 impl Panel {
@@ -83,7 +85,8 @@ impl Panel {
                 None,
             )?
         };
-        let panel = Self { hwnd, kind, surface: None, rect: None, visible: false };
+        let opacity = Cell::new(u8::MAX);
+        let panel = Self { hwnd, kind, surface: None, rect: None, visible: false, opacity };
         if kind == Kind::Opaque {
             panel.set_flag(DWMWA_TRANSITIONS_FORCEDISABLED, true);
         }
@@ -127,6 +130,10 @@ impl Panel {
                 Some(&BLEND),
                 ULW_ALPHA,
             )?;
+        }
+        // For Wine, a drawing that comes with an opacity keeps it for good.
+        if self.opacity.get() != u8::MAX {
+            self.set_opacity(self.opacity.get());
         }
         self.surface = Some(surface);
         Ok(result)
@@ -179,6 +186,7 @@ impl Panel {
 
     /// Changes the transparency of the whole window, from 0 (invisible) to 255.
     pub fn set_opacity(&self, opacity: u8) {
+        self.opacity.set(opacity);
         let blend = BLENDFUNCTION { SourceConstantAlpha: opacity, ..BLEND };
         // SAFETY: `blend` is valid during the call. Everything left out stays as it is.
         let result = unsafe {

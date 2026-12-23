@@ -8,7 +8,7 @@ fn main() {}
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     use reka::ui::bar::{collect, draw, Mouse};
     use reka::ui::canvas::{Canvas, Surface};
-    use reka::ui::{calendar, menu, menus, player, sheet, themes, Spot};
+    use reka::ui::{calendar, menu, menus, mixer, player, sheet, themes, Spot};
     use reka_core::bar::{
         content, Battery, Disk, Icon, Network, Scratchpad, Screen, Song, Space, Status, Timeline,
         Traffic, Volume, TICKS_PER_SECOND,
@@ -16,6 +16,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     use reka_core::calendar::Date;
     use reka_core::config::Rgba;
     use reka_core::image::Image;
+    use reka_core::mixer::{App, Mixer, Output, Row, Target};
     use reka_core::theme::Theme;
     use reka_core::tints::Tints;
     use reka_core::{Config, Rect, Size};
@@ -161,6 +162,37 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // The wallpaper is a beach at sunset, then a gray one.
     let spot = Spot { work: Rect::new(0, 0, 1920, 1080), scale: 1.5 };
+    let volume = |percent, muted| Volume { percent, muted };
+    let app = |name: &str, volume| App {
+        program: format!("{name}.exe").into(),
+        name: name.into(),
+        volume,
+    };
+    let output = |name: &str, used| Output { id: name.into(), name: name.into(), used };
+    let mixer = Mixer::new(
+        vec![
+            output("Haut-parleurs (Realtek(R) Audio)", false),
+            output("Casque (WH-1000XM4)", true),
+        ],
+        Some(volume(64, false)),
+        vec![
+            app("Discord", volume(100, false)),
+            app("Spotify", volume(45, false)),
+            app("Firefox", volume(80, true)),
+            App { program: "".into(), ..app("Sons système", volume(20, false)) },
+        ],
+    );
+    let layout = mixer::Layout::new(&mixer, 1000.0);
+    let surface = Surface::new(layout.size(1.5))?;
+    canvas.draw(&surface, 1.5, Rgba::default(), |canvas| {
+        let icon = |program: &str| (program != "Firefox.exe").then(|| cover.clone());
+        let selected = Row::Volume(Target::App("Spotify.exe".into()));
+        let config = Config::default();
+        mixer::draw(canvas, &layout, &mixer, icon, Some(&selected), None, &config);
+        Ok(())
+    })?;
+    save("mixer", &surface)?;
+
     let layout = themes::Layout::new(spot);
     let pixel = |x: i32, y: i32| match (x + y) % 9 {
         0..=4 => [140, 80, 30, 255],

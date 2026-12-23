@@ -320,12 +320,12 @@ pub fn pid(id: WindowId) -> u32 {
     pid
 }
 
-/// Runs a query on the process owning the window.
-fn with_process<T>(id: WindowId, query: impl FnOnce(HANDLE) -> Result<T>) -> Result<T> {
+/// Runs a query on a process.
+fn with_process<T>(pid: u32, query: impl FnOnce(HANDLE) -> Result<T>) -> Result<T> {
     // SAFETY: the handle is closed below, whatever the query returns, and the query
     // cannot keep it.
     unsafe {
-        let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid(id))?;
+        let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid)?;
         let result = query(process);
         let _ = CloseHandle(process);
         result
@@ -339,7 +339,12 @@ pub fn exe_name(id: WindowId) -> String {
 
 /// Of the program that owns the window. Empty if it cannot be known.
 pub fn exe_path(id: WindowId) -> String {
-    let path = with_process(id, |process| {
+    path_of(pid(id)).unwrap_or_default()
+}
+
+/// Of the program that a process runs.
+pub fn path_of(pid: u32) -> Option<String> {
+    let path = with_process(pid, |process| {
         let mut buffer = [0u16; 1024];
         let mut len = buffer.len() as u32;
         let text = PWSTR(buffer.as_mut_ptr());
@@ -347,7 +352,7 @@ pub fn exe_path(id: WindowId) -> String {
         unsafe { QueryFullProcessImageNameW(process, PROCESS_NAME_WIN32, text, &mut len) }?;
         Ok(String::from_utf16_lossy(&buffer[..len as usize]))
     });
-    path.unwrap_or_default()
+    path.ok()
 }
 
 /// What the shell gives the icon of the window for: its program, or its application when
@@ -377,7 +382,7 @@ fn application(id: WindowId) -> Option<String> {
 /// When the process owning the window started. Together with its identifier, which
 /// the system reuses, this designates one process forever.
 pub fn process_start(id: WindowId) -> Option<u64> {
-    let start = with_process(id, |process| {
+    let start = with_process(pid(id), |process| {
         let mut times = [FILETIME::default(); 4];
         let [start, exit, kernel, user] = &mut times;
         // SAFETY: every output is writable.

@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 use crate::action::Action;
 use crate::config::{Color, Rgba};
 use crate::launcher::Launch;
+use crate::mixer::Target;
 use crate::theme::Palette;
 use crate::wm::{MonitorInfo, WindowId};
 
@@ -520,6 +521,9 @@ pub enum Command {
     ToggleMute,
     /// In percentage points.
     ChangeVolume(i8),
+    SetVolume(Target, Volume),
+    /// Sound goes elsewhere.
+    SetOutput(Arc<str>),
     /// Whether to start Reka with the session.
     SetAutostart(bool),
     /// Opens the menu of Reka.
@@ -754,7 +758,7 @@ pub fn content(
                 click: Some(Command::ToggleMute),
                 ..Cell::default()
             });
-            group.right_click = Some(open("ms-settings:sound"));
+            group.right_click = Some(Command::Run(Action::ShowMixer));
             group.wheel_up = Some(Command::ChangeVolume(VOLUME_STEP));
             group.wheel_down = Some(Command::ChangeVolume(-VOLUME_STEP));
         }
