@@ -232,8 +232,8 @@ Wayland. Reka déplace les fenêtres, il ne les dessine pas. En conséquence :
   lente à démarrer pendant que vous écrivez ailleurs, par exemple) prend sa place dans
   les tuiles, mais pas le focus. Elle peut donc attendre hors de la vue.
 - `Win+L` verrouille toujours la session : Windows ne laisse personne l'intercepter.
-- Les bureaux virtuels de Windows (`Win+Tab`) font double emploi. Une fenêtre envoyée sur
-  un autre bureau virtuel est oubliée par Reka jusqu'à son retour.
+- Les bureaux virtuels de Windows font double emploi. Une fenêtre envoyée sur un autre
+  bureau virtuel est oubliée par Reka jusqu'à son retour.
 - Masquer les fenêtres passe par une interface interne de l'Explorateur. Si elle
   disparaissait d'une future version, Reka les déplacerait hors de l'écran à la place.
 
@@ -255,5 +255,8 @@ cargo test -p reka --test e2e -- --test-threads=1    # pilote le vrai Reka ; ne 
 ```
 
 Pour publier une version : changer `version` dans `Cargo.toml`, puis pousser le tag
-correspondant (`v0.2.0`) ou créer la release sur GitHub. La CI y ajoute les exécutables si
+correspondant (`v0.3.0`) ou créer la release sur GitHub. La CI y ajoute les exécutables si
 tous les tests passent.
+
+Un second workflow, `Son et images`, refait les tests de musique et de volume avec une carte
+son virtuelle, puis se sert de Reka avec de vraies applications et en prend des captures.

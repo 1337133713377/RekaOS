@@ -1844,7 +1844,8 @@ fn mixer() {
     let percent = |row: Value| row["percent"].as_i64().unwrap_or_default();
     press(&[VK_HOME]);
     let master = || percent(rows()[0].clone());
-    wait_until("the volume of everything", || rows()[0]["selected"] == true);
+    let is_known = || rows()[0]["percent"].is_number() && rows()[0]["selected"] == true;
+    wait_until("the volume of everything", is_known);
     let before = master();
     // This version of Wine does not know the applications, and is always as loud.
     if !is_wine() {

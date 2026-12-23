@@ -679,6 +679,8 @@ impl RawConfig {
         if self.version < VERSION {
             let (mut new, _) = parse_binds(&default()?, self.mod_key)?;
             let versions = NEW_BINDS.iter().filter(|(version, _)| *version > self.version);
+            // Compared with what is written only: some actions come with several keys.
+            let mut added = Binds::new();
             for keys in versions.flat_map(|(_, keys)| *keys) {
                 let combo = KeyCombo::parse(keys, self.mod_key)?;
                 let Some(action) = new.remove(&combo) else { continue };
@@ -686,9 +688,10 @@ impl RawConfig {
                 // The mouse comes in addition to the keyboard.
                 let mut others = binds.iter().filter(|(c, _)| c.is_mouse() == combo.is_mouse());
                 if !taken && !others.any(|(_, a)| *a == action) {
-                    binds.insert(combo, action);
+                    added.insert(combo, action);
                 }
             }
+            binds.extend(added);
         }
         Ok(binds)
     }
@@ -918,6 +921,11 @@ mod tests {
             let c = Config::parse(&format!("[binds]\n{line}")).unwrap();
             assert_ne!(bind(&c, "Mod+B"), Some(Action::ToggleBar), "{line}");
         }
+        // An action can have several keys.
+        assert_eq!(bind(&old, "Mod+O"), Some(Action::ShowOverview));
+        assert_eq!(bind(&old, "Mod+Tab"), Some(Action::ShowOverview));
+        let other = Config::parse("[binds]\n'Mod+N' = 'show-overview'").unwrap();
+        assert_eq!((bind(&other, "Mod+O"), bind(&other, "Mod+Tab")), (None, None));
         // The mouse does what keys already do.
         let keyboard = Config::parse("[binds]\n'Mod+N' = 'focus-workspace-next'").unwrap();
         assert_eq!(bind(&keyboard, "Mod+WheelDown"), Some(Action::FocusWorkspaceNext));
