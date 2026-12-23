@@ -581,12 +581,14 @@ fn launcher() {
     reka.wait_focus(&b);
     let open = || {
         // Wine forgets the keys that are down when the focus changes.
-        std::thread::sleep(Duration::from_millis(200));
+        let settle = || std::thread::sleep(Duration::from_millis(if is_wine() { 200 } else { 0 }));
+        settle();
         press(&[VK_LWIN, VK_D]);
         let panel = reka.wait_panel("launcher");
         let has_keyboard =
             || window::foreground().is_some_and(|id| window::exe_name(id) == "reka.exe");
         wait_until("it to have the keyboard", has_keyboard);
+        settle();
         panel
     };
     let first = || reka.get("panel")["rows"][0].clone();
@@ -623,10 +625,14 @@ fn launcher() {
     wait_until("the history", remembered);
     open();
     wait_first("Rêve de Reka");
+    press(&[VK_ESCAPE]);
+    reka.wait_no_panel();
 
     // An open window, even minimized.
-    show(&a, SW_MINIMIZE);
+    show(&a, SW_SHOWMINNOACTIVE);
     wait_until("the window to be minimized", || reka.rect(&a).is_none());
+    reka.wait_focus(&b);
+    open();
     type_text("T1");
     let window = |rows: Value| {
         let rows = rows["rows"].as_array().cloned().unwrap_or_default();

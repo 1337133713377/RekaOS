@@ -575,7 +575,9 @@ mod tests {
         #[test]
         fn parts_are_found(name in "[a-zA-Zé ]{1,20}", start in 0usize..20, length in 1usize..20) {
             let part: String = name.chars().skip(start).take(length).collect();
-            prop_assume!(!part.trim().is_empty());
+            if part.trim().is_empty() {
+                return Ok(());
+            }
             let entries = programs(&[&name]);
             prop_assert_eq!(search(&part, &entries, &History::default(), 0).len(), 1);
         }
