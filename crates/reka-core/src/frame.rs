@@ -100,6 +100,15 @@ pub fn tint(theme: &Palette, is_active: bool) -> Color {
     }
 }
 
+/// Of the edge of a window.
+pub fn edge(theme: &Palette) -> Color {
+    if theme.is_light() {
+        rgb(0xb9b9be)
+    } else {
+        rgb(0x4b4b50)
+    }
+}
+
 /// Of what is written on it.
 pub fn ink(tint: Color) -> Color {
     let (black, white) = (rgb(0), rgb(0xffffff));
@@ -144,6 +153,8 @@ pub struct Halo {
     pub down: i32,
     /// Thickness of the dark line right around the window.
     pub line: i32,
+    /// Hides the line that the system draws on the edge of the window itself.
+    pub cover: Option<Color>,
 }
 
 /// Opacity of this line, from 0 to 255.
@@ -155,7 +166,8 @@ impl Halo {
         let scale = scale as f32;
         let (sigma, opacity, down) = if is_active { (15.0, 0.42, 9.0) } else { (8.0, 0.24, 4.0) };
         let down = (down * scale).round() as i32;
-        Self { radius, sigma: sigma * scale, opacity, down, line: (scale.round() as i32).max(1) }
+        let line = (scale.round() as i32).max(1);
+        Self { radius, sigma: sigma * scale, opacity, down, line, cover: None }
     }
 
     /// How far it goes around the window.
@@ -227,6 +239,11 @@ impl Brush {
             let extent = Size { w: strip.w.max(1), h: strip.h.max(1) };
             let width = extent.w as usize * 4;
             let mut pixels = Vec::with_capacity(width * extent.h as usize);
+            // The first pixel inside, on the sides and at the bottom.
+            let is_edge = |x: i32, y: i32| {
+                let inside = (0..size.w).contains(&x) && (0..size.h).contains(&y);
+                inside && (x == 0 || x == size.w - 1 || y == size.h - 1)
+            };
             let mut before = None;
             for y in strip.y..strip.y + extent.h {
                 let along = row(y);
@@ -243,6 +260,15 @@ impl Brush {
                     };
                     last = Some((across, value));
                     pixels.extend([0, 0, 0, value]);
+                }
+            }
+            if let Some(Color { r, g, b }) = halo.cover {
+                let places = (strip.y..strip.y + extent.h)
+                    .flat_map(|y| (strip.x..strip.x + extent.w).map(move |x| (x, y)));
+                for ((x, y), pixel) in places.zip(pixels.chunks_exact_mut(4)) {
+                    if is_edge(x, y) {
+                        pixel.copy_from_slice(&[b, g, r, 255]);
+                    }
                 }
             }
             Image::new(extent, pixels).unwrap_or_else(|| Image::blank(extent))
@@ -356,6 +382,11 @@ mod tests {
         assert_eq!(alpha(strips[0].x, strips[0].y), Some(0));
         // A line goes around, even where the shadow is thin.
         assert!(above > alpha(150, -2).unwrap() + 40);
+        // Or over the edge of the window, except at its top.
+        let gray = Color { r: 90, g: 91, b: 92 };
+        let images = Brush::new(Halo { cover: Some(gray), ..Halo::new(true, 0, 1.0) }).draw(size);
+        let count = images.iter().flat_map(|image| image.pixels().chunks_exact(4));
+        assert_eq!(count.filter(|p| **p == [92, 91, 90, 255]).count(), 300 + 2 * 199);
         // Tiny and huge windows are fine too.
         let brush = Brush::new(Halo::new(false, 12, 2.0));
         for (w, h) in [(1, 1), (10, 3000), (3000, 5)] {

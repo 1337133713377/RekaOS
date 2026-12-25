@@ -529,6 +529,8 @@ fn trash(sketch: &mut Sketch, frame: &Frame, full: bool) {
 pub fn dress(icon: &Image, side: i32) -> Image {
     let mut sketch = Sketch::new(Size { w: side, h: side });
     let frame = Frame::new(side);
+    let bare = without_frame(icon);
+    let icon = bare.as_ref().unwrap_or(icon);
     let look = Look::of(icon);
     let content = icon.crop(look.x, look.y, look.w, look.h);
     if look.is_plate() {
@@ -569,6 +571,40 @@ pub fn dress(icon: &Image, side: i32) -> Image {
     let Size { w, h } = content.size();
     sketch.picture(&content, center(frame.x, w) as i32, center(frame.y, h) as i32);
     sketch.finish()
+}
+
+/// The shell draws a thin frame around the icons that only exist in small. What is inside, if
+/// this is one of them.
+fn without_frame(icon: &Image) -> Option<Image> {
+    /// Thickness of the frame, at most, and empty room inside it, at least, as parts of the side.
+    const THICK: f32 = 0.035;
+    const FREE: f32 = 0.12;
+    let Look { x, y, w, h, .. } = Look::of(icon);
+    if w < 24 || h < 24 {
+        return None;
+    }
+    let width = icon.size().w;
+    let is_there = |x: i32, y: i32| icon.pixels()[((y * width + x) * 4 + 3) as usize] > 40;
+    // How much of the outline of a smaller rectangle is covered, between its corners.
+    let outline = |by: i32| {
+        let (left, right, top, bottom) = (x + by, x + w - 1 - by, y + by, y + h - 1 - by);
+        let skip = (w.min(h) / 8).max(2);
+        let columns = (left + skip..=right - skip).flat_map(|x| [(x, top), (x, bottom)]);
+        let lines = (top + skip..=bottom - skip).flat_map(|y| [(left, y), (right, y)]);
+        let (mut count, mut covered) = (0u32, 0u32);
+        for (x, y) in columns.chain(lines) {
+            count += 1;
+            covered += u32::from(is_there(x, y));
+        }
+        covered as f32 / count.max(1) as f32
+    };
+    let side = w.min(h) as f32;
+    let (thick, free) = ((side * THICK).ceil() as i32 + 1, (side * FREE) as i32);
+    let is_framed = outline(0) > 0.9 && (thick..=free).all(|by| outline(by) < 0.02);
+    let inner = is_framed
+        .then(|| icon.crop(x + thick, y + thick, (w - 2 * thick).max(1), (h - 2 * thick).max(1)))?;
+    // Maybe there is nothing else.
+    (Look::of(&inner).filled > 0.0).then_some(inner)
 }
 
 /// What an icon looks like.
@@ -658,6 +694,29 @@ mod tests {
     }
 
     const RED: [u8; 4] = [30, 30, 220, 255];
+
+    #[test]
+    fn frames_are_removed() {
+        let line = |x: f32, y: f32| x.abs().max(y.abs()) > 0.475;
+        let framed = image(104, |x, y| match (line(x, y), x.abs().max(y.abs()) < 0.15) {
+            (true, _) => [230, 230, 230, 255],
+            (_, true) => RED,
+            _ => [0; 4],
+        });
+        let bare = without_frame(&framed).unwrap();
+        assert!(Look::of(&bare).w.abs_diff(31) <= 2, "{:?}", Look::of(&bare));
+        // Large enough on its plate, which has no trace of the frame.
+        let icon = dress(&framed, 200);
+        assert_eq!(pixel(&icon, 0.5, 0.5), RED);
+        assert_eq!(pixel(&icon, 0.32, 0.5), RED);
+        // What has a border of its own, or nothing else, stays as it is.
+        let button = image(104, |x, y| if line(x, y) { [9, 9, 9, 255] } else { RED });
+        assert!(without_frame(&button).is_none());
+        let empty = image(104, |x, y| if line(x, y) { [9, 9, 9, 255] } else { [0; 4] });
+        assert!(without_frame(&empty).is_none());
+        let disc = image(104, |x, y| if x.hypot(y) < 0.5 { RED } else { [0; 4] });
+        assert!(without_frame(&disc).is_none());
+    }
 
     #[test]
     fn squares_fill_the_plate() {

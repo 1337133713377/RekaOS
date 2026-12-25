@@ -128,6 +128,7 @@ fn families(binds: &Binds) -> Vec<Family> {
         many(WINDOWS, vec![MouseMove], "Déplacer la fenêtre sous la souris"),
         many(WINDOWS, vec![MouseResize], "La redimensionner"),
         many(WINDOWS, directions(MoveToMonitor), "Envoyer sur un autre écran"),
+        many(FOCUS, vec![SwitchApp, SwitchAppBack], "Changer d'application"),
         many(FOCUS, directions(Focus), "Changer de fenêtre"),
         many(FOCUS, vec![FocusColumnFirst, FocusColumnLast], "Première, dernière colonne"),
         many(FOCUS, windows, "Aller à une fenêtre précise"),
@@ -160,6 +161,8 @@ fn families(binds: &Binds) -> Vec<Family> {
         one(REKA, ShowControls),
         one(REKA, ShowPlayer),
         one(REKA, ShowMixer),
+        many(REKA, vec![VolumeDown, VolumeUp], "Baisser, monter le son"),
+        one(REKA, ToggleMute),
         one(REKA, ShowCalendar),
         one(REKA, ShowThemes),
         one(REKA, ToggleAppearance),
@@ -389,7 +392,7 @@ mod tests {
         has("Win+Ctrl+Flèches", "Redimensionner");
         has("Win+1 … 0", "Aller au workspace");
         has("Win+Page préc. / Page suiv.", "Précédent, suivant");
-        assert!(rows.len() < 44, "{}", rows.len());
+        assert!(rows.len() < 56, "{}", rows.len());
     }
 
     #[test]

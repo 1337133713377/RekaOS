@@ -12,6 +12,8 @@ public static extern bool PostMessageW(IntPtr window, uint message, IntPtr w, In
 public static extern bool SetCursorPos(int x, int y);
 [DllImport("user32.dll")]
 public static extern void mouse_event(uint flags, int x, int y, uint data, IntPtr extra);
+[DllImport("user32.dll")]
+public static extern void keybd_event(byte key, byte scan, uint flags, IntPtr extra);
 '@
 $Programs = (Resolve-Path $Programs).Path
 $Output = (New-Item -ItemType Directory -Force $Output).FullName
@@ -131,6 +133,24 @@ Click $x $y -Right
 Shot 'dock-menu' 0.8
 Keys '{ESC}'
 Move-Mouse 960 540
+Start-Sleep 0.5
+$x, $y = Cell 'controls'
+Click $x $y
+Shot 'controls' 1.5
+Ctl get panel | Out-File "$Output\controls.json"
+Keys '{ESC}'
+Move-Mouse 960 540
+Start-Sleep 0.5
+Ctl volume-up
+Shot 'volume' 0.4
+# The switcher of applications, for as long as Alt is held.
+[Demo.Native]::keybd_event(0x12, 0, 0, [IntPtr]::Zero)
+Start-Sleep -Milliseconds 80
+foreach ($flags in 0, 2) { [Demo.Native]::keybd_event(0x09, 0, $flags, [IntPtr]::Zero) }
+Shot 'switcher' 0.8
+Ctl get panel | Out-File "$Output\switcher.json"
+foreach ($flags in 0, 2) { [Demo.Native]::keybd_event(0x1B, 0, $flags, [IntPtr]::Zero) }
+[Demo.Native]::keybd_event(0x12, 0, 2, [IntPtr]::Zero)
 Start-Sleep 0.5
 Ctl show-launchpad
 Shot 'launchpad' 5

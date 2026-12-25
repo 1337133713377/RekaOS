@@ -16,6 +16,8 @@ pub struct Glass {
     pub blur: f32,
     /// 1 keeps the colors as they are, and more makes them vivid.
     pub saturation: f32,
+    /// What black and white become, from 0 to 255: words stay readable in front of anything.
+    pub range: (f32, f32),
     /// In front of the rest.
     pub tint: Rgba,
     /// Width of the part that is not flat, along the edge.
@@ -133,9 +135,11 @@ pub fn cut(behind: Option<(&Backdrop, Point)>, size: Size, glass: &Glass, rim: &
                     let color = behind
                         .at(from.x as f32 + px + normal.0 * by, from.y as f32 + py + normal.1 * by);
                     let luma = color[0] * 0.0722 + color[1] * 0.7152 + color[2] * 0.2126;
+                    let (black, white) = glass.range;
                     std::array::from_fn(|i| {
                         let vivid = luma + (color[i] - luma) * glass.saturation;
-                        vivid.clamp(0.0, 255.0) * (1.0 - veil) + own[i] * veil
+                        let seen = black + vivid.clamp(0.0, 255.0) / 255.0 * (white - black);
+                        seen * (1.0 - veil) + own[i] * veil
                     })
                 }
                 None => own,
@@ -355,6 +359,7 @@ mod tests {
     const CLEAR: Glass = Glass {
         blur: 4.0,
         saturation: 1.0,
+        range: (0.0, 255.0),
         tint: Rgba { color: Color { r: 0, g: 0, b: 0 }, alpha: 0 },
         bezel: 0.0,
         bend: 0.0,
@@ -400,6 +405,8 @@ mod tests {
         let white = Color { r: 255, g: 255, b: 255 }.alpha(128);
         let milky = through(&behind, place, &Glass { tint: white, ..CLEAR });
         assert!(pixel(&milky, 30, 20)[0].abs_diff(148) <= 1);
+        let dark = through(&behind, place, &Glass { range: (10.0, 110.0), ..CLEAR });
+        assert_eq!(pixel(&dark, 30, 20), [26, 34, 73, 255]);
         let vivid = through(&behind, place, &Glass { saturation: 1.8, ..CLEAR });
         let p = pixel(&vivid, 30, 20);
         assert!(p[2] > 190 && p[0] < 20, "{p:?}");

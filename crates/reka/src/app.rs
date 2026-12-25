@@ -45,6 +45,7 @@ use crate::ipc::{Request, Response, Topic};
 use crate::session::{self, Original};
 use crate::shell::Shell;
 use crate::ui::borders::{self, Border, Dress};
+use crate::ui::switcher::Switch;
 use crate::ui::titlebar::Title;
 use crate::ui::{Overlay, Spot};
 use crate::window::{self, Caption, Class, Margins};
@@ -491,6 +492,7 @@ impl App {
             Event::Mouse { action, at, wheel } => self.on_mouse(&action, at, wheel),
             Event::Release { canceled } => self.release(canceled),
             Event::Title(id, action) => self.on_title(id, action),
+            Event::Switch(key) => ui::switch(key.map_or(Switch::Done, Switch::Key)),
             Event::Reveal { monitor, on } => {
                 if on {
                     self.revealed = Some(monitor);
@@ -1315,6 +1317,15 @@ impl App {
                     let stages = self.wm.stages();
                     self.toggle_panel(Overlay::Overview(stages, choice));
                 }
+                Action::SwitchApp | Action::SwitchAppBack => {
+                    let forward = *action == Action::SwitchApp;
+                    let apps = self.recent_apps();
+                    ui::switch(Switch::Step(forward, apps));
+                }
+                Action::VolumeUp => ui::press_volume(Some(true)),
+                Action::VolumeDown => ui::press_volume(Some(false)),
+                Action::ToggleMute => ui::press_volume(None),
+                Action::ShowControls => self.toggle_panel(Overlay::Controls),
                 Action::ShowLaunchpad => self.toggle_panel(Overlay::Launchpad),
                 Action::ShowPlayer => self.toggle_panel(Overlay::Player),
                 Action::ShowMixer => self.toggle_panel(Overlay::Mixer),
@@ -1348,6 +1359,8 @@ impl App {
 
     /// Those that have windows, the oldest ones first.
     fn apps(&mut self) -> Vec<Running> {
+        let recent = self.wm.recent_windows();
+        let rank = |id: WindowId| recent.iter().position(|(known, _)| *known == id);
         let snapshot = self.wm.snapshot();
         let mut windows: Vec<_> =
             snapshot.windows.iter().filter_map(|w| Some((self.managed.get(&w.id)?, w))).collect();
@@ -1359,9 +1372,17 @@ impl App {
                 workspace: w.workspace,
                 focused: w.focused,
                 minimized: w.minimized,
+                rank: rank(w.id).unwrap_or(usize::MAX),
             };
             (m.program.clone(), window)
         }))
+    }
+
+    /// The same, the one that had the focus last first.
+    fn recent_apps(&mut self) -> Vec<Running> {
+        let mut apps = self.apps();
+        apps.sort_by_key(Running::rank);
+        apps
     }
 
     /// The one that has the focus.
@@ -1882,7 +1903,11 @@ impl App {
                 ..plain_title(*id, height, scale, is_active)
             });
             let has_shadow = options.shadows && !is_bare && m.caption != Caption::None;
-            let halo = has_shadow.then(|| Halo::new(is_active, radius, scale));
+            let halo = has_shadow.then(|| Halo {
+                // Before Windows 11, nobody can change that line.
+                cover: (!self.borders_supported).then(|| frame::edge(&self.config.theme)),
+                ..Halo::new(is_active, radius, scale)
+            });
             let is_plain = border.is_none() && title.is_none() && halo.is_none();
             (!is_plain).then_some(Dress { window: *id, frame, border, halo, title })
         };

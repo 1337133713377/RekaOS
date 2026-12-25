@@ -106,6 +106,7 @@ mod scenes {
             workspace: 1,
             focused,
             minimized: false,
+            rank: 0,
         }
     }
 

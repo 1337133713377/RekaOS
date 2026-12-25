@@ -188,11 +188,48 @@ pub struct Canvas {
     writer: OnceCell<Writer>,
     /// A logical pixel is this large, and the corner is there.
     place: Cell<(f32, f32, f32)>,
-    /// By picture and size.
-    images: RefCell<HashMap<(u64, Size), ID2D1Bitmap>>,
+    images: RefCell<Pictures>,
     symbols: RefCell<HashMap<Kind, Stamp>>,
     /// By radius, softness and opacity, in hundredths.
     shadows: RefCell<HashMap<[u32; 3], Rc<Shadow>>>,
+}
+
+/// Pictures that are likely to be drawn again, by content and size.
+#[derive(Default)]
+struct Pictures {
+    known: HashMap<(u64, Size), (ID2D1Bitmap, u64)>,
+    /// How much memory they take.
+    bytes: usize,
+    /// Goes up each time one of them is used.
+    clock: u64,
+}
+
+fn bytes(size: Size) -> usize {
+    size.w as usize * size.h as usize * 4
+}
+
+impl Pictures {
+    /// Enough for the icons and the wallpaper of a large screen.
+    const MOST: usize = 64 << 20;
+
+    fn get(&mut self, key: &(u64, Size)) -> Option<ID2D1Bitmap> {
+        self.clock += 1;
+        let (bitmap, used) = self.known.get_mut(key)?;
+        *used = self.clock;
+        Some(bitmap.clone())
+    }
+
+    fn insert(&mut self, key: (u64, Size), bitmap: ID2D1Bitmap) {
+        self.bytes += bytes(key.1);
+        self.known.insert(key, (bitmap, self.clock));
+        // Those that were not used for the longest time make room for the others.
+        while self.bytes > Self::MOST && self.known.len() > 1 {
+            let oldest = self.known.iter().min_by_key(|(_, (_, used))| *used);
+            let Some(key) = oldest.map(|(key, _)| *key) else { break };
+            self.known.remove(&key);
+            self.bytes -= bytes(key.1);
+        }
+    }
 }
 
 impl Canvas {
@@ -341,8 +378,16 @@ impl Canvas {
 
     /// In pixels of the surface.
     fn to_pixels(&self, area: Area) -> Area {
+        /// The same thing drawn from another corner must look exactly the same.
+        const FINEST: f32 = 64.0;
+        let round = |v: f32| (v * FINEST).round() / FINEST;
         let (zoom, x, y) = self.place.get();
-        Area { x: area.x * zoom + x, y: area.y * zoom + y, w: area.w * zoom, h: area.h * zoom }
+        Area {
+            x: round(area.x * zoom + x),
+            y: round(area.y * zoom + y),
+            w: round(area.w * zoom),
+            h: round(area.h * zoom),
+        }
     }
 
     /// `to` is in pixels of the surface, and `from` in those of the picture.
@@ -482,14 +527,20 @@ impl Canvas {
 
     /// What `draw` draws is moved, in logical pixels.
     pub fn moved<T>(&self, x: f32, y: f32, draw: impl FnOnce() -> T) -> T {
+        self.zoomed(1.0, x, y, draw)
+    }
+
+    /// The same, and it is that many times larger.
+    pub fn zoomed<T>(&self, zoom: f32, x: f32, y: f32, draw: impl FnOnce() -> T) -> T {
         let place = self.place.get();
+        let shown = Matrix3x2 { m11: zoom, m12: 0.0, m21: 0.0, m22: zoom, m31: x, m32: y };
         let mut before = Matrix3x2::identity();
         // SAFETY: `before` is writable, and it is put back afterwards.
         unsafe {
             self.target.GetTransform(&mut before);
-            self.target.SetTransform(&(Matrix3x2::translation(x, y) * before));
+            self.target.SetTransform(&(shown * before));
         }
-        self.place.set((place.0, place.1 + x * place.0, place.2 + y * place.0));
+        self.place.set((place.0 * zoom, place.1 + x * place.0, place.2 + y * place.0));
         let result = draw();
         self.place.set(place);
         // SAFETY: no preconditions.
@@ -601,17 +652,23 @@ impl Canvas {
     }
 
     fn known(&self, key: (u64, Size), make: impl FnOnce() -> Image) -> Result<ID2D1Bitmap> {
-        const MOST: usize = 400;
         let mut images = self.images.borrow_mut();
         if let Some(bitmap) = images.get(&key) {
-            return Ok(bitmap.clone());
+            return Ok(bitmap);
         }
         let bitmap = self.upload(&make())?;
-        if images.len() >= MOST {
-            images.clear();
-        }
         images.insert(key, bitmap.clone());
         Ok(bitmap)
+    }
+
+    /// Draws a picture as it is, from this corner, without remembering it: it is not likely to
+    /// come back.
+    pub fn passing_image(&self, image: &Image, x: f32, y: f32) {
+        let corner = self.to_pixels(Area::new(x, y, 0.0, 0.0));
+        match self.upload(image) {
+            Ok(bitmap) => self.put(&bitmap, corner.x.round() as i32, corner.y.round() as i32),
+            Err(e) => log::debug!("could not draw a picture: {e}"),
+        }
     }
 
     fn upload(&self, image: &Image) -> Result<ID2D1Bitmap> {

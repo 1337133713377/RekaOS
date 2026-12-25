@@ -12,9 +12,12 @@ pub mod calendar;
 pub mod canvas;
 pub mod catalog;
 pub mod commands;
+pub mod controls;
 pub mod decode;
+pub mod devices;
 pub mod dialog;
 pub mod dock;
+pub mod hud;
 pub mod kit;
 pub mod launcher;
 pub mod launchpad;
@@ -30,6 +33,7 @@ pub mod reservation;
 pub mod sheet;
 pub mod signs;
 pub mod status;
+pub mod switcher;
 pub mod themes;
 pub mod thumbnail;
 pub mod titlebar;
@@ -45,7 +49,8 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
 use reka_core::apps::{guessed_name, known_name, Running};
-use reka_core::bar::{content, Command, Errand, Icon, Module, Screen, Status};
+use reka_core::bar::{content, Command, Errand, Icon, Module, Screen, Status, Volume};
+use reka_core::controls::Controls;
 use reka_core::dock::{Tile, DOWNLOADS, FULL_TRASH, TRASH};
 use reka_core::geometry::gap_sq;
 use reka_core::keys::Mods;
@@ -77,8 +82,10 @@ use self::calendar::Calendar;
 use self::canvas::Canvas;
 use self::catalog::Catalog;
 use self::commands::Commands;
+use self::controls::Center;
 use self::dialog::{Dialog, Question};
 use self::dock::Dock;
+use self::hud::Hud;
 use self::launcher::Launcher;
 use self::launchpad::Launchpad;
 use self::media::Playing;
@@ -88,6 +95,7 @@ use self::overview::Overview;
 use self::panel::Panel;
 use self::player::Player;
 use self::sheet::{character, Sheet};
+use self::switcher::{Outcome, Switch, Switcher};
 use self::themes::Themes;
 use self::tray::Tray;
 use crate::keyboard::VK_NOTHING;
@@ -146,6 +154,7 @@ pub enum Overlay {
     Sheet,
     Player,
     Mixer,
+    Controls,
     Calendar,
     Power,
     Themes,
@@ -166,8 +175,9 @@ pub struct Spot {
 /// What changes while a view is open.
 struct Live<'a> {
     playing: Option<&'a Playing>,
-    /// Once it is known, while its panel is open.
+    /// Once they are known, while their panel is open.
     mixer: Option<&'a Mixer>,
+    controls: Option<&'a Controls>,
     /// What some themes depend on.
     around: Around,
     /// How loud music is.
@@ -284,6 +294,13 @@ struct Shared {
     /// How loud music is, once it can be heard.
     levels: Option<Levels>,
     mixer: Option<Mixer>,
+    controls: Option<Controls>,
+    /// To show for a moment, because of the keyboard.
+    volume: Option<Volume>,
+    /// The keys of the volume that were pressed.
+    presses: Vec<Option<bool>>,
+    /// What the keyboard says to the switcher of applications.
+    switches: Vec<Switch>,
     around: Around,
     /// Opens a panel, or closes it if it is already there.
     toggle: Option<(Overlay, Spot)>,
@@ -322,6 +339,10 @@ fn shared() -> MutexGuard<'static, Shared> {
             playing: None,
             levels: None,
             mixer: None,
+            controls: None,
+            volume: None,
+            presses: Vec::new(),
+            switches: Vec::new(),
             around: Around::default(),
             toggle: None,
             menu: None,
@@ -475,6 +496,19 @@ pub fn update_stages(stages: impl FnOnce() -> Vec<Stage>) {
     }
     let stages = Some(stages());
     change(|shared| &mut shared.stages, stages);
+}
+
+/// Changes the volume by a step, or mutes it, and shows it.
+pub fn press_volume(key: Option<bool>) {
+    let presses = &mut shared().presses;
+    presses.push(key);
+    wake();
+}
+
+/// Goes from one application to another.
+pub fn switch(switch: Switch) {
+    shared().switches.push(switch);
+    wake();
 }
 
 /// Opens a menu next to a part of the screen.
@@ -727,13 +761,20 @@ fn run() {
     let status = status::start(
         |status| change(|s| &mut s.status, status),
         |mixer| change(|s| &mut s.mixer, mixer),
+        |volume| {
+            // Even if it is the same: one wants to see it.
+            shared().volume = Some(volume);
+            wake();
+        },
     );
+    let devices = devices::start(|controls| change(|s| &mut s.controls, controls));
     let media = media::start(|playing| change(|s| &mut s.playing, playing));
     let visualizer = visualizer::start(set_levels);
     let programs = catalog::start(wake);
     let complain = |e: &std::io::Error| log::error!("could not start a thread: {e}");
     let mut ui = Ui {
         status: status.inspect_err(complain).ok(),
+        devices: devices.inspect_err(complain).ok(),
         media: media.inspect_err(complain).ok(),
         visualizer: visualizer.inspect_err(complain).ok(),
         commands: Commands::default(),
@@ -744,6 +785,9 @@ fn run() {
         listening: false,
         hearing: false,
         mixing: false,
+        controlling: false,
+        hud: None,
+        switcher: None,
         tray: Tray::new().inspect_err(|e| log::error!("no notification icon: {e}")).ok(),
         tray_due: None,
         taskbar: Taskbar::default(),
@@ -845,6 +889,7 @@ struct Open {
 
 struct Ui {
     status: Option<Sender<status::Message>>,
+    devices: Option<Sender<devices::Message>>,
     media: Option<Sender<media::Message>>,
     /// Told whether to listen.
     visualizer: Option<Sender<bool>>,
@@ -859,6 +904,10 @@ struct Ui {
     listening: bool,
     hearing: bool,
     mixing: bool,
+    controlling: bool,
+    /// The volume, for a moment.
+    hud: Option<Hud>,
+    switcher: Option<Switcher>,
     tray: Option<Tray>,
     /// When to try again to put the icon in the notification area.
     tray_due: Option<Instant>,
@@ -899,15 +948,16 @@ impl Ui {
             let levels = shared.levels;
             let (is_heard, custom) = (levels.is_some(), shared.said.clone());
             let status = Status { is_heard, custom, ..status.clone() };
-            let live = (playing.clone(), shared.mixer.clone(), shared.around);
+            let live = (playing.clone(), shared.mixer.clone(), shared.controls, shared.around);
             let toggle = (toggle, menu);
             (config, desk, shared.hides_taskbar, status, levels, live, toggle, stages, steps)
         };
         self.desk = desk.clone();
-        let (playing, mixer, around) = &live;
+        let (playing, mixer, controls, around) = &live;
         let live = Live {
             playing: playing.as_ref(),
             mixer: mixer.as_ref(),
+            controls: controls.as_ref(),
             around: *around,
             levels: levels.unwrap_or_default(),
             now: media::now(),
@@ -956,6 +1006,9 @@ impl Ui {
         }
         self.watch(&config, desk.has_bar || desk.has_dock);
         self.hear(&config, &live);
+        if let Err(e) = self.refresh_hud(&config).and_then(|()| self.refresh_switcher(&config)) {
+            self.fail(&e);
+        }
 
         let mut shared = shared();
         shared.view = self.bars.iter().map(Bar::describe).collect();
@@ -968,8 +1021,113 @@ impl Ui {
             shared.choice = open.and_then(|open| open.view.choice());
             shared.staged = self.open.as_ref().is_some_and(|open| open.view.choice().is_some());
         }
-        shared.panel_view = open.map_or(Value::Null, |open| open.view.describe());
+        let hud = || self.hud.as_ref().and_then(Hud::describe);
+        let switcher = self.switcher.as_ref();
+        let switcher = switcher.map(|s| s.describe(&|program| self.name_of(program)));
+        let view = switcher.or_else(|| open.map(|open| open.view.describe())).or_else(hud);
+        shared.panel_view = view.unwrap_or_default();
         true
+    }
+
+    /// Shows the volume when the keyboard changes it.
+    fn refresh_hud(&mut self, config: &Arc<Config>) -> Result<()> {
+        let (presses, volume) = {
+            let mut shared = shared();
+            (std::mem::take(&mut shared.presses), shared.volume.take())
+        };
+        for key in presses {
+            self.tell_status(status::Message::PressVolume(key));
+        }
+        let is_known = matches!(&self.open, Some(open) if open.closing.is_none()
+            && open.overlay == Some(std::mem::discriminant(&Overlay::Controls)));
+        if let Some(volume) = volume.filter(|_| !is_known) {
+            let focused = self.desk.places.iter().find(|place| place.screen.focused);
+            let area = focused.map_or_else(Rect::default, |place| place.bounds);
+            let Some((spot, _)) = self.spot_of(area) else { return Ok(()) };
+            self.canvas()?;
+            if self.hud.is_none() {
+                self.hud = Some(Hud::new()?);
+            }
+            if let (Some(hud), Some(canvas)) = (&mut self.hud, &self.canvas) {
+                hud.show(canvas, spot, volume, config)?;
+            }
+        }
+        self.hud.iter_mut().for_each(Hud::refresh);
+        Ok(())
+    }
+
+    /// Goes from one application to another while Alt is held.
+    fn refresh_switcher(&mut self, config: &Arc<Config>) -> Result<()> {
+        let switches = std::mem::take(&mut shared().switches);
+        for switch in switches {
+            match switch {
+                Switch::Step(forward, apps) => match &mut self.switcher {
+                    Some(switcher) => switcher.step(forward),
+                    None if apps.is_empty() => keyboard::stop_switching(),
+                    None => {
+                        let focused = self.desk.places.iter().find(|place| place.screen.focused);
+                        let area = focused.map_or_else(Rect::default, |place| place.bounds);
+                        let Some((spot, _)) = self.spot_of(area) else { continue };
+                        self.switcher = Some(Switcher::new(spot, apps, forward, config)?);
+                    }
+                },
+                Switch::Key(vk) => {
+                    if let Some(outcome) = self.switcher.as_mut().map(|s| s.press(vk)) {
+                        self.end_switch(outcome);
+                    }
+                }
+                Switch::Done => {
+                    if let Some(outcome) = self.switcher.as_ref().map(Switcher::finish) {
+                        self.end_switch(outcome);
+                    }
+                }
+            }
+        }
+        // Nobody tells when the keys are released on the lock screen for example.
+        let is_held = || {
+            let Mods { alt, logo, ctrl, .. } = keyboard::mods();
+            alt || logo || ctrl
+        };
+        if self.switcher.as_ref().is_some_and(|s| s.is_late()) && !is_held() {
+            let outcome = self.switcher.as_ref().map_or(Outcome::Cancel, Switcher::finish);
+            self.end_switch(outcome);
+        }
+        self.canvas()?;
+        let Some(mut switcher) = self.switcher.take() else { return Ok(()) };
+        let icon = |id: &str| self.programs.as_ref()?.0.icon(id);
+        let name = |program: &str| self.name_of(program);
+        let result = match &self.canvas {
+            Some(canvas) => switcher.refresh(canvas, (&icon, &name)),
+            None => Ok(()),
+        };
+        self.switcher = Some(switcher);
+        result
+    }
+
+    /// Does what was chosen there.
+    fn end_switch(&mut self, outcome: Outcome) {
+        let (program, errand) = match outcome {
+            Outcome::Stay => return,
+            Outcome::Hide(program) => {
+                return send(Event::Program(program, Errand::Hide));
+            }
+            Outcome::Quit(program) => {
+                send(Event::Program(program, Errand::Quit));
+                if self.switcher.as_ref().is_some_and(Switcher::is_empty) {
+                    self.close_switcher();
+                }
+                return;
+            }
+            Outcome::Cancel => return self.close_switcher(),
+            Outcome::Go(program) => (program, Errand::Activate),
+        };
+        self.close_switcher();
+        send(Event::Program(program, errand));
+    }
+
+    fn close_switcher(&mut self) {
+        self.switcher = None;
+        keyboard::stop_switching();
     }
 
     /// Draws the music, and nothing else.
@@ -999,7 +1157,13 @@ impl Ui {
         let tick = is_moving.then(|| now + TICK);
         let dock = self.dock.as_ref().and_then(Dock::due);
         let bars = self.bars.iter().filter_map(Bar::due);
+        let switcher = self.switcher.as_ref().map(|switcher| {
+            // The keys can be released without anyone saying it.
+            switcher.due().unwrap_or_else(|| now + TICK / 5)
+        });
+        let hud = self.hud.as_ref().and_then(Hud::due);
         let services = self.tray_due.into_iter().chain(self.taskbar.due).chain(dock).chain(bars);
+        let services = services.chain(switcher).chain(hud);
         closing.into_iter().chain(services).chain(frame).chain(next).chain(tick).min()
     }
 
@@ -1280,6 +1444,7 @@ impl Ui {
         self.opener = match overlay {
             Overlay::Player => Some(Action::ShowPlayer),
             Overlay::Mixer => Some(Action::ShowMixer),
+            Overlay::Controls => Some(Action::ShowControls),
             Overlay::Calendar => Some(Action::ShowCalendar),
             Overlay::Power => Some(Action::ShowPowerMenu),
             _ => None,
@@ -1315,6 +1480,13 @@ impl Ui {
                     MixerPanel::open(canvas, spot, anchor, &programs, live, config)
                 });
                 self.show(mixer, Some(kind), config);
+            }
+            Overlay::Controls => {
+                let anchor = self.anchor(Module::Controls, spot.work);
+                let center = self
+                    .canvas()
+                    .and_then(|canvas| Center::open(canvas, spot, anchor, live, config));
+                self.show(center, Some(kind), config);
             }
             Overlay::Themes => {
                 let themes =
@@ -1513,14 +1685,20 @@ impl Ui {
             self.tell_media(media::Message::Watch(music));
             self.listening = music;
         }
-        let kind = std::mem::discriminant(&Overlay::Mixer);
-        let mixing = self
-            .open
-            .as_ref()
-            .is_some_and(|open| open.closing.is_none() && open.overlay == Some(kind));
+        let is_open = |overlay: Overlay| {
+            let kind = Some(std::mem::discriminant(&overlay));
+            let open = self.open.as_ref();
+            open.is_some_and(|open| open.closing.is_none() && open.overlay == kind)
+        };
+        let controlling = is_open(Overlay::Controls);
+        let mixing = controlling || is_open(Overlay::Mixer);
         if mixing != self.mixing {
             self.tell_status(status::Message::WatchMixer(mixing));
             self.mixing = mixing;
+        }
+        if controlling != self.controlling {
+            self.tell_devices(devices::Message::Watch(controlling));
+            self.controlling = controlling;
         }
         if !self.prepared {
             self.prepare(config);
@@ -1560,6 +1738,12 @@ impl Ui {
     fn tell_status(&self, message: status::Message) {
         if let Some(status) = &self.status {
             let _ = status.send(message);
+        }
+    }
+
+    fn tell_devices(&self, message: devices::Message) {
+        if let Some(devices) = &self.devices {
+            let _ = devices.send(message);
         }
     }
 
@@ -1617,6 +1801,10 @@ impl Ui {
                 _ => {}
             }
             return;
+        }
+        if let Some(switcher) = self.switcher.as_mut().filter(|s| s.panel.hwnd == window) {
+            let outcome = switcher.handle(input);
+            return self.end_switch(outcome);
         }
         if let Input::Rearrange = input {
             self.dock.iter_mut().for_each(Dock::rearrange);
@@ -1700,6 +1888,7 @@ impl Ui {
                 self.tell_status(status::Message::SetVolume(target, volume));
             }
             Some(Command::SetOutput(id)) => self.tell_status(status::Message::SetOutput(id)),
+            Some(Command::Change(what)) => self.tell_devices(devices::Message::Change(what)),
             Some(Command::SetAutostart(on)) => tray::set_autostart(on),
             Some(Command::ShowMenu(kind)) => self.open_menu(kind, anchor),
             Some(Command::NextMenu(forward)) => self.next_menu(forward),

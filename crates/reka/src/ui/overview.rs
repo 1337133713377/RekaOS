@@ -10,6 +10,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use reka_core::bar::{one_line, Command};
+use reka_core::frame::HEIGHT;
 use reka_core::image::Image;
 use reka_core::keys::Mods;
 use reka_core::overview::{
@@ -27,8 +28,9 @@ use super::catalog::{Catalog, Message};
 use super::kit::{Kit, BLACK, WHITE};
 use super::panel::{Kind, Panel};
 use super::thumbnail::Thumbnail;
-use super::{key, Input, Live, Reaction, View};
-use crate::window;
+use super::titlebar::{self, Tints, Title};
+use super::{borders, key, Input, Live, Reaction, View};
+use crate::window::{self, Caption};
 
 /// The window manager moves the real windows below, at the same time: until it is done.
 const HOLD: Duration = Duration::from_millis(80);
@@ -96,6 +98,36 @@ struct Name {
     title: String,
     /// Path of the program, which is also the name of its icon.
     exe: String,
+    bar: Bar,
+}
+
+/// The title bar that a window has in front of the others: its height in the real window, and
+/// what it hides of the application, in pixels.
+#[derive(Clone, Copy, Default, PartialEq)]
+struct Bar {
+    height: i32,
+    hidden: i32,
+}
+
+impl Bar {
+    fn of(id: WindowId, scale: f64, config: &Config) -> Self {
+        if !config.windows.title_bars {
+            return Self::default();
+        }
+        match window::caption(id, scale) {
+            Caption::Standard(height) => Self { height, hidden: height },
+            Caption::Own => Self { height: (f64::from(HEIGHT) * scale).round() as i32, hidden: 0 },
+            Caption::None => Self::default(),
+        }
+    }
+
+    /// The part of a window for the application, once it is somewhere in small. `real` is the
+    /// height of the whole window.
+    fn rest(&self, shown: Rect, real: i32) -> Rect {
+        let top = (f64::from(shown.h) * f64::from(self.height) / f64::from(real.max(1))).round();
+        let top = (top as i32).clamp(0, shown.h - 1);
+        Rect { y: shown.y + top, h: shown.h - top, ..shown }
+    }
 }
 
 /// Everything that the drawing of a screen depends on.
@@ -166,12 +198,14 @@ impl Overview {
 
     fn learn_names(&mut self) {
         let known = std::mem::take(&mut self.names);
-        let windows = self.plan.stages().iter().flat_map(|stage| &stage.workspaces);
-        for id in windows.flat_map(|scene| &scene.windows).map(|w| w.id) {
-            // The program does not change.
-            let exe = known.get(&id).map(|name| name.exe.clone());
-            let exe = exe.unwrap_or_else(|| window::program(id));
-            self.names.insert(id, Name { title: window::title(id), exe });
+        for stage in self.plan.stages() {
+            for id in stage.workspaces.iter().flat_map(|scene| &scene.windows).map(|w| w.id) {
+                // The program does not change.
+                let exe = known.get(&id).map(|name| name.exe.clone());
+                let exe = exe.unwrap_or_else(|| window::program(id));
+                let bar = Bar::of(id, stage.scale, &self.config);
+                self.names.insert(id, Name { title: window::title(id), exe, bar });
+            }
         }
         let is_new = |id: &WindowId| !known.contains_key(id);
         if self.names.keys().any(is_new) {
@@ -330,7 +364,7 @@ impl Overview {
                     .paint(canvas, area, scale, background, |canvas| painter.paint(canvas))?;
                 screen.drawn = look;
             }
-            screen.place_pictures(&places, held);
+            screen.place_pictures(stage, &self.names, &places, held);
         }
         Ok(())
     }
@@ -375,7 +409,14 @@ impl Screen {
         }
     }
 
-    fn place_pictures(&mut self, places: &Places, held: Option<WindowId>) {
+    fn place_pictures(
+        &mut self,
+        stage: &Stage,
+        names: &HashMap<WindowId, Name>,
+        places: &Places,
+        held: Option<WindowId>,
+    ) {
+        let windows = || stage.workspaces.iter().flat_map(|scene| &scene.windows);
         for picture in &mut self.pictures {
             let Some(thumbnail) = picture.thumbnail.as_mut() else { continue };
             // What scrolls out of a workspace is not there in small.
@@ -385,8 +426,12 @@ impl Screen {
             };
             let is_held = held.is_some_and(|id| picture.part == Part::Window(id));
             let opacity = if is_held { HELD_OPACITY } else { u8::MAX };
-            let rect = Rect { x: rect.x - self.area.x, y: rect.y - self.area.y, ..*rect };
-            if let Err(e) = thumbnail.show(rect, opacity) {
+            // Below the title bar, which is drawn apart.
+            let (Part::Window(id) | Part::Mini(id)) = picture.part else { continue };
+            let bar = names.get(&id).map(|name| name.bar).unwrap_or_default();
+            let real = windows().find(|w| w.id == id).map_or(rect.h, |w| w.rect.h);
+            let rect = bar.rest(*rect, real).offset(-self.area.x, -self.area.y);
+            if let Err(e) = thumbnail.show(rect, bar.hidden, opacity) {
                 log::debug!("lost the picture of {:?}: {e}", picture.part);
                 picture.thumbnail = None;
                 self.drawn = None;
@@ -491,7 +536,9 @@ impl Painter<'_> {
         for actor in &scene.windows {
             let Some(mini) = self.place(Part::Mini(actor.id)) else { continue };
             canvas.soft_shadow(mini, 2.0, 1.6, 0.4);
-            if !self.is_live(Part::Mini(actor.id)) {
+            if self.is_live(Part::Mini(actor.id)) {
+                self.paint_bar(kit, actor, mini);
+            } else {
                 self.paint_picture(kit, actor.id, mini, 2.0);
             }
         }
@@ -535,7 +582,9 @@ impl Painter<'_> {
         if is_chosen && self.distance > 0.5 {
             canvas.pebble(area.inset(-RING), 6.0, kit.theme.accent);
         }
-        if !self.is_live(Part::Window(actor.id)) {
+        if self.is_live(Part::Window(actor.id)) {
+            self.paint_bar(kit, actor, area);
+        } else {
             self.paint_picture(kit, actor.id, area, 6.0);
         }
         let Some(name) = self.names.get(&actor.id).filter(|_| is_chosen && self.distance >= 1.0)
@@ -559,6 +608,35 @@ impl Painter<'_> {
             inner = Area { x: inner.x + room, w: inner.w - room, ..inner };
         }
         canvas.write(&title, inner, Align::Left, kit.ink(1.0));
+    }
+
+    /// The title bar of a window, on the picture that the system draws without it.
+    fn paint_bar(&self, kit: &Kit, actor: &Actor, area: Area) {
+        let Some(name) = self.names.get(&actor.id).filter(|name| name.bar.height > 0) else {
+            return;
+        };
+        let scale = self.stage.scale;
+        let all = self.stage.workspaces.iter().flat_map(|scene| &scene.windows);
+        let last = all.map(|window| window.recency).max();
+        let zoom = area.w / (f64::from(actor.rect.w.max(1)) / scale) as f32;
+        let title = Title {
+            text: name.title.clone(),
+            height: name.bar.height,
+            radius: 0,
+            scale,
+            is_outside: false,
+            is_active: Some(actor.recency) == last,
+            can_minimize: true,
+            can_zoom: true,
+            can_resize: false,
+            buttons: None,
+        };
+        let own = (name.bar.hidden == 0).then_some(actor.id);
+        let tints = Tints { bar: own.and_then(borders::color_of), patch: None };
+        kit.canvas.zoomed(zoom, area.x, area.y, || {
+            let look = (tints, false, None);
+            titlebar::draw(kit.canvas, actor.rect.w, &title, look, self.config);
+        });
     }
 
     /// What replaces the picture of a window that the system does not give.
@@ -590,11 +668,11 @@ impl View for Overview {
     fn show(&mut self) {
         let now = Instant::now();
         let places = self.motion.places(now);
-        for screen in &mut self.screens {
+        for (screen, stage) in self.screens.iter_mut().zip(self.plan.stages()) {
             screen.panel.set_cloaked(true);
             screen.panel.set_visible(true);
             screen.panel.present();
-            screen.place_pictures(&places, None);
+            screen.place_pictures(stage, &self.names, &places, None);
         }
         for screen in &self.screens {
             screen.panel.set_cloaked(false);

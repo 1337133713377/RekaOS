@@ -6,6 +6,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use reka_core::bar::{BarOptions, Battery, Disk, Module, Network, Status, Traffic, Volume};
+use reka_core::controls::step_volume;
 use reka_core::launcher::Launch;
 use reka_core::mixer::{Mixer, Target};
 use reka_core::Config;
@@ -39,6 +40,8 @@ pub enum Message {
     ToggleMute,
     /// In percentage points.
     ChangeVolume(i8),
+    /// From the keys of the volume: a step up or down, or the mute one. The answer is shown.
+    PressVolume(Option<bool>),
     SetVolume(Target, Volume),
     SetOutput(Arc<str>),
     VolumeChanged,
@@ -53,6 +56,7 @@ const MIXER_PERIOD: Duration = Duration::from_millis(250);
 pub fn start(
     publish: impl Fn(Status) + Send + 'static,
     publish_mixer: impl Fn(Option<Mixer>) + Send + 'static,
+    show_volume: impl Fn(Volume) + Send + 'static,
 ) -> std::io::Result<Sender<Message>> {
     let (sender, messages) = mpsc::channel();
     let notify = sender.clone();
@@ -95,6 +99,11 @@ pub fn start(
                     }
                     Message::ToggleMute => probe.control(Audio::toggle_mute),
                     Message::ChangeVolume(by) => probe.control(|audio| audio.change(by)),
+                    Message::PressVolume(key) => {
+                        if let Some(volume) = probe.press_volume(key) {
+                            show_volume(volume);
+                        }
+                    }
                     Message::SetVolume(target, volume) => {
                         probe.control(|audio| audio.set(&target, volume));
                     }
@@ -202,6 +211,18 @@ impl Probe {
         volume.ok()
     }
 
+    /// Returns what the volume becomes.
+    fn press_volume(&mut self, key: Option<bool>) -> Option<Volume> {
+        let before = self.volume(true)?;
+        let after = match key {
+            None => Volume { muted: !before.muted, ..before },
+            // The sound comes back, as one expects.
+            Some(up) => Volume { percent: step_volume(before.percent, up), muted: false },
+        };
+        self.control(|audio| audio.set(&Target::Master, after));
+        self.volume(false)
+    }
+
     fn open_audio(&mut self) {
         let notify = self.notify.clone();
         let changed = move || {
@@ -254,7 +275,11 @@ fn clock(options: &BarOptions) -> String {
                 PCWSTR::null(),
             )
         };
-        parts.push(text(&buffer, length));
+        // Some languages do not write it with a capital letter.
+        let date = text(&buffer, length);
+        let mut letters = date.chars();
+        let first = letters.next().into_iter().flat_map(char::to_uppercase);
+        parts.push(first.chain(letters).collect());
     }
     if !options.time_format.is_empty() {
         let mut buffer = [0u16; 256];
@@ -338,7 +363,7 @@ fn battery() -> Option<Battery> {
     Some(Battery { percent: status.BatteryLifePercent, plugged: status.ACLineStatus == 1 })
 }
 
-fn network() -> Option<Network> {
+pub(super) fn network() -> Option<Network> {
     let profile = match NetworkInformation::GetInternetConnectionProfile() {
         Ok(profile) => profile,
         // That is how a null result is reported.

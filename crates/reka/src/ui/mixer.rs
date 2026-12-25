@@ -84,7 +84,7 @@ impl Layout {
         let rest =
             2.0 * PADDING + TITLE + MASTER + 2.0 * HEADING + 3.0 * SEPARATOR + others as f32 * LINE;
         let left = (room - rest).max(LOW);
-        let high = (left / apps.max(1) as f32).clamp(LOW, HIGH);
+        let high = (left / apps.max(1) as f32).floor().clamp(LOW, HIGH);
         let most = (left / high) as usize;
         let mut place = 0;
         rows.retain(|row| {
@@ -131,6 +131,11 @@ fn slider(row: &Row, line: Area) -> Area {
     }
     let y = line.bottom() - THIN - (line.h - LOW) * 0.35;
     Area::new(line.x + ICON_WIDTH, y, line.w - ICON_WIDTH, THIN)
+}
+
+/// From 0 to 100: the knob is under the mouse, and does not go past the ends.
+fn track(slider: Area) -> Area {
+    Area { x: slider.x + slider.h / 2.0, w: slider.w - slider.h, ..slider }
 }
 
 pub struct MixerPanel {
@@ -219,10 +224,7 @@ impl MixerPanel {
     fn follow(&mut self, target: &Target, p: Point) -> Option<Command> {
         let row = Row::Volume(target.clone());
         let (_, area) = self.layout.lines.iter().find(|(known, _)| *known == row)?;
-        let track = slider(&row, *area);
-        // The knob is under the mouse, and does not go past the ends.
-        let track = Area { x: track.x + track.h / 2.0, w: track.w - track.h, ..track };
-        let track = track.to_pixels(self.spot.scale as f32);
+        let track = track(slider(&row, *area)).to_pixels(self.spot.scale as f32);
         let part = f64::from(p.x - track.x) / f64::from(track.w.max(1));
         self.eager.set_percent(
             target,
@@ -431,7 +433,7 @@ impl View for MixerPanel {
                     value["name"] = name(&self.shown, target).into();
                     value["percent"] = volume.map(|volume| volume.percent).into();
                     value["muted"] = volume.map(|volume| volume.muted).into();
-                    value["slider"] = json!(on_screen(slider(row, *area)));
+                    value["slider"] = json!(on_screen(track(slider(row, *area))));
                     value["program"] = match target {
                         Target::Master => Value::Null,
                         Target::App(program) => program.to_string().into(),

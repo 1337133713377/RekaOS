@@ -52,6 +52,13 @@ impl Pane {
             Matter::Dock => (7.0, 18.0, 30.0),
             _ => (22.0, 14.0, 18.0),
         };
+        // What is behind must not be as bright as the words in front of it, nor as dark.
+        let range = match (matter, is_light) {
+            (Matter::Dock, true) => (45.0, 255.0),
+            (Matter::Dock, false) => (0.0, 215.0),
+            (_, true) => (120.0, 255.0),
+            (_, false) => (0.0, 140.0),
+        };
         let shine = if is_light { (0.95, 0.55) } else { (0.42, 0.22) };
         let shadow = match matter {
             Matter::Tile => (0.0, 0.0, 0.0),
@@ -63,7 +70,7 @@ impl Pane {
         let line = BLACK.alpha(part(if is_light { 0.14 } else { 0.45 }));
         Self {
             radius,
-            glass: Glass { blur, saturation: 1.7, tint, bezel, bend, radius },
+            glass: Glass { blur, saturation: 1.7, range, tint, bezel, bend, radius },
             rim: Rim { shine, width: 1.0, line: (line, 0.5) },
             shadow,
         }
@@ -82,10 +89,11 @@ impl Pane {
 
     /// Cuts the glass, in pixels.
     fn cut(&self, behind: Option<(&Backdrop, Point)>, size: Size, scale: f32) -> Cut {
-        let Glass { blur, saturation, tint, bezel, bend, radius } = self.glass;
+        let Glass { blur, saturation, range, tint, bezel, bend, radius } = self.glass;
         let glass = Glass {
             blur: blur * scale,
             saturation,
+            range,
             // Alone, it must not let anything through.
             tint: if behind.is_some() { tint } else { tint.color.into() },
             bezel: bezel * scale,
@@ -108,7 +116,8 @@ impl Pane {
         if opacity > 0.0 {
             canvas.soft_shadow(area.offset(0.0, down), self.radius, sigma, opacity);
         }
-        canvas.image(&cut.image, area.inset(-cut.around as f32 / scale), 0.0);
+        let around = cut.around as f32 / scale;
+        canvas.passing_image(&cut.image, area.x - around, area.y - around);
     }
 }
 

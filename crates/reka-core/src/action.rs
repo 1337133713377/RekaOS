@@ -47,6 +47,9 @@ pub enum Action {
     HideOthers,
     ShowAll,
     QuitApp,
+    // From one application to another, for as long as the modifiers are held
+    SwitchApp,
+    SwitchAppBack,
     // For as long as a button of the mouse is held
     MouseMove,
     MouseResize,
@@ -81,6 +84,10 @@ pub enum Action {
     ShowThemes,
     SetTheme(Theme),
     ToggleAwake,
+    // Sound
+    VolumeUp,
+    VolumeDown,
+    ToggleMute,
     Power(Power),
     Quit,
 }
@@ -167,6 +174,12 @@ const SIMPLE: &[(&str, Action, &str)] = &[
     ("show-all", Action::ShowAll, "remontrer tout ce qui est dans le Dock"),
     ("quit-app", Action::QuitApp, "fermer toutes les fenêtres de l'application"),
     (
+        "switch-app",
+        Action::SwitchApp,
+        "passer d'une application à l'autre, tant que Alt ou Win reste enfoncée",
+    ),
+    ("switch-app-back", Action::SwitchAppBack, "la même chose dans l'autre sens"),
+    (
         "mouse-move",
         Action::MouseMove,
         "déplacer la fenêtre sous la souris (avec un bouton de souris)",
@@ -239,6 +252,9 @@ const SIMPLE: &[(&str, Action, &str)] = &[
         Action::ToggleAwake,
         "empêcher l'écran de s'éteindre et l'ordinateur de se mettre en veille",
     ),
+    ("volume-up", Action::VolumeUp, "monter le son"),
+    ("volume-down", Action::VolumeDown, "baisser le son"),
+    ("toggle-mute", Action::ToggleMute, "couper ou remettre le son"),
     ("lock", Action::Power(Power::Lock), "verrouiller la session"),
     ("sleep", Action::Power(Power::Sleep), "mettre l'ordinateur en veille"),
     ("sign-out", Action::Power(Power::SignOut), "fermer la session"),
@@ -317,6 +333,10 @@ impl Action {
                 | Self::ResizeHeight(_)
                 | Self::FocusWorkspaceNext
                 | Self::FocusWorkspacePrev
+                | Self::SwitchApp
+                | Self::SwitchAppBack
+                | Self::VolumeUp
+                | Self::VolumeDown
         )
     }
 }

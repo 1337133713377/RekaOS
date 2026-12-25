@@ -12,6 +12,8 @@ pub struct OpenWindow {
     pub workspace: u8,
     pub focused: bool,
     pub minimized: bool,
+    /// How many windows had the focus since it had it.
+    pub rank: usize,
 }
 
 /// An application with windows.
@@ -24,15 +26,20 @@ pub struct Running {
 }
 
 impl Running {
-    /// The window that someone who wants this application would like to see: the next one if
-    /// it is already there.
+    /// The window that someone who wants this application would like to see: the last one that
+    /// had the focus, or the next one if it still has it.
     pub fn wanted(&self) -> Option<WindowId> {
         let shown: Vec<&OpenWindow> = self.windows.iter().filter(|w| !w.minimized).collect();
-        let Some(first) = shown.first() else {
-            return self.windows.last().map(|w| w.id);
-        };
-        let focused = shown.iter().position(|w| w.focused);
-        Some(focused.map_or(first.id, |n| shown[(n + 1) % shown.len()].id))
+        if let Some(n) = shown.iter().position(|w| w.focused) {
+            return Some(shown[(n + 1) % shown.len()].id);
+        }
+        let last = shown.into_iter().min_by_key(|w| w.rank);
+        last.or_else(|| self.windows.iter().min_by_key(|w| w.rank)).map(|w| w.id)
+    }
+
+    /// When it was used, among the others: the lowest is the last one.
+    pub fn rank(&self) -> usize {
+        self.windows.iter().map(|w| w.rank).min().unwrap_or(usize::MAX)
     }
 }
 
@@ -113,8 +120,11 @@ pub fn guessed_name(id: &str) -> String {
 mod tests {
     use super::*;
 
+    /// Used in the order of their numbers, the largest one last.
     fn window(id: i64, focused: bool, minimized: bool) -> OpenWindow {
-        OpenWindow { id: WindowId(id), title: id.to_string(), workspace: 1, focused, minimized }
+        let rank = 100 - id as usize;
+        let title = id.to_string();
+        OpenWindow { id: WindowId(id), title, workspace: 1, focused, minimized, rank }
     }
 
     #[test]
@@ -137,7 +147,8 @@ mod tests {
         let app = |windows| Running { program: "a".into(), windows };
         assert_eq!(app(vec![]).wanted(), None);
         let (one, two) = (window(1, false, false), window(2, false, false));
-        assert_eq!(app(vec![one.clone(), two.clone()]).wanted(), Some(WindowId(1)));
+        assert_eq!(app(vec![one.clone(), two.clone()]).wanted(), Some(WindowId(2)));
+        assert_eq!(app(vec![one.clone(), two.clone()]).rank(), 98);
         // The next one, then the first one again.
         let focused = window(3, true, false);
         let wanted = app(vec![one.clone(), focused.clone(), two.clone()]).wanted();

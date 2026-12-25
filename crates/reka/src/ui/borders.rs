@@ -6,7 +6,7 @@
 //! mouse. This thread also shows where the window that the mouse holds would go.
 
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
@@ -108,6 +108,14 @@ static WANTED: Mutex<Wanted> = Mutex::new(Wanted {
 });
 /// The thread that owns the windows, or 0.
 static THREAD: AtomicU32 = AtomicU32::new(0);
+
+/// The colors of the applications that have their own frame, for whoever draws their title bar.
+static COLORS: Mutex<BTreeMap<WindowId, Color>> = Mutex::new(BTreeMap::new());
+
+/// The color of the title bar of a window, if it is the one of its application.
+pub fn color_of(window: WindowId) -> Option<Color> {
+    COLORS.lock().unwrap_or_else(|e| e.into_inner()).get(&window).copied()
+}
 
 fn wanted() -> MutexGuard<'static, Wanted> {
     WANTED.lock().unwrap_or_else(|e| e.into_inner())
@@ -387,6 +395,9 @@ impl Borders {
             self.worn.keys().filter(|window| !is_wanted(window)).copied().collect();
         for window in gone {
             let Some(mut worn) = self.worn.remove(&window) else { continue };
+            if !window::exists(window) {
+                COLORS.lock().unwrap_or_else(|e| e.into_inner()).remove(&window);
+            }
             worn.panels_mut().for_each(|panel| panel.set_visible(false));
             if self.spare.len() < MOST_SPARE {
                 let Worn { border, halo, title, .. } = worn;
@@ -407,6 +418,11 @@ impl Borders {
             let Some(title) = &dress.title else { continue };
             if let Some(tints) = seen(*id, dress.frame, title, bar.hwnd) {
                 worn.tints = tints;
+                let mut colors = COLORS.lock().unwrap_or_else(|e| e.into_inner());
+                match tints.bar {
+                    Some(color) => colors.insert(*id, color),
+                    None => colors.remove(id),
+                };
             }
             // Applications change without a word, and the one in front is what people look at.
             if worn.looks.is_empty() && title.is_outside && title.is_active {

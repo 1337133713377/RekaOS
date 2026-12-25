@@ -1112,6 +1112,8 @@ impl Wm {
             | Action::HideOthers
             | Action::ShowAll
             | Action::QuitApp
+            | Action::SwitchApp
+            | Action::SwitchAppBack
             | Action::Spawn(_)
             | Action::OpenConfig
             | Action::ReloadConfig
@@ -1132,6 +1134,9 @@ impl Wm {
             | Action::ShowPlayer
             | Action::ShowPowerMenu
             | Action::ToggleAwake
+            | Action::VolumeUp
+            | Action::VolumeDown
+            | Action::ToggleMute
             | Action::Power(_)
             | Action::MouseMove
             | Action::MouseResize

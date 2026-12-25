@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::action::{Action, Power};
 use crate::config::{Color, Rgba};
+use crate::controls::Change;
 use crate::keys::KeyCombo;
 use crate::launcher::Launch;
 use crate::menus::MenuKind;
@@ -628,6 +629,8 @@ pub enum Command {
     Copy(String),
     /// Runs the command of a module again.
     Refresh(&'static str),
+    /// Of the control center.
+    Change(Change),
     /// Asks before emptying the recycle bin, then does it.
     ConfirmEmptyTrash,
     EmptyTrash,

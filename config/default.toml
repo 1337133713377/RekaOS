@@ -218,11 +218,26 @@ mode = "ignore"
 
 # Pour rendre des touches à Windows : "Mod+B" = "none".
 [binds]
+# Recherche, applications, Mission Control et centre de contrôle
+"Mod+Space" = "show-launcher"
 "Mod+D" = "show-launcher"
+"Mod+Shift+D" = "show-launchpad"
 "Mod+O" = "show-overview"
 "Mod+Tab" = "show-overview"
+"Mod+A" = "show-controls"
 "Mod+Return" = "spawn wt.exe"
+
+# D'une application à l'autre, tant que Alt reste enfoncée : H masque celle qui est choisie, Q la
+# quitte. Sans ces deux lignes, Alt+Tab redevient celui de Windows.
+"Alt+Tab" = "switch-app"
+"Alt+Shift+Tab" = "switch-app-back"
+
+# Fermer la fenêtre, quitter l'application, la réduire dans le Dock ou la masquer
 "Mod+Q" = "close-window"
+"Mod+Shift+Q" = "quit-app"
+"Mod+Shift+M" = "minimize-window"
+"Mod+H" = "hide-app"
+"Mod+Ctrl+H" = "hide-others"
 
 # Focus
 "Mod+Left" = "focus-left"
@@ -302,10 +317,16 @@ mode = "ignore"
 "Mod+S" = "toggle-scratchpad"
 "Mod+Ctrl+S" = "move-to-scratchpad"
 
+# Son. L'indicateur de Reka remplace celui de Windows.
+"VolumeUp" = "volume-up"
+"VolumeDown" = "volume-down"
+"VolumeMute" = "toggle-mute"
+
 # Session
 "Mod+F1" = "show-binds"
 "Mod+M" = "show-player"
 "Mod+B" = "toggle-bar"
+"Mod+Ctrl+D" = "toggle-dock"
 "Mod+Shift+B" = "toggle-taskbar"
 "Mod+Shift+P" = "show-power-menu"
 "Mod+Ctrl+T" = "show-themes"

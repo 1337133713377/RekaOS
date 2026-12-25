@@ -63,6 +63,9 @@ pub enum Event {
     Release {
         canceled: bool,
     },
+    /// A key was pressed while the switcher of applications is open, or its own ones are
+    /// released.
+    Switch(Option<u8>),
     /// Something was done with the title bar of a window.
     Title(WindowId, TitleAction),
     /// The bar comes over the window that covers a monitor, or goes away again.

@@ -64,10 +64,15 @@ impl Title {
     /// How far it goes below the bar itself, over the application.
     fn below(&self) -> i32 {
         if self.is_outside {
-            self.radius.max(self.buttons.map_or(0, |size| size.h))
+            self.radius.max(self.buttons.map_or(0, |size| size.h)).max(self.edge())
         } else {
             0
         }
+    }
+
+    /// The system draws a line at the top of the application, in another color.
+    fn edge(&self) -> i32 {
+        self.scale.round().max(1.0) as i32
     }
 
     /// Where our window goes, on the one that it dresses.
@@ -102,6 +107,7 @@ pub fn draw(
         });
     });
     if title.is_outside {
+        canvas.fill(Area::new(0.0, h - 0.5, w, logical(title.edge()) + 0.5), 0.0, back);
         // The application has round corners too, that are below our bar.
         if radius > 0.0 {
             let away = radius * (1.0 - 0.552_285);

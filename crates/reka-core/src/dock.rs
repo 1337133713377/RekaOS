@@ -407,6 +407,7 @@ mod tests {
             workspace: 1,
             focused: false,
             minimized: false,
+            rank: 0,
         };
         Running { program: program.into(), windows: vec![window] }
     }

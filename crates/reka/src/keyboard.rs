@@ -3,7 +3,7 @@
 //! `RegisterHotKey` cannot be used: most `Win+…` shortcuts are already taken by the
 //! shell. The hook sees keys first and hides the ones that are bound.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::mem::size_of;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, RwLock};
@@ -39,6 +39,16 @@ pub const VK_NOTHING: VIRTUAL_KEY = VIRTUAL_KEY(0xE8);
 
 thread_local! {
     static GRABBER: RefCell<Grabber> = RefCell::default();
+    /// The modifiers that hold the switcher of applications, while it is open.
+    static SWITCHING: Cell<Option<Mods>> = const { Cell::new(None) };
+}
+
+/// Told by the switcher when it closes by itself.
+static SWITCHED: AtomicBool = AtomicBool::new(false);
+
+/// The switcher is not there anymore: keys go to applications again.
+pub fn stop_switching() {
+    SWITCHED.store(true, Ordering::Relaxed);
 }
 
 pub fn set_binds(binds: Binds) {
@@ -121,6 +131,15 @@ fn on_key(vk: u32, down: bool, time: u32) -> bool {
     } else if vk == VK_ESCAPE.0 as u8 && down && mouse::cancel() {
         return true;
     }
+    if SWITCHED.swap(false, Ordering::Relaxed) {
+        SWITCHING.set(None);
+    }
+    if let Some(held) = SWITCHING.get() {
+        if is_modifier(vk) && !mods.after(vk, down).contains(held) {
+            SWITCHING.set(None);
+            send(Event::Switch(None));
+        }
+    }
     let event = KeyEvent {
         vk,
         down,
@@ -133,6 +152,13 @@ fn on_key(vk: u32, down: bool, time: u32) -> bool {
         GRABBER.with_borrow_mut(|grabber| grabber.on_key(event, binds, suspended))
     });
     match verdict {
+        // The switcher does not have the keyboard, but the other keys are for it.
+        None | Some(Verdict::Pass) if SWITCHING.get().is_some() && !is_modifier(vk) => {
+            if down {
+                send(Event::Switch(Some(vk)));
+            }
+            true
+        }
         None | Some(Verdict::Pass) => false,
         Some(Verdict::Swallow(action)) => {
             if down && (mods.logo || mods.alt) {
@@ -140,7 +166,12 @@ fn on_key(vk: u32, down: bool, time: u32) -> bool {
             }
             match action {
                 Some(Action::ToggleBinds) => toggle_suspended(),
-                Some(action) => send(Event::Action(action)),
+                Some(action) => {
+                    if matches!(action, Action::SwitchApp | Action::SwitchAppBack) {
+                        SWITCHING.set(Some(Mods { shift: false, ..mods }));
+                    }
+                    send(Event::Action(action));
+                }
                 None => {}
             }
             true

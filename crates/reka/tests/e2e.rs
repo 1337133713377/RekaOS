@@ -21,6 +21,7 @@ use reka::ui::audio::{self, Audio};
 use reka::wallpaper;
 use reka::window::{self, Class};
 use reka_core::config::DEFAULT_TOML;
+use reka_core::controls::step_volume;
 use reka_core::theme::{Around, Palette, Theme};
 use reka_core::{Point, Rect, WindowId};
 use serde_json::{json, Value};
@@ -132,6 +133,18 @@ fn wait_equal<T: PartialEq + std::fmt::Debug>(what: &str, read: impl Fn() -> T, 
     }
 }
 
+/// Whether something happens within two seconds, for what may have to be done again.
+fn soon(mut condition: impl FnMut() -> bool) -> bool {
+    let start = Instant::now();
+    while !condition() {
+        if start.elapsed() > Duration::from_secs(2) {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    true
+}
+
 /// Checks that something stays true, for behaviors that could go wrong late.
 fn stays(what: &str, mut condition: impl FnMut() -> bool) {
     let start = Instant::now();
@@ -165,9 +178,14 @@ struct Window {
 
 impl Window {
     fn open(title: &str, rect: Rect, options: &[&str]) -> Self {
+        Self::of(&testwin(), title, rect, options)
+    }
+
+    /// Of a copy of the test program.
+    fn of(program: &Path, title: &str, rect: Rect, options: &[&str]) -> Self {
         let numbers = [rect.x, rect.y, rect.w, rect.h].map(|n| n.to_string());
         let mut process =
-            Command::new(testwin()).arg(title).args(numbers).args(options).spawn().unwrap();
+            Command::new(program).arg(title).args(numbers).args(options).spawn().unwrap();
         let id = wait(title, || {
             assert!(process.try_wait().unwrap().is_none(), "{title} died");
             window::all().into_iter().find(|id| {
@@ -1919,6 +1937,127 @@ fn dock() {
     reka.quit();
 }
 
+/// From one application to another.
+#[test]
+fn switcher() {
+    let binds = "[binds]\n\"Alt+Tab\" = \"switch-app\"\n\"Alt+Shift+Tab\" = \"switch-app-back\"";
+    let reka = Reka::start_with_config("switcher", &CONFIG.replace("[binds]", binds));
+    let other = reka.dir.join("other.exe");
+    std::fs::copy(testwin(), &other).unwrap();
+    let a = Window::tile(1);
+    let b = Window::tile(2);
+    reka.wait_focus(&b);
+    let c = Window::of(&other, "T3", Rect::new(150, 150, 400, 300), &[]).focused();
+    reka.wait_focus(&c);
+    let settle = || std::thread::sleep(Duration::from_millis(if is_wine() { 300 } else { 50 }));
+
+    // Quickly, without seeing anything: to the other application, and back.
+    settle();
+    holding(&[VK_MENU], || press(&[VK_TAB]));
+    reka.wait_focus(&b);
+    settle();
+    holding(&[VK_MENU], || press(&[VK_TAB]));
+    reka.wait_focus(&c);
+    assert!(reka.get("panel").is_null());
+
+    // Taking one's time.
+    settle();
+    let selected = || {
+        let apps = reka.get("panel")["apps"].as_array().cloned().unwrap_or_default();
+        let app = apps.iter().find(|app| app["selected"] == true).cloned();
+        app.and_then(|app| Some(app["program"].as_str()?.to_lowercase())).unwrap_or_default()
+    };
+    // Wine releases the keys after a change of focus, or as soon as the mouse is on a new
+    // window: far from there, and once more if needed.
+    let slowly = |from: &Window, f: &dyn Fn(&Value) -> bool| {
+        for attempt in 1.. {
+            let corner = Point { x: 3, y: reka.monitor().0.bottom() - 3 };
+            move_mouse(corner, corner);
+            reka.run(&format!("focus-window {}", from.id.0));
+            reka.wait_focus(from);
+            settle();
+            let is_done = holding(&[VK_MENU], || {
+                press(&[VK_TAB]);
+                soon(|| reka.get("panel")["visible"] == true) && f(&reka.get("panel"))
+            });
+            if is_done {
+                break;
+            }
+            assert!(is_wine() && attempt < 6, "the switcher went away");
+        }
+    };
+    let is_on = |program: &str| soon(|| selected().ends_with(program));
+    let is_gone = || soon(|| reka.get("panel").is_null());
+    slowly(&c, &|panel| {
+        assert_eq!(panel["panel"], "switcher");
+        assert_eq!(panel["apps"].as_array().map(Vec::len), Some(2));
+        let mut is_right = is_on("testwin.exe");
+        press(&[VK_RIGHT]);
+        is_right &= is_on("other.exe");
+        press(&[VK_SHIFT, VK_TAB]);
+        is_right &= is_on("testwin.exe");
+        // The window that has the focus keeps it.
+        is_right &= window::foreground() == Some(c.id);
+        press(&[VK_ESCAPE]);
+        is_right && is_gone()
+    });
+    stays("the focus where it was", || window::foreground() == Some(c.id));
+
+    // With the mouse.
+    slowly(&c, &|panel| {
+        click(rect(&panel["apps"][1]));
+        is_gone() && soon(|| window::foreground() == Some(b.id))
+    });
+
+    // Closing one from there.
+    slowly(&b, &|_| {
+        let is_right = is_on("other.exe");
+        press(&[VK_Q]);
+        is_right && soon(|| !window::exists(c.id))
+    });
+    wait_until("nothing", || reka.get("panel").is_null());
+    reka.wait_focus(&b);
+    reka.wait_in_place(&a);
+    reka.quit();
+}
+
+#[test]
+fn controls() {
+    let reka = Reka::start_with_bar("controls", "[bar]\nenabled = true");
+    let a = Window::tile(1);
+    reka.wait_focus(&a);
+    wait_until("the bar", || !reka.cells("controls").is_empty());
+    reka.click_cell("controls", 0);
+    let panel = reka.wait_panel("controls");
+    let place = rect(&panel);
+    let work = reka.monitor().1;
+    assert!(work.contains_rect(&place) && place.right() > work.right() - 60, "{place:?}");
+    let part = |name: &str| rect(&reka.get("panel")["parts"][name]);
+    for name in ["wifi", "bluetooth", "dark", "awake", "music", "lock", "settings"] {
+        assert!(place.contains_rect(&part(name)), "{name}");
+    }
+    // It stays open while one changes things.
+    let is_awake = || reka.get("panel")["awake"] == true;
+    assert!(!is_awake());
+    click(part("awake"));
+    wait_until("the computer to stay awake", is_awake);
+    click(part("awake"));
+    wait_until("the usual", || !is_awake());
+    // To the player, which replaces it.
+    click(part("music"));
+    reka.wait_panel("player");
+    press(&[VK_ESCAPE]);
+    reka.wait_no_panel();
+    reka.wait_focus(&a);
+    // The same button closes it.
+    reka.click_cell("controls", 0);
+    reka.wait_panel("controls");
+    reka.click_cell("controls", 0);
+    reka.wait_no_panel();
+    reka.wait_focus(&a);
+    reka.quit();
+}
+
 /// Our title bar on a window, with the part of it that hides the buttons of the application.
 fn title_bar(w: &Window) -> Option<Rect> {
     let all = window::all();
@@ -2436,9 +2575,32 @@ fn mixer() {
         press(&[VK_RIGHT]);
         wait_equal("the volume again", master, before.max(5));
 
-        // Applications come and go.
+        // The keys of the keyboard go step by step, and a bubble says where it is.
         press(&[VK_ESCAPE]);
         reka.wait_no_panel();
+        let start = u8::try_from(before.max(5)).unwrap();
+        let said = |percent: u8, muted: bool| {
+            let bubble = reka.wait_panel("volume");
+            assert!(work.contains_rect(&rect(&bubble)), "{bubble}");
+            let read = || {
+                let panel = reka.get("panel");
+                (panel["percent"].as_u64(), panel["muted"].as_bool())
+            };
+            wait_equal("the bubble", read, (Some(percent.into()), Some(muted)));
+        };
+        let quieter = step_volume(start, false);
+        reka.run("volume-down");
+        said(quieter, false);
+        reka.run("volume-up");
+        said(step_volume(quieter, true), false);
+        reka.run("toggle-mute");
+        said(step_volume(quieter, true), true);
+        reka.run("toggle-mute");
+        said(step_volume(quieter, true), false);
+        assert_eq!(window::foreground(), Some(noisy.id));
+        wait_until("the bubble to go away", || reka.get("panel").is_null());
+
+        // Applications come and go.
         drop(noisy);
         reka.wait_focus(&a);
         reka.run("show-mixer");

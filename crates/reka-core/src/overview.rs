@@ -393,11 +393,11 @@ impl Stage {
             // What scrolls out of the monitor is on one line.
             (if rect.h * 3 > self.area.h * 2 { 0 } else { line(rect) }, rect.center().x, *i)
         });
-        let gap = (f64::from(self.pixels(GAP)), f64::from(self.pixels(TITLE + 10.0)));
         let best = (1..=count.min(5))
-            .map(|rows| (self.fit(scene, &order, rows, gap, room), rows))
+            .map(|rows| (self.fit(scene, &order, rows, room), rows))
             .max_by(|a, b| a.0.total_cmp(&b.0));
         let (zoom, rows) = best.unwrap_or((0.1, 1));
+        let gap = self.gaps(count, rows, room);
 
         let mut places = vec![Rect::default(); count];
         let lines: Vec<&[usize]> = split(&order, rows);
@@ -426,9 +426,22 @@ impl Stage {
         places
     }
 
+    /// Between two windows side by side, and between two lines of them. They cannot take all the
+    /// room of a tiny screen.
+    fn gaps(&self, count: usize, rows: usize, room: Rect) -> (f64, f64) {
+        const MOST: f64 = 0.35;
+        let limited = |gap: f64, room: i32, count: usize| {
+            let most = f64::from(room) * MOST / count.saturating_sub(1).max(1) as f64;
+            f64::from(self.pixels(gap)).min(most)
+        };
+        let columns = count.div_ceil(rows.max(1));
+        (limited(GAP, room.w, columns), limited(TITLE + 10.0, room.h, rows))
+    }
+
     /// How large windows can be in so many lines.
-    fn fit(&self, scene: &Scene, order: &[usize], rows: usize, gap: (f64, f64), room: Rect) -> f64 {
+    fn fit(&self, scene: &Scene, order: &[usize], rows: usize, room: Rect) -> f64 {
         let lines = split(order, rows);
+        let gap = self.gaps(order.len(), rows, room);
         let size = |i: &usize| scene.windows[*i].rect;
         let mut zoom = MAX_ZOOM;
         let mut heights = 0.0;

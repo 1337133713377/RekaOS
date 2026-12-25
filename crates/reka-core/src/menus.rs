@@ -413,6 +413,7 @@ mod tests {
             workspace: 2,
             focused,
             minimized: false,
+            rank: 0,
         }
     }
 

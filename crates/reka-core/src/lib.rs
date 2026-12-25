@@ -11,6 +11,7 @@ pub mod bar;
 pub mod calc;
 pub mod calendar;
 pub mod config;
+pub mod controls;
 pub mod dock;
 pub mod field;
 pub mod frame;

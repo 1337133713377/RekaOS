@@ -45,11 +45,13 @@ impl Thumbnail {
         }
     }
 
-    /// The part to show, in the pixels of the window. It changes with its size.
-    fn source(&self) -> Result<RECT> {
+    /// The part to show, in the pixels of the window, without its first lines. It changes with
+    /// its size.
+    fn source(&self, cut: i32) -> Result<RECT> {
         let outer = window::outer_rect(self.window).filter(|r| r.w > 0 && r.h > 0);
         let outer = outer.ok_or_else(Error::empty)?;
         let area = window::frame_rect(self.window).unwrap_or(outer);
+        let area = Rect { y: area.y + cut, h: (area.h - cut).max(1), ..area };
         // SAFETY: the handle is valid until it is dropped.
         let size = unsafe { DwmQueryThumbnailSourceSize(self.handle)? };
         // An application that ignores the scale of its monitor is enlarged afterwards: its
@@ -71,9 +73,10 @@ impl Thumbnail {
         Ok(source)
     }
 
-    /// Shows it there, in pixels from the corner of our window.
-    pub fn show(&mut self, rect: Rect, opacity: u8) -> Result<()> {
-        let source = self.source()?;
+    /// Shows it there, in pixels from the corner of our window, without the first lines of the
+    /// real one: as many as `cut`.
+    pub fn show(&mut self, rect: Rect, cut: i32, opacity: u8) -> Result<()> {
+        let source = self.source(cut)?;
         if self.shown == Some((source, rect, opacity)) {
             return Ok(());
         }

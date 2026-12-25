@@ -36,7 +36,10 @@ pub struct Drawing {
 pub fn draw(path: &Path, zoom: Pair, by: Pair, ink: &Ink) -> Option<Drawing> {
     /// Nothing that large makes sense.
     const LARGEST: f32 = 8192.0;
-    let place = |(x, y): Pair| (x * zoom.0 + by.0, y * zoom.1 + by.1);
+    /// Parts of a pixel that count: the same shape looks the same wherever its corner is.
+    const FINEST: f32 = 256.0;
+    let fine = |v: f32| (v * FINEST).round() / FINEST;
+    let place = |(x, y): Pair| (fine(x * zoom.0 + by.0), fine(y * zoom.1 + by.1));
     let ((x, y), (w, h)) = path.bounds();
     let (first, last) = (place((x, y)), place((x + w, y + h)));
     let (left, top) = (first.0.min(last.0).floor(), first.1.min(last.1).floor());

@@ -1,6 +1,6 @@
 //! Configuration file: parsing, validation and window rules.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::time::Duration;
 
 use regex::{Regex, RegexBuilder};
@@ -48,6 +48,24 @@ const NEW_BINDS: &[(u32, &[&str])] = &[
             "Mod+Ctrl+S",
             "Mod+Ctrl+T",
             "Mod+Ctrl+V",
+        ],
+    ),
+    (
+        4,
+        &[
+            "Mod+Space",
+            "Mod+A",
+            "Mod+Shift+D",
+            "Mod+H",
+            "Mod+Ctrl+H",
+            "Mod+Shift+M",
+            "Mod+Shift+Q",
+            "Mod+Ctrl+D",
+            "Alt+Tab",
+            "Alt+Shift+Tab",
+            "VolumeUp",
+            "VolumeDown",
+            "VolumeMute",
         ],
     ),
 ];
@@ -760,10 +778,25 @@ fn parse_binds(
     mod_key: ModKey,
 ) -> Result<(Binds, HashSet<KeyCombo>), String> {
     let (mut binds, mut freed) = (Binds::new(), HashSet::new());
+    // Whether each of them was written with `Mod`.
+    let mut known: HashMap<KeyCombo, bool> = HashMap::new();
     for (keys, action) in raw {
         let combo = KeyCombo::parse(keys, mod_key).map_err(|e| format!("binds: {e}"))?;
-        if binds.contains_key(&combo) || freed.contains(&combo) {
-            return Err(format!("binds: `{combo}` is bound twice (once as `{keys}`)"));
+        let is_relative = keys.split('+').any(|part| part.trim().eq_ignore_ascii_case("mod"));
+        match known.insert(combo, is_relative) {
+            Some(before) if before == is_relative => {
+                return Err(format!("binds: `{combo}` is bound twice (once as `{keys}`)"));
+            }
+            // `Alt+Tab` keeps its meaning when `Mod` becomes Alt.
+            Some(false) => {
+                known.insert(combo, false);
+                continue;
+            }
+            Some(true) => {
+                binds.remove(&combo);
+                freed.remove(&combo);
+            }
+            None => {}
         }
         if action.trim() == NO_ACTION {
             freed.insert(combo);
@@ -1013,6 +1046,28 @@ mod tests {
     }
 
     #[test]
+    fn alt_keeps_its_own_keys() {
+        // The other meaning of the same keys would be a mistake in any other case.
+        let config = Config::parse(&DEFAULT_TOML.replace("mod = \"super\"", "mod = \"alt\""));
+        let config = config.unwrap();
+        let of = |keys: &str| config.binds.get(&KeyCombo::parse(keys, ModKey::Alt).unwrap());
+        assert_eq!(of("Alt+Tab"), Some(&Action::SwitchApp));
+        assert_eq!(of("Mod+Tab"), Some(&Action::SwitchApp));
+        assert_eq!(of("Mod+O"), Some(&Action::ShowOverview));
+        for text in [
+            "\"Super+Tab\" = 'quit'\n\"Mod+Tab\" = 'none'",
+            "\"Mod+Tab\" = 'quit'\n\"Win+Tab\" = 'none'",
+        ] {
+            let config = Config::parse(&format!("version = 4\n[binds]\n{text}")).unwrap();
+            let tab = KeyCombo::parse("Super+Tab", ModKey::Super).unwrap();
+            let is_quit = text.starts_with("\"Super");
+            assert_eq!(config.binds.get(&tab) == Some(&Action::Quit), is_quit, "{text}");
+        }
+        let twice = "version = 4\n[binds]\n\"Win+Tab\" = 'quit'\n\"Super+Tab\" = 'none'";
+        assert!(Config::parse(twice).unwrap_err().contains("twice"));
+    }
+
+    #[test]
     fn new_bindings_are_in_the_default_file() {
         let default = Config::default();
         for keys in NEW_BINDS.iter().flat_map(|(_, keys)| *keys) {
@@ -1131,7 +1186,7 @@ mod tests {
             ("[workspaces.1]\nmonitor = 0", "workspaces.1.monitor"),
             ("[binds]\n'Mod+A' = 'nope'", "nope"),
             ("[binds]\n'Mod+L' = 'focus-right'", "Win+L"),
-            ("[binds]\n'Mod+A' = 'quit'\n'Super+A' = 'quit'", "bound twice"),
+            ("[binds]\n'Win+A' = 'quit'\n'Super+A' = 'quit'", "bound twice"),
         ] {
             let error = Config::parse(text).unwrap_err();
             assert!(error.contains(expected), "{text:?} gave {error:?}");

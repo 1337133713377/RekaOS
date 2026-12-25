@@ -7,7 +7,7 @@ use windows::core::{w, IUnknown, Interface, Result, HSTRING, PCWSTR};
 use windows::Win32::Graphics::DirectWrite::{
     DWriteCreateFactory, IDWriteFactory, IDWriteFactory5, IDWriteFontCollection,
     IDWriteInMemoryFontFileLoader, IDWriteRenderingParams, IDWriteTextFormat, IDWriteTextLayout,
-    IDWriteTextLayout1, DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_STRETCH_NORMAL,
+    IDWriteTextLayout1, DWRITE_FACTORY_TYPE_ISOLATED, DWRITE_FONT_STRETCH_NORMAL,
     DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT, DWRITE_FONT_WEIGHT_BOLD,
     DWRITE_FONT_WEIGHT_LIGHT, DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_FONT_WEIGHT_NORMAL,
     DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_PIXEL_GEOMETRY_FLAT,
@@ -117,8 +117,9 @@ pub struct Writer {
 
 impl Writer {
     pub fn new() -> Result<Self> {
+        // Each thread has its own one, with its own fonts: nothing is shared.
         // SAFETY: no preconditions.
-        let factory: IDWriteFactory = unsafe { DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)? };
+        let factory: IDWriteFactory = unsafe { DWriteCreateFactory(DWRITE_FACTORY_TYPE_ISOLATED)? };
         // Windows 11, then Windows 10. The characters are the same.
         let fluent = w!("Segoe Fluent Icons");
         let icons = if has_font(&factory, fluent) { fluent } else { w!("Segoe MDL2 Assets") };
