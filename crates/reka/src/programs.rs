@@ -11,24 +11,29 @@ use std::os::windows::process::CommandExt;
 use std::path::Path;
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 
+use reka_core::dock::{taskbar_order, Pin};
 use reka_core::image::Image;
 use reka_core::launcher::is_uninstaller;
 use reka_core::Size;
 use serde::{Deserialize, Serialize};
-use windows::core::{Error, Interface, Result, GUID, HSTRING, PWSTR};
+use windows::core::{w, Error, Interface, Result, GUID, HSTRING, PWSTR};
 use windows::Win32::Foundation::{E_FAIL, SIZE};
 use windows::Win32::Graphics::Gdi::DeleteObject;
 use windows::Win32::Storage::FileSystem::{
     GetFileVersionInfoSizeW, GetFileVersionInfoW, VerQueryValueW, FILE_FLAGS_AND_ATTRIBUTES,
 };
-use windows::Win32::System::Com::{CoInitializeEx, CoTaskMemFree, COINIT_APARTMENTTHREADED};
+use windows::Win32::System::Com::{
+    CoCreateInstance, CoInitializeEx, CoTaskMemFree, IPersistFile, CLSCTX_INPROC_SERVER,
+    COINIT_APARTMENTTHREADED, STGM_READ,
+};
+use windows::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_BINARY};
 use windows::Win32::System::Threading::{BELOW_NORMAL_PRIORITY_CLASS, CREATE_NO_WINDOW};
 use windows::Win32::UI::Shell::{
     BHID_EnumItems, FOLDERID_AppsFolder, FOLDERID_CommonPrograms, FOLDERID_CommonStartup,
     FOLDERID_Programs, FOLDERID_Startup, IEnumShellItems, IShellItem, IShellItemImageFactory,
-    SHCreateItemFromParsingName, SHGetFileInfoW, SHGetKnownFolderItem, SHGetKnownFolderPath,
-    KF_FLAG_DONT_VERIFY, SHFILEINFOW, SHGFI_ICON, SHGFI_LARGEICON, SIGDN, SIGDN_NORMALDISPLAY,
-    SIGDN_PARENTRELATIVEPARSING, SIIGBF_ICONONLY,
+    IShellLinkW, SHCreateItemFromParsingName, SHGetFileInfoW, SHGetKnownFolderItem,
+    SHGetKnownFolderPath, ShellLink, KF_FLAG_DONT_VERIFY, SHFILEINFOW, SHGFI_ICON, SHGFI_LARGEICON,
+    SIGDN, SIGDN_NORMALDISPLAY, SIGDN_PARENTRELATIVEPARSING, SIIGBF_ICONONLY,
 };
 use windows::Win32::UI::WindowsAndMessaging::DestroyIcon;
 
@@ -132,6 +137,11 @@ impl Helper {
         Ok(list.programs)
     }
 
+    /// What is pinned to the taskbar of Windows.
+    pub fn taskbar(&mut self) -> io::Result<Vec<Pin>> {
+        self.ask("taskbar")
+    }
+
     /// The icon of something that the shell can open. `None` if it has none.
     pub fn icon(&mut self, id: &str, side: u32) -> io::Result<Option<Image>> {
         /// Larger ones would be a mistake.
@@ -172,6 +182,9 @@ pub fn serve() -> io::Result<()> {
             serde_json::to_writer(&mut out, &Picture { w: size.w, h: size.h })?;
             out.write_all(b"\n")?;
             out.write_all(icon.as_ref().map_or(&[], Image::pixels))?;
+        } else if question == "taskbar" {
+            serde_json::to_writer(&mut out, &taskbar())?;
+            out.write_all(b"\n")?;
         } else {
             serde_json::to_writer(&mut out, &list())?;
             out.write_all(b"\n")?;
@@ -201,6 +214,86 @@ fn list() -> List {
         shortcuts(Path::new(&folder), &startup, 0, &mut add);
     }
     list
+}
+
+/// What the user pinned to the taskbar, in the same order.
+fn taskbar() -> Vec<Pin> {
+    let Some(data) = std::env::var_os("APPDATA") else { return Vec::new() };
+    let folder =
+        Path::new(&data).join(r"Microsoft\Internet Explorer\Quick Launch\User Pinned\TaskBar");
+    let mut shortcuts: Vec<(String, Pin)> = Vec::new();
+    for file in std::fs::read_dir(folder).into_iter().flatten().flatten() {
+        let path = file.path();
+        let (Some(name), Some(text)) = (path.file_name().and_then(|n| n.to_str()), path.to_str())
+        else {
+            continue;
+        };
+        if let Some(pin) = shortcut(text) {
+            shortcuts.push((name.to_owned(), pin));
+        }
+    }
+    let mut pins = Vec::new();
+    for name in taskbar_order(&favorites().unwrap_or_default()) {
+        if let Some(index) = shortcuts.iter().position(|(file, _)| *file == name) {
+            pins.push(shortcuts.remove(index).1);
+        } else if name.contains('!') {
+            let id = format!(r"shell:AppsFolder\{name}");
+            // It may have been removed since.
+            if item(&id).is_ok() {
+                pins.push(Pin::new(id));
+            }
+        }
+    }
+    pins.extend(shortcuts.into_iter().map(|(_, pin)| pin));
+    pins
+}
+
+/// Where Explorer writes the order of the taskbar.
+fn favorites() -> Option<Vec<u8>> {
+    let key = w!(r"Software\Microsoft\Windows\CurrentVersion\Explorer\Taskband");
+    let read = |into: Option<*mut std::ffi::c_void>, size: &mut u32| {
+        let (name, kind) = (w!("Favorites"), RRF_RT_REG_BINARY);
+        // SAFETY: the names are null-terminated, and the size is the one of the buffer.
+        unsafe { RegGetValueW(HKEY_CURRENT_USER, key, name, kind, None, into, Some(size)) }.ok()
+    };
+    let mut size = 0;
+    read(None, &mut size).ok()?;
+    let mut data = vec![0u8; size as usize];
+    read(Some(data.as_mut_ptr().cast()), &mut size).ok()?;
+    data.truncate(size as usize);
+    Some(data)
+}
+
+/// What a shortcut opens.
+fn shortcut(file: &str) -> Option<Pin> {
+    if !file.to_lowercase().ends_with(".lnk") {
+        return None;
+    }
+    // SAFETY: the buffers have the size that is announced, and texts end with a zero.
+    let (target, arguments) = unsafe {
+        let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER).ok()?;
+        link.cast::<IPersistFile>().ok()?.Load(&HSTRING::from(file), STGM_READ).ok()?;
+        let (mut target, mut arguments) = ([0u16; 1024], [0u16; 1024]);
+        let _ = link.GetPath(&mut target, std::ptr::null_mut(), 0);
+        let _ = link.GetArguments(&mut arguments);
+        let text = |buffer: &[u16]| {
+            let end = buffer.iter().position(|unit| *unit == 0).unwrap_or(0);
+            String::from_utf16_lossy(&buffer[..end])
+        };
+        (text(&target), text(&arguments))
+    };
+    if target.is_empty() {
+        // The one of the files goes to a place of the shell, not to a file.
+        let name = file.rsplit('\\').next().unwrap_or_default().to_lowercase();
+        return name.contains("explor").then(|| Pin::new(explorer()));
+    }
+    Some(Pin::from_shortcut(file, &target, &arguments))
+}
+
+/// The program that shows files.
+pub fn explorer() -> String {
+    let windows = std::env::var("WINDIR").unwrap_or_else(|_| r"C:\Windows".into());
+    format!(r"{windows}\explorer.exe")
 }
 
 fn applications(add: &mut impl FnMut(Program)) -> Result<()> {

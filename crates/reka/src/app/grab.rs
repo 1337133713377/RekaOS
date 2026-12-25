@@ -30,6 +30,8 @@ pub struct Grab {
     /// Where the mouse was the last time.
     at: Point,
     hold: Hold,
+    /// Without the hook of the mouse, which would tell us in any case when this ends.
+    is_direct: bool,
 }
 
 enum Hold {
@@ -91,16 +93,24 @@ impl App {
         }
     }
 
+    /// Takes a window from its title bar.
+    pub fn hold(&mut self, id: WindowId, at: Point, resize: bool) {
+        self.grab(id, at, resize);
+        if let Some(grab) = &mut self.grab {
+            grab.is_direct = true;
+        }
+    }
+
     fn grab(&mut self, id: WindowId, at: Point, resize: bool) {
         self.release(true);
         self.sync();
-        let Some(before) = window::frame_rect(id) else { return };
+        let Some(before) = self.frame(id) else { return };
         if self.wm.fullscreen(id).is_none() {
             if self.wm.is_floating(id) {
-                window::raise(id);
-                borders::restack();
+                borders::raise(id);
             }
-            self.grab = Some(Grab { id, from: at, before, at, hold: Hold::Pending { resize } });
+            let hold = Hold::Pending { resize };
+            self.grab = Some(Grab { id, from: at, before, at, hold, is_direct: false });
         }
     }
 
@@ -117,6 +127,11 @@ impl App {
         if !self.is_shown(id) || self.wm.is_minimized(id) || self.wm.fullscreen(id).is_some() {
             self.grab = Some(grab);
             return self.release(true);
+        }
+        if grab.is_direct && !window::mouse_button_down() {
+            grab.is_direct = false;
+            self.grab = Some(grab);
+            return self.release(false);
         }
         let cursor = window::cursor();
         let moved = cursor != std::mem::replace(&mut grab.at, cursor);
@@ -136,11 +151,11 @@ impl App {
             Hold::Pending { .. } => {}
             Hold::Move(rect) => {
                 // Monitors with another DPI change its size.
-                if let Some(now) = window::frame_rect(id) {
+                if let Some(now) = self.frame(id) {
                     *rect = under_mouse(grab.before, grab.from, now, cursor);
                 }
                 let Some(m) = self.managed.get_mut(&id) else { return };
-                if let Err(e) = window::slide(id, *rect, &m.margins) {
+                if let Err(e) = window::slide(id, *rect, &m.outer()) {
                     log::debug!("could not move {id:?}: {e}");
                 }
                 m.ring = Some(*rect);
@@ -178,8 +193,7 @@ impl App {
             grab.hold = Hold::Move(grab.before);
             // Nothing else moves it from now on.
             self.drag = Some((id, grab.before));
-            window::raise(id);
-            borders::restack();
+            borders::raise(id);
         }
     }
 

@@ -15,10 +15,12 @@ use windows::Win32::Foundation::{
     CloseHandle, ERROR_ACCESS_DENIED, FILETIME, HANDLE, HWND, LPARAM, POINT, RECT, WPARAM,
 };
 use windows::Win32::Graphics::Dwm::{
-    DwmFlush, DwmGetWindowAttribute, DwmSetWindowAttribute, DWMWA_BORDER_COLOR, DWMWA_CLOAKED,
-    DWMWA_EXTENDED_FRAME_BOUNDS, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DEFAULT, DWMWCP_DONOTROUND,
+    DwmFlush, DwmGetWindowAttribute, DwmSetWindowAttribute, DWMWA_BORDER_COLOR,
+    DWMWA_CAPTION_BUTTON_BOUNDS, DWMWA_CAPTION_COLOR, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS,
+    DWMWA_TEXT_COLOR, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DEFAULT, DWMWCP_DONOTROUND,
     DWMWINDOWATTRIBUTE,
 };
+use windows::Win32::Graphics::Gdi::ClientToScreen;
 use windows::Win32::Storage::EnhancedStorage::PKEY_AppUserModel_ID;
 use windows::Win32::System::Com::CoTaskMemFree;
 use windows::Win32::System::Com::StructuredStorage::PropVariantToStringAlloc;
@@ -277,6 +279,12 @@ impl Margins {
         }
     }
 
+    /// The same for a window that has something of ours above it, this high, which is a part of
+    /// its visible frame.
+    pub fn below(&self, height: i32) -> Self {
+        Self { top: self.top - height, ..*self }
+    }
+
     /// The whole window, from its visible frame.
     pub fn outer(&self, frame: Rect) -> Rect {
         Rect::new(
@@ -290,6 +298,115 @@ impl Margins {
     fn visible_size(&self, outer: Size) -> Size {
         Size { w: outer.w - self.left - self.right, h: outer.h - self.top - self.bottom }
     }
+}
+
+/// How a window shows its name.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Caption {
+    /// It does not: a game for example.
+    None,
+    /// As the system does, on this many pixels from the top of its visible frame.
+    Standard(i32),
+    /// In its own way.
+    Own,
+}
+
+pub fn caption(id: WindowId, scale: f64) -> Caption {
+    let style = style(id);
+    if style & WS_CAPTION.0 != WS_CAPTION.0 {
+        return if style & WS_THICKFRAME.0 != 0 { Caption::Own } else { Caption::None };
+    }
+    let Some(frame) = frame_rect(id) else { return Caption::None };
+    let mut corner = POINT::default();
+    let mut info = TITLEBARINFO { cbSize: size_of::<TITLEBARINFO>() as u32, ..Default::default() };
+    // SAFETY: both structures are writable, and the size of the second one is set.
+    let has_info = unsafe {
+        if !ClientToScreen(hwnd(id), &mut corner).as_bool() {
+            return Caption::None;
+        }
+        GetTitleBarInfo(hwnd(id), &mut info).is_ok()
+    };
+    let least = (14.0 * scale) as i32;
+    let top = corner.y - frame.y;
+    if top < least {
+        return Caption::Own;
+    }
+    // Old applications have a menu between the two.
+    let bottom = info.rcTitleBar.bottom - frame.y;
+    let is_sane = has_info && (least..=top).contains(&bottom);
+    Caption::Standard(if is_sane { bottom } else { top })
+}
+
+/// Whether it can be minimized, and made larger.
+pub fn abilities(id: WindowId) -> (bool, bool) {
+    let style = style(id);
+    let has = |flag: WINDOW_STYLE| style & flag.0 != 0;
+    (has(WS_MINIMIZEBOX), has(WS_MAXIMIZEBOX) || has(WS_THICKFRAME))
+}
+
+/// Whether its edges can be pulled.
+pub fn is_resizable(id: WindowId) -> bool {
+    style(id) & WS_THICKFRAME.0 != 0
+}
+
+/// The size of the buttons that an application draws itself, in its top right corner, if it
+/// says where they are. Asks the application, so this can take some time.
+pub fn own_buttons(id: WindowId, scale: f64) -> Option<Size> {
+    /// For each question. There are a lot of them.
+    const PATIENCE_MS: u32 = 80;
+    const MOST: i32 = 70;
+    let frame = frame_rect(id)?;
+    let step = (4.0 * scale).round().max(1.0) as i32;
+    let is_button = |x: i32, y: i32| {
+        let at = LPARAM(((y as u16 as u32) << 16 | x as u16 as u32) as i32 as isize);
+        let mut result = 0;
+        let flags = SMTO_ABORTIFHUNG;
+        // SAFETY: `result` is writable, and there is no other pointer.
+        let sent = unsafe {
+            let result = Some(&raw mut result);
+            SendMessageTimeoutW(hwnd(id), WM_NCHITTEST, WPARAM(0), at, flags, PATIENCE_MS, result)
+        };
+        sent.0 != 0 && matches!(result as u32, HTCLOSE | HTMAXBUTTON | HTMINBUTTON)
+    };
+    let y = frame.y + (12.0 * scale) as i32;
+    let mut left = None;
+    for n in 1..MOST {
+        let x = frame.right() - n * step;
+        if is_button(x, y) {
+            left = Some(x);
+        } else if left.is_some() || n > 5 {
+            break;
+        }
+    }
+    // The last place where there is a button, between one and another without it.
+    let last = |mut on: i32, mut off: i32, is_on: &dyn Fn(i32) -> bool| {
+        while (on - off).abs() > 1 {
+            let middle = (on + off) / 2;
+            *(if is_on(middle) { &mut on } else { &mut off }) = middle;
+        }
+        on
+    };
+    if let Some(left) = left {
+        let below = (1..MOST).map(|n| y + n * step).find(|y| !is_button(left, *y))?;
+        let bottom = last(below - step, below, &|y| is_button(left, y));
+        let left = last(left, left - step, &|x| is_button(x, y));
+        return Some(Size { w: frame.right() - left, h: bottom + 1 - frame.y });
+    }
+    // Drawn by the system, for an application that has something else next to them.
+    let mut area = RECT::default();
+    // SAFETY: `area` is writable, and has this size.
+    let found = unsafe {
+        DwmGetWindowAttribute(
+            hwnd(id),
+            DWMWA_CAPTION_BUTTON_BOUNDS,
+            (&raw mut area).cast(),
+            size_of::<RECT>() as u32,
+        )
+    };
+    found.ok()?;
+    let size = Size { w: area.right - area.left, h: area.bottom };
+    let is_sane = |v: i32, least: f64, most: f64| (least..most).contains(&(f64::from(v) / scale));
+    (is_sane(size.w, 80.0, 220.0) && is_sane(size.h, 18.0, 64.0)).then_some(size)
 }
 
 pub fn title(id: WindowId) -> String {
@@ -437,6 +554,16 @@ pub fn place(id: WindowId, frame: Rect, margins: &Margins) -> Result<()> {
     set_outer_rect(id, margins.outer(frame))
 }
 
+/// The same for a window that is higher than the screens, because its top must not be seen.
+/// They cannot be that high usually.
+pub fn place_whole(id: WindowId, frame: Rect, margins: &Margins) -> Result<()> {
+    let r = margins.outer(frame);
+    // The limit comes with the message that this avoids.
+    let flags = MOVE_FLAGS | SWP_NOSENDCHANGING;
+    // SAFETY: no pointers involved; a stale handle is an error.
+    unsafe { SetWindowPos(hwnd(id), None, r.x, r.y, r.w, r.h, flags) }
+}
+
 pub fn set_outer_rect(id: WindowId, r: Rect) -> Result<()> {
     // SAFETY: no pointers involved; a stale handle is an error.
     unsafe { SetWindowPos(hwnd(id), None, r.x, r.y, r.w, r.h, MOVE_FLAGS) }
@@ -475,6 +602,11 @@ pub fn restore(id: WindowId) {
 pub fn unmaximize(id: WindowId) {
     // SAFETY: no pointers involved, and does not wait for the application.
     let _ = unsafe { ShowWindowAsync(hwnd(id), SW_SHOWNOACTIVATE) };
+}
+
+pub fn minimize(id: WindowId) {
+    // SAFETY: no pointers involved, and does not wait for the application.
+    let _ = unsafe { ShowWindowAsync(hwnd(id), SW_MINIMIZE) };
 }
 
 pub fn maximize(id: WindowId) {
@@ -583,12 +715,27 @@ pub fn raise(id: WindowId) {
     if is_topmost(id) {
         return;
     }
+    log::trace!("raising {id:?}");
     let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_ASYNCWINDOWPOS;
     for level in [HWND_TOPMOST, HWND_NOTOPMOST] {
         // SAFETY: no pointers involved. Going through the topmost level and back is
         // the way to raise a window that is not active.
         let _ = unsafe { SetWindowPos(hwnd(id), Some(level), 0, 0, 0, 0, flags) };
     }
+}
+
+/// Puts a window in front of all the others, without giving it the focus.
+pub fn put_first(id: WindowId) {
+    let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_ASYNCWINDOWPOS;
+    // SAFETY: no pointers involved; a stale handle is an error.
+    let _ = unsafe { SetWindowPos(hwnd(id), Some(HWND_TOPMOST), 0, 0, 0, 0, flags) };
+}
+
+/// Puts a window right behind another one, without giving it the focus.
+pub fn put_below(id: WindowId, other: WindowId) {
+    let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_ASYNCWINDOWPOS;
+    // SAFETY: no pointers involved; a stale handle is an error.
+    let _ = unsafe { SetWindowPos(hwnd(id), Some(hwnd(other)), 0, 0, 0, 0, flags) };
 }
 
 pub fn cursor() -> Point {
@@ -623,8 +770,21 @@ pub fn set_border(id: WindowId, colorref: u32) -> Result<()> {
     set_dwm_attribute(id, DWMWA_BORDER_COLOR, colorref)
 }
 
-/// `DWMWA_COLOR_DEFAULT`: the border the window would have without us.
-pub const DEFAULT_BORDER: u32 = 0xFFFF_FFFF;
+/// Color of the title bar that the system draws, and of the text there. The same.
+pub fn set_caption(id: WindowId, colorref: u32) -> Result<()> {
+    set_dwm_attribute(id, DWMWA_CAPTION_COLOR, colorref)?;
+    set_dwm_attribute(id, DWMWA_TEXT_COLOR, colorref)
+}
+
+/// Looks like it would without us.
+pub fn undress(id: WindowId) {
+    let _ = set_border(id, DEFAULT_COLOR);
+    let _ = set_caption(id, DEFAULT_COLOR);
+    let _ = set_square(id, false);
+}
+
+/// `DWMWA_COLOR_DEFAULT`: the color that a window would have without us.
+pub const DEFAULT_COLOR: u32 = 0xFFFF_FFFF;
 /// `DWMWA_COLOR_NONE`.
 pub const NO_BORDER: u32 = 0xFFFF_FFFE;
 

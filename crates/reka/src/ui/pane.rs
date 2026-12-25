@@ -41,7 +41,7 @@ impl Pane {
         let is_light = theme.is_light();
         let veil = match (matter, is_light) {
             (Matter::Menu, true) => 0.74,
-            (Matter::Menu, false) => 0.68,
+            (Matter::Menu, false) => 0.76,
             (Matter::Panel | Matter::Tile, true) => 0.62,
             (Matter::Panel | Matter::Tile, false) => 0.58,
             (Matter::Dock, true) => 0.34,

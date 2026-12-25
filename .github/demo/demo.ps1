@@ -8,6 +8,10 @@ Add-Type -Namespace Demo -Name Native -MemberDefinition @'
 public static extern IntPtr FindWindowW(string c, string title);
 [DllImport("user32.dll")]
 public static extern bool PostMessageW(IntPtr window, uint message, IntPtr w, IntPtr l);
+[DllImport("user32.dll")]
+public static extern bool SetCursorPos(int x, int y);
+[DllImport("user32.dll")]
+public static extern void mouse_event(uint flags, int x, int y, uint data, IntPtr extra);
 '@
 $Programs = (Resolve-Path $Programs).Path
 $Output = (New-Item -ItemType Directory -Force $Output).FullName
@@ -41,6 +45,37 @@ function Open([string]$program, [string[]]$arguments, [double]$wait = 2) {
 
 function Keys([string]$keys) { [System.Windows.Forms.SendKeys]::SendWait($keys) }
 
+# In several steps, like a hand.
+function Move-Mouse([int]$x, [int]$y) {
+    $from = [System.Windows.Forms.Cursor]::Position
+    foreach ($step in 1..12) {
+        $along = { param($a, $b) [int]($a + ($b - $a) * $step / 12) }
+        [void][Demo.Native]::SetCursorPos((& $along $from.X $x), (& $along $from.Y $y))
+        Start-Sleep -Milliseconds 16
+    }
+}
+
+function Click([int]$x, [int]$y, [switch]$Right) {
+    Move-Mouse $x $y
+    $down, $up = if ($Right) { 0x8, 0x10 } else { 0x2, 0x4 }
+    [Demo.Native]::mouse_event($down, 0, 0, 0, [IntPtr]::Zero)
+    Start-Sleep -Milliseconds 60
+    [Demo.Native]::mouse_event($up, 0, 0, 0, [IntPtr]::Zero)
+}
+
+# The middle of a part of the interface, given by its place.
+function Middle($rect) { ($rect.x + [int]($rect.w / 2)), ($rect.y + [int]($rect.h / 2)) }
+
+function Cell([string]$module, [int]$index = 0) {
+    $bar = (Ctl get bar | ConvertFrom-Json)[0]
+    Middle (@($bar.cells | Where-Object { $_.module -eq $module })[$index]).rect
+}
+
+function Tile([string]$name) {
+    $dock = Ctl get dock | ConvertFrom-Json
+    Middle (@($dock.tiles | Where-Object { $_.name -like $name })[0]).rect
+}
+
 function Tray-Click {
     $area = [System.Windows.Forms.SystemInformation]::VirtualScreen
     $at = ($area.Width - 180) -bor (($area.Height - 12) -shl 16)
@@ -73,6 +108,47 @@ Open 'explorer.exe' @("$env:SystemDrive\Windows") 3
 Open 'notepad.exe' @("$env:REKA_CONFIG") 2
 Shot 'tiles'
 Ctl get bar | Out-File "$Output\bar.json"
+Ctl get dock | Out-File "$Output\dock.json"
+Ctl get windows | Out-File "$Output\windows.json"
+
+# ----- The menus and the Dock, with the mouse -----
+$x, $y = Cell 'menus' 1
+Click $x $y
+Shot 'menu-file' 0.8
+$x, $y = Cell 'menus' 4
+Move-Mouse $x $y
+Shot 'menu-window' 0.8
+$x, $y = Cell 'logo'
+Move-Mouse $x $y
+Shot 'menu-system' 0.8
+Keys '{ESC}'
+Start-Sleep 0.5
+$x, $y = Tile 'Launchpad'
+Move-Mouse $x $y
+Shot 'dock' 0.8
+$x, $y = Tile 'Finder'
+Click $x $y -Right
+Shot 'dock-menu' 0.8
+Keys '{ESC}'
+Move-Mouse 960 540
+Start-Sleep 0.5
+Ctl show-launchpad
+Shot 'launchpad' 5
+Ctl get panel | Out-File "$Output\launchpad.json"
+Keys '{PGDN}'
+Shot 'launchpad-next' 1
+Keys '{ESC}'
+Start-Sleep 0.6
+
+# ----- The whole screen, and what comes back at its edges -----
+Ctl toggle-fullscreen
+Shot 'whole' 1.2
+Move-Mouse 960 0
+Shot 'whole-top' 1
+Move-Mouse 960 540
+Start-Sleep 0.8
+Ctl toggle-fullscreen
+Start-Sleep 0.8
 
 Ctl set-layout dwindle
 Open 'powershell.exe' @('-NoLogo', '-NoExit', '-Command', "& '$Programs\rekactl.exe' actions") 4
@@ -99,10 +175,10 @@ Ctl toggle-awake
 Start-Sleep 0.5
 
 Ctl show-launcher
-Shot 'launcher' 4
+Shot 'launcher' 1
 Ctl get panel | Out-File "$Output\launcher.json"
 Keys 'pa'
-Shot 'launcher-text' 1.5
+Shot 'launcher-text' 3
 Keys '{ESC}'
 Start-Sleep 0.5
 
@@ -140,7 +216,10 @@ Shot 'themes' 1.5
 Keys '{ENTER}'
 Shot 'theme-wallpaper' 1.2
 Ctl get theme | Out-File "$Output\theme.json"
-Ctl set-theme catppuccin-mocha
+Ctl set-theme macos-dark
+Shot 'dark' 1.2
+Ctl set-theme macos-light
+Shot 'light' 1.2
 Start-Sleep 0.5
 
 if (Test-Path "$PSScriptRoot\scenes.ps1") { . "$PSScriptRoot\scenes.ps1" }

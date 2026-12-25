@@ -26,6 +26,7 @@ use windows::Win32::System::SystemInformation::{
     GetLocalTime, GlobalMemoryStatusEx, MEMORYSTATUSEX,
 };
 use windows::Win32::System::Threading::GetSystemTimes;
+use windows::Win32::UI::Shell::{SHQueryRecycleBinW, SHQUERYRBINFO};
 
 use super::audio::{self, Audio, Names};
 
@@ -141,6 +142,9 @@ impl Probe {
         let ticks = self.ticks;
         // Everything the first time.
         let every = |seconds: u32| ticks == 0 || (tick && ticks % seconds == 0);
+        if every(4) {
+            status.trash = trash();
+        }
         for module in options.modules() {
             match module {
                 Module::Clock => status.clock = clock(options),
@@ -308,6 +312,16 @@ fn disk(drive: &str) -> Option<Disk> {
     // SAFETY: the outputs are writable.
     unsafe { GetDiskFreeSpaceExW(&path, Some(&mut free), Some(&mut total), None) }.ok()?;
     Some(Disk { free, total })
+}
+
+/// Whether something is in the recycle bin, of any drive.
+fn trash() -> Option<bool> {
+    let mut info =
+        SHQUERYRBINFO { cbSize: size_of::<SHQUERYRBINFO>() as u32, ..Default::default() };
+    // SAFETY: `info` is writable and its size is set.
+    unsafe { SHQueryRecycleBinW(None, &mut info) }.ok()?;
+    let count = info.i64NumItems;
+    Some(count > 0)
 }
 
 // ----- Battery and network -----

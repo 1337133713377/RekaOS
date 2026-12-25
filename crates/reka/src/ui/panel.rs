@@ -39,6 +39,10 @@ pub enum Kind {
     Bar,
     /// Among normal windows, which get the clicks through it.
     Border,
+    /// The same, for shadows.
+    Shadow,
+    /// Among normal windows, for the mouse only.
+    Title,
     /// Above everything, and clicks go through it.
     Hint,
     /// Like [`Focusable`](Self::Focusable), without transparency: the system can draw
@@ -56,6 +60,8 @@ pub struct Panel {
     opacity: Cell<u8>,
     /// Around the content, for its shadow.
     margin: i32,
+    /// Of the content, if it has a shadow.
+    glass: Option<Size>,
     /// For what is made of glass.
     pub behind: Behind,
 }
@@ -67,6 +73,8 @@ impl Panel {
             Kind::Focusable => (WS_EX_TOPMOST, CLASS),
             Kind::Bar => (WS_EX_TOPMOST | WS_EX_NOACTIVATE, CLASS),
             Kind::Border => (WS_EX_TRANSPARENT | WS_EX_NOACTIVATE, borders::CLASS),
+            Kind::Shadow => (WS_EX_TRANSPARENT | WS_EX_NOACTIVATE, borders::SHADOW_CLASS),
+            Kind::Title => (WS_EX_NOACTIVATE, borders::TITLE_CLASS),
             Kind::Hint => {
                 (WS_EX_TOPMOST | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE, borders::HINT_CLASS)
             }
@@ -99,6 +107,7 @@ impl Panel {
             visible: false,
             opacity,
             margin: 0,
+            glass: None,
             behind: Behind::default(),
         };
         if kind == Kind::Opaque {
@@ -110,6 +119,11 @@ impl Panel {
     /// Where the corner of the window is, seen from the one of the content.
     pub fn origin(&self) -> Point {
         Point { x: -self.margin, y: -self.margin }
+    }
+
+    /// Whether a point is on the shadow, seen from the corner of the content.
+    pub fn is_shadow(&self, at: Point) -> bool {
+        self.glass.is_some_and(|size| !Rect::new(0, 0, size.w, size.h).contains(at))
     }
 
     /// Prepares a panel that will stay in this part of the screen: it can only look at what is
@@ -134,6 +148,7 @@ impl Panel {
         let seen = behind.through(rect, pane, scale);
         let margin = pane.margin(scale);
         self.margin = margin;
+        self.glass = Some(Size { w: rect.w, h: rect.h });
         let whole = rect.inset(-margin);
         let result = self.paint(canvas, whole, scale, Rgba::default(), |canvas| {
             let small = scale as f32;
@@ -303,7 +318,7 @@ impl Panel {
         self.visible = visible;
         // SAFETY: no pointers involved.
         unsafe {
-            if visible && self.kind == Kind::Border {
+            if visible && matches!(self.kind, Kind::Border | Kind::Shadow | Kind::Title) {
                 // `ShowWindow` would put it in front of the others.
                 let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE;
                 let _ = SetWindowPos(self.hwnd, None, 0, 0, 0, 0, flags | SWP_SHOWWINDOW);

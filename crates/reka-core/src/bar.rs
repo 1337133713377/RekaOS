@@ -8,15 +8,23 @@ use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
 
-use crate::action::Action;
+use crate::action::{Action, Power};
 use crate::config::{Color, Rgba};
+use crate::keys::KeyCombo;
 use crate::launcher::Launch;
+use crate::menus::MenuKind;
 use crate::mixer::Target;
 use crate::theme::Palette;
 use crate::wm::{MonitorInfo, WindowId};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Module {
+    /// Opens the menu of the system.
+    Logo,
+    /// The application in front, and its menus.
+    Menus,
+    Search,
+    Controls,
     Workspaces,
     Window,
     Music,
@@ -37,7 +45,11 @@ pub enum Module {
 const CUSTOM: &str = "custom:";
 
 impl Module {
-    const KNOWN: [(&str, Self); 12] = [
+    const KNOWN: [(&str, Self); 16] = [
+        ("logo", Self::Logo),
+        ("menus", Self::Menus),
+        ("search", Self::Search),
+        ("controls", Self::Controls),
         ("workspaces", Self::Workspaces),
         ("window", Self::Window),
         ("music", Self::Music),
@@ -151,6 +163,8 @@ pub struct BarOptions {
     pub window_icons: bool,
     /// Whether music is drawn while it plays.
     pub visualizer: bool,
+    /// Whether music comes with its buttons.
+    pub music_buttons: bool,
     pub left: Vec<Module>,
     pub center: Vec<Module>,
     pub right: Vec<Module>,
@@ -183,23 +197,24 @@ impl Default for BarOptions {
         let mut options = Self {
             enabled: true,
             position: Edge::Top,
-            height: 38,
-            font: "Segoe UI".into(),
+            height: 28,
+            font: "Inter".into(),
             font_size: 13.0,
             time_format: "HH:mm".into(),
             date_format: "ddd d MMM".into(),
             window_icons: true,
             visualizer: true,
-            left: vec![Module::Workspaces, Module::Window],
-            center: vec![Module::Music],
+            music_buttons: false,
+            left: vec![Module::Logo, Module::Menus],
+            center: Vec::new(),
             right: vec![
-                Module::Cpu,
-                Module::Memory,
-                Module::Network,
+                Module::Music,
                 Module::Volume,
                 Module::Battery,
+                Module::Network,
+                Module::Search,
+                Module::Controls,
                 Module::Clock,
-                Module::Power,
             ],
             disk: "C:".into(),
             custom: BTreeMap::new(),
@@ -259,18 +274,42 @@ impl BarOptions {
         Ok(())
     }
 
+    /// Those of the files of the first two versions.
     pub(crate) fn forget_default_colors(&mut self, theme: &Palette) {
-        let default = {
-            let mut options = Self::default();
-            options.apply(theme);
-            options.colors
+        self.background.take_if(|c| *c == theme.base.alpha(0));
+        self.module_background.take_if(|c| *c == theme.surface.alpha(0xf2));
+        self.foreground.take_if(|c| *c == theme.text);
+        self.muted.take_if(|c| *c == theme.muted);
+        self.accent.take_if(|c| *c == theme.accent);
+        self.warning.take_if(|c| *c == theme.warning);
+    }
+
+    /// What the default files said before version 4 becomes what they say now.
+    pub(crate) fn forget_old_look(&mut self) {
+        use Module::{
+            Battery, Clock, Cpu, Memory, Music, Network, Power, Volume, Window, Workspaces,
         };
-        self.background.take_if(|c| *c == default.background);
-        self.module_background.take_if(|c| *c == default.module_background);
-        self.foreground.take_if(|c| *c == default.foreground);
-        self.muted.take_if(|c| *c == default.muted);
-        self.accent.take_if(|c| *c == default.accent);
-        self.warning.take_if(|c| *c == default.warning);
+        let new = Self::default();
+        if self.height == 38 && self.font_size <= 16.0 {
+            self.height = new.height;
+        }
+        if self.font == "Segoe UI" {
+            self.font = new.font;
+        }
+        if self.left == [Workspaces, Window] {
+            self.left = new.left;
+        }
+        // As it was, then as it is.
+        let old = [Cpu, Memory, Network, Volume, Battery, Clock, Power];
+        if self.right == old || self.right == old[..6] {
+            self.right = new.right;
+            if self.center == [Music] {
+                self.center = new.center;
+            } else {
+                self.right.retain(|module| !self.center.contains(module));
+            }
+        }
+        self.left.retain(|module| !self.center.contains(module) && !self.right.contains(module));
     }
 
     pub(crate) fn apply(&mut self, theme: &Palette) {
@@ -278,12 +317,37 @@ impl BarOptions {
             background: self.background.unwrap_or(Rgba { color: theme.base, alpha: 0 }),
             module_background: self
                 .module_background
-                .unwrap_or(Rgba { color: theme.surface, alpha: 0xf2 }),
+                .unwrap_or(Rgba { color: theme.surface, alpha: 0 }),
             foreground: self.foreground.unwrap_or(theme.text),
             muted: self.muted.unwrap_or(theme.muted),
             accent: self.accent.unwrap_or(theme.accent),
             warning: self.warning.unwrap_or(theme.warning),
         };
+    }
+
+    /// The colors to use over this one, which is what the wallpaper looks like there: texts
+    /// must be readable, unless their color was chosen.
+    pub fn colors_over(&self, wallpaper: Option<Color>) -> BarColors {
+        let BarColors { background, module_background, .. } = self.colors;
+        let is_opaque = background.alpha.max(module_background.alpha) >= 128;
+        let Some(behind) = wallpaper.filter(|_| !is_opaque) else { return self.colors };
+        let (black, white) = (Color { r: 0, g: 0, b: 0 }, Color { r: 255, g: 255, b: 255 });
+        // White looks better than black on most pictures.
+        let ink = if crate::theme::contrast(white, behind) >= 1.9 { white } else { black };
+        let mix = |a: u8, b: u8| ((u16::from(a) * 7 + u16::from(b) * 3) / 10) as u8;
+        let soft =
+            Color { r: mix(ink.r, behind.r), g: mix(ink.g, behind.g), b: mix(ink.b, behind.b) };
+        BarColors {
+            foreground: self.foreground.unwrap_or(ink),
+            muted: self.muted.unwrap_or(soft),
+            accent: self.accent.unwrap_or(ink),
+            warning: self.warning.unwrap_or(crate::theme::legible(
+                self.colors.warning,
+                behind,
+                3.0,
+            )),
+            ..self.colors
+        }
     }
 
     pub fn modules(&self) -> impl Iterator<Item = Module> + '_ {
@@ -326,6 +390,8 @@ pub struct Screen {
     pub scratchpad: Option<Scratchpad>,
     /// Title of the focused window of the workspace, or of the scratchpad.
     pub title: String,
+    /// What the application of that window is called.
+    pub app: String,
     /// The key bindings are.
     pub suspended: bool,
     /// The computer does not go to sleep on its own.
@@ -369,6 +435,8 @@ pub struct Status {
     pub volume: Option<Volume>,
     pub battery: Option<Battery>,
     pub clock: String,
+    /// Whether there is something in the recycle bin.
+    pub trash: Option<bool>,
     /// Whether what is playing can be heard, to draw it.
     pub is_heard: bool,
     /// What the commands of the user say, by name.
@@ -504,6 +572,9 @@ pub enum Icon {
     Down,
     Up,
     Disk,
+    Logo,
+    Search,
+    Controls,
     /// From 0 to 10.
     Battery(u8),
     Charging(u8),
@@ -537,8 +608,18 @@ pub enum Command {
     SetOutput(Arc<str>),
     /// Whether to start Reka with the session.
     SetAutostart(bool),
-    /// Opens the menu of Reka.
-    ShowMenu,
+    /// Opens a menu next to what was clicked.
+    ShowMenu(MenuKind),
+    /// Goes from a menu of the bar to the one on its right, or on its left.
+    NextMenu(bool),
+    /// Presses keys in the window that has the focus.
+    Type(KeyCombo),
+    /// Asks before ending the session.
+    Confirm(Power),
+    /// Says what a program is.
+    About(Arc<str>),
+    /// Something about all the windows of a program.
+    Program(Arc<str>, Errand),
     CloseWindow(WindowId),
     /// To a workspace, without following it.
     SendWindow(WindowId, u8),
@@ -547,6 +628,25 @@ pub enum Command {
     Copy(String),
     /// Runs the command of a module again.
     Refresh(&'static str),
+    /// Asks before emptying the recycle bin, then does it.
+    ConfirmEmptyTrash,
+    EmptyTrash,
+}
+
+/// What to do with a program.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Errand {
+    /// Shows one of its windows, or opens it.
+    Activate,
+    /// Opens it once more.
+    Open,
+    Hide,
+    /// Closes all of its windows.
+    Quit,
+    /// Keeps it in the Dock, or not.
+    Pin(bool),
+    /// Shows its file.
+    Reveal,
 }
 
 /// The smallest part of the bar that can be clicked.
@@ -554,6 +654,9 @@ pub enum Command {
 pub struct Cell {
     pub icon: Option<(Icon, Tone)>,
     pub text: Vec<(String, Tone)>,
+    /// Written before the icon, in bold letters, or both.
+    pub text_first: bool,
+    pub is_strong: bool,
     pub highlight: Highlight,
     pub click: Option<Command>,
     pub middle_click: Option<Command>,
@@ -642,6 +745,41 @@ pub fn content(
     };
 
     match module {
+        Module::Logo => {
+            let menu = Command::ShowMenu(MenuKind::System);
+            group.cells.push(Cell::icon(Icon::Logo, Tone::Normal).on_click(menu));
+            group.right_click = Some(Command::ShowMenu(MenuKind::Reka));
+            if screen.suspended {
+                let cell = Cell::icon(Icon::Pause, Tone::Warning);
+                let text = vec![("Raccourcis suspendus".into(), Tone::Warning)];
+                let click = Some(Command::Run(Action::ToggleBinds));
+                group.cells.push(Cell { text, click, ..cell });
+            }
+        }
+        Module::Menus => {
+            let app = one_line(&screen.app);
+            if !app.is_empty() {
+                let cell = Cell::text(app, Tone::Normal);
+                let cell = cell.on_click(Command::ShowMenu(MenuKind::App));
+                group.cells.push(Cell { is_strong: true, ..cell });
+            }
+            group.cells.extend(MenuKind::TITLES.map(|(kind, title)| {
+                Cell::text(title, Tone::Normal).on_click(Command::ShowMenu(kind))
+            }));
+            group.right_click = Some(Command::ShowMenu(MenuKind::Reka));
+        }
+        Module::Search => {
+            let cell = Cell::icon(Icon::Search, Tone::Normal);
+            group.cells.push(cell.on_click(Command::Run(Action::ShowLauncher)));
+        }
+        Module::Controls => {
+            if screen.awake {
+                let cell = Cell::icon(Icon::Awake, Tone::Normal);
+                group.cells.push(cell.on_click(Command::Run(Action::ToggleAwake)));
+            }
+            let cell = Cell::icon(Icon::Controls, Tone::Normal);
+            group.cells.push(cell.on_click(Command::Run(Action::ShowControls)));
+        }
         Module::Workspaces => {
             if screen.suspended {
                 let cell = Cell::icon(Icon::Pause, Tone::Warning);
@@ -675,7 +813,7 @@ pub fn content(
             let numbers = || screen.workspaces.iter().map(|space| space.number);
             group.wheel_up = numbers().filter(|n| *n < screen.active).max().map(go);
             group.wheel_down = numbers().filter(|n| *n > screen.active).min().map(go);
-            group.right_click = Some(Command::ShowMenu);
+            group.right_click = Some(Command::ShowMenu(MenuKind::Reka));
         }
         Module::Window => {
             let title = one_line(&screen.title);
@@ -683,7 +821,7 @@ pub fn content(
                 group.cells.push(Cell::text(title, Tone::Normal));
             }
             group.elastic = true;
-            group.right_click = Some(Command::ShowMenu);
+            group.right_click = Some(Command::ShowMenu(MenuKind::Reka));
         }
         Module::Music => {
             let song = song?;
@@ -704,11 +842,13 @@ pub fn content(
                 Cell { click: enabled.then_some(command), ..cell }
             };
             let toggle = if song.playing { Icon::Pause } else { Icon::Play };
-            group.cells = vec![
-                button(Icon::Previous, Command::PreviousSong, song.can_previous),
-                button(toggle, Command::PlayPause, true),
-                button(Icon::Next, Command::NextSong, song.can_next),
-            ];
+            if options.music_buttons {
+                group.cells = vec![
+                    button(Icon::Previous, Command::PreviousSong, song.can_previous),
+                    button(toggle, Command::PlayPause, true),
+                    button(Icon::Next, Command::NextSong, song.can_next),
+                ];
+            }
             let show_player = Command::Run(Action::ShowPlayer);
             // Also during a pause, for the rest to stay in place.
             if options.visualizer && status.is_heard {
@@ -719,13 +859,20 @@ pub fn content(
                 icon: Some((song.cover.map_or(Icon::Song, Icon::Cover), Tone::Normal)),
                 text,
                 click: Some(show_player),
+                middle_click: Some(Command::PlayPause),
                 ..Cell::default()
             });
             group.elastic = true;
-            // In steps, not to draw the bar all the time.
-            const STEP: f32 = 5.0;
-            let steps = song.progress(now).map(|p| (p * 1000.0 / STEP).round());
-            group.progress = steps.map(|steps| (steps * STEP) as u16);
+            if options.music_buttons {
+                // In steps, not to draw the bar all the time.
+                const STEP: f32 = 5.0;
+                let steps = song.progress(now).map(|p| (p * 1000.0 / STEP).round());
+                group.progress = steps.map(|steps| (steps * STEP) as u16);
+            } else {
+                group.right_click = Some(Command::PlayPause);
+                group.wheel_up = song.can_previous.then_some(Command::PreviousSong);
+                group.wheel_down = song.can_next.then_some(Command::NextSong);
+            }
         }
         Module::Cpu => group.cells.push(usage("CPU", status.cpu?)),
         Module::Memory => group.cells.push(usage("RAM", status.memory?)),
@@ -769,13 +916,10 @@ pub fn content(
                 (true, _) => (Icon::Mute, Tone::Muted),
                 (false, percent) => (Icon::Volume(percent.min(100).div_ceil(34)), Tone::Normal),
             };
-            group.cells.push(Cell {
-                icon: Some((icon, tone)),
-                text: vec![(format!("{}%", volume.percent), tone)],
-                click: Some(Command::ToggleMute),
-                ..Cell::default()
-            });
-            group.right_click = Some(Command::Run(Action::ShowMixer));
+            // As on a Mac, how loud it is can be seen from the waves.
+            let cell = Cell::icon(icon, tone).on_click(Command::Run(Action::ShowMixer));
+            group.cells.push(Cell { middle_click: Some(Command::ToggleMute), ..cell });
+            group.right_click = Some(Command::ToggleMute);
             group.wheel_up = Some(Command::ChangeVolume(VOLUME_STEP));
             group.wheel_down = Some(Command::ChangeVolume(-VOLUME_STEP));
         }
@@ -787,7 +931,8 @@ pub fn content(
             let icon = if battery.plugged { Icon::Charging(level) } else { Icon::Battery(level) };
             group.cells.push(Cell {
                 icon: Some((icon, tone)),
-                text: vec![(format!("{}%", battery.percent), tone)],
+                text: vec![(format!("{}\u{a0}%", battery.percent), tone)],
+                text_first: true,
                 click: Some(open("ms-settings:powersleep")),
                 ..Cell::default()
             });
@@ -1086,20 +1231,65 @@ mod tests {
             cover: Some(7),
             ..Song::default()
         };
-        let group = show(Module::Music, &Status::default(), Some(&song)).unwrap();
-        assert_eq!(text(&group), "Around the World  Daft Punk");
-        let clicks: Vec<_> = group.cells.iter().map(|c| c.click.clone()).collect();
+        let clicks =
+            |group: &Group| group.cells.iter().map(|c| c.click.clone()).collect::<Vec<_>>();
         let open = Some(Command::Run(Action::ShowPlayer));
-        assert_eq!(clicks, [None, Some(Command::PlayPause), Some(Command::NextSong), open]);
+        let buttons = BarOptions { music_buttons: true, ..BarOptions::default() };
+        let show = |options: &BarOptions, song: &Song| {
+            let status = Status::default();
+            super::content(Module::Music, options, &screen(), &status, Some(song), 0).unwrap()
+        };
+        let group = show(&buttons, &song);
+        assert_eq!(text(&group), "Around the World  Daft Punk");
+        let expected = [None, Some(Command::PlayPause), Some(Command::NextSong), open.clone()];
+        assert_eq!(clicks(&group), expected);
         assert_eq!(group.cells[1].icon, Some((Icon::Pause, Tone::Normal)));
         assert_eq!(group.cells[3].icon, Some((Icon::Cover(7), Tone::Normal)));
         assert_eq!(group.progress, None);
+        // Without them, the wheel and the other buttons of the mouse do the same.
+        let group = show(&BarOptions::default(), &song);
+        assert_eq!(clicks(&group), [open]);
+        assert_eq!(group.right_click, Some(Command::PlayPause));
+        assert_eq!((group.wheel_up, group.wheel_down), (None, Some(Command::NextSong)));
 
         let paused = Song { playing: false, artist: String::new(), cover: None, ..song };
-        let group = show(Module::Music, &Status::default(), Some(&paused)).unwrap();
+        let group = show(&buttons, &paused);
         assert_eq!(text(&group), "Around the World");
         assert_eq!(group.cells[1].icon, Some((Icon::Play, Tone::Normal)));
         assert_eq!(group.cells[3].icon, Some((Icon::Song, Tone::Normal)));
+    }
+
+    #[test]
+    fn menus() {
+        let screen = Screen { app: "Finder".into(), suspended: true, ..screen() };
+        let show = |module| content(module, &screen, &Status::default(), None, 0).unwrap();
+        let group = show(Module::Menus);
+        let titles: Vec<_> = group.cells.iter().map(|c| c.text[0].0.as_str()).collect();
+        assert_eq!(titles, ["Finder", "Fichier", "Édition", "Présentation", "Fenêtre", "Aide"]);
+        assert!(group.cells[0].is_strong && !group.cells[1].is_strong);
+        assert_eq!(group.cells[2].click, Some(Command::ShowMenu(MenuKind::Edit)));
+        // Bindings that do nothing would be puzzling otherwise.
+        assert_eq!(show(Module::Logo).cells[1].click, Some(Command::Run(Action::ToggleBinds)));
+        assert_eq!(show(Module::Search).cells.len(), 1);
+        let awake = Screen { awake: true, ..screen.clone() };
+        let group = content(Module::Controls, &awake, &Status::default(), None, 0).unwrap();
+        assert_eq!(group.cells[0].click, Some(Command::Run(Action::ToggleAwake)));
+        assert_eq!(group.cells[1..], show(Module::Controls).cells);
+    }
+
+    #[test]
+    fn texts_are_readable_over_the_wallpaper() {
+        let options = BarOptions::default();
+        let color = |v: u8| Color { r: v, g: v, b: v };
+        let ink = |behind| options.colors_over(Some(color(behind))).foreground;
+        assert_eq!([ink(0), ink(110), ink(200), ink(255)], [255, 255, 0, 0].map(color));
+        assert_eq!(options.colors_over(None), options.colors);
+        // Not when the bar hides it, nor when the color was chosen.
+        let with = |text: &str| crate::Config::parse(&format!("[bar]\n{text}")).unwrap().bar;
+        let solid = with("background = '#101010'");
+        assert_eq!(solid.colors_over(Some(color(255))), solid.colors);
+        let red = with("foreground = '#ff0000'").colors_over(Some(color(255))).foreground;
+        assert_eq!(red, Color { r: 255, g: 0, b: 0 });
     }
 
     #[test]
@@ -1130,8 +1320,10 @@ mod tests {
         assert_eq!(paused.position(seconds(1070)), Some(seconds(30)));
 
         let status = Status::default();
+        let options = BarOptions { music_buttons: true, ..BarOptions::default() };
         let progress = |now: i64| {
-            let group = content(Module::Music, &screen(), &status, Some(&song), seconds(now));
+            let (module, now) = (Module::Music, seconds(now));
+            let group = super::content(module, &options, &screen(), &status, Some(&song), now);
             group.unwrap().progress
         };
         assert_eq!((progress(1000), progress(1070)), (Some(150), Some(500)));
@@ -1268,7 +1460,7 @@ mod tests {
 
     #[test]
     fn the_bar_takes_its_room_once() {
-        let options = BarOptions::default();
+        let options = BarOptions { height: 38, ..BarOptions::default() };
         let bounds = Rect::new(-1920, 0, 1920, 1080);
         let mut monitor = MonitorInfo {
             id: "A".into(),

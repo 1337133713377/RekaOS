@@ -9,6 +9,8 @@ use serde::{Deserialize, Serialize};
 use crate::action::{Action, MAX_WORKSPACE};
 use crate::anim::Curve;
 use crate::bar::BarOptions;
+use crate::dock::DockOptions;
+use crate::frame::FrameOptions;
 use crate::keys::{is_mouse_button, Binds, KeyCombo, ModKey};
 use crate::layout::{CenterFocused, LayoutKind};
 use crate::theme::{Around, Palette, Theme, ALIAS_OF_OLD_THEME};
@@ -123,6 +125,9 @@ pub struct Config {
     pub animations: Animations,
     pub border: Border,
     pub bar: BarOptions,
+    pub dock: DockOptions,
+    /// What windows wear.
+    pub windows: FrameOptions,
     pub launcher: LauncherOptions,
     pub behavior: Behavior,
     pub rules: Vec<Rule>,
@@ -405,7 +410,7 @@ pub struct BorderColors {
 impl Default for Border {
     fn default() -> Self {
         let mut border = Self {
-            enabled: true,
+            enabled: false,
             width: 3,
             radius: None,
             angle: 45.0,
@@ -430,6 +435,14 @@ impl Border {
             return Err("border.angle: not a number".into());
         }
         Ok(())
+    }
+
+    /// What the default files said before version 4: windows have no border anymore.
+    fn forget_old_look(&mut self) {
+        let is_plain = self.active.is_none() && self.inactive.is_none() && self.radius.is_none();
+        if self.width == 3 && is_plain {
+            self.enabled = false;
+        }
     }
 
     fn forget_default_colors(&mut self, default: &Palette) {
@@ -494,6 +507,8 @@ pub struct RuleOutcome {
     pub mode: Option<RuleMode>,
     pub workspace: Option<u8>,
     pub column_width: Option<f64>,
+    /// Whether it can have our title bar.
+    pub title_bar: Option<bool>,
 }
 
 impl Config {
@@ -535,6 +550,7 @@ impl Config {
                 out.mode = rule.outcome.mode.or(out.mode);
                 out.workspace = rule.outcome.workspace.or(out.workspace);
                 out.column_width = rule.outcome.column_width.or(out.column_width);
+                out.title_bar = rule.outcome.title_bar.or(out.title_bar);
             }
         }
         out
@@ -568,7 +584,7 @@ struct RawConfig {
     startup: Vec<String>,
     #[serde(default = "yes")]
     tray_icon: bool,
-    #[serde(default)]
+    #[serde(default = "yes")]
     hide_taskbar: bool,
     #[serde(default)]
     layout: LayoutOptions,
@@ -581,6 +597,10 @@ struct RawConfig {
     border: Border,
     #[serde(default)]
     bar: BarOptions,
+    #[serde(default)]
+    dock: DockOptions,
+    #[serde(default)]
+    windows: FrameOptions,
     #[serde(default)]
     launcher: LauncherOptions,
     #[serde(default)]
@@ -600,6 +620,7 @@ struct RawRule {
     mode: Option<RuleMode>,
     workspace: Option<u8>,
     column_width: Option<f64>,
+    title_bar: Option<bool>,
 }
 
 const fn first_version() -> u32 {
@@ -655,12 +676,19 @@ impl RawConfig {
         }
         self.bar.validate()?;
         self.border.validate()?;
+        self.dock.validate()?;
         self.launcher.validate()?;
         if self.version < 3 {
             // They came with every color written down, which would hide the theme.
             let old = Theme::CatppuccinMocha.palette();
             self.bar.forget_default_colors(&old);
             self.border.forget_default_colors(&old);
+        }
+        if self.version < 4 {
+            self.bar.forget_old_look();
+            self.border.forget_old_look();
+            // The Dock takes the place of the taskbar.
+            self.hide_taskbar |= self.dock.enabled;
         }
         let theme = match self.theme.as_deref() {
             Some(OLD_THEME) if self.version < 4 => Theme::default(),
@@ -682,6 +710,8 @@ impl RawConfig {
             animations: self.animations,
             border: self.border,
             bar: self.bar,
+            dock: self.dock,
+            windows: self.windows,
             launcher: self.launcher,
             behavior: self.behavior,
             rules,
@@ -776,6 +806,7 @@ impl RawRule {
                 mode: self.mode,
                 workspace: self.workspace,
                 column_width: self.column_width,
+                title_bar: self.title_bar,
             },
         })
     }
@@ -818,6 +849,10 @@ mod tests {
         assert_eq!(file.border.angle, empty.border.angle);
         assert_eq!(file.bar, empty.bar);
         assert_eq!(file.launcher, empty.launcher);
+        assert_eq!(file.dock, empty.dock);
+        assert_eq!(file.windows, empty.windows);
+        assert_eq!(file.border.enabled, empty.border.enabled);
+        assert_eq!(file.hide_taskbar, empty.hide_taskbar);
         assert_eq!(file.behavior.focus_follows_mouse, empty.behavior.focus_follows_mouse);
         assert_eq!(file.behavior.mouse_follows_focus, empty.behavior.mouse_follows_focus);
         assert_eq!(file.behavior.hide_method, empty.behavior.hide_method);
@@ -935,8 +970,8 @@ mod tests {
             (options.gaps_inner, options.gaps_outer)
         };
         let layout = "[layout]\ngaps-inner = 10\ngaps-outer = 5\n";
-        assert_eq!(gaps(&format!("{layout}[border]\nwidth = 4")), (18, 9));
-        assert_eq!(gaps(&format!("{layout}[border]\nwidth = 0")), (10, 5));
+        assert_eq!(gaps(&format!("{layout}[border]\nenabled = true\nwidth = 4")), (18, 9));
+        assert_eq!(gaps(&format!("{layout}[border]\nenabled = true\nwidth = 0")), (10, 5));
         assert_eq!(gaps(&format!("{layout}[border]\nenabled = false")), (10, 5));
     }
 
@@ -986,6 +1021,32 @@ mod tests {
         }
         assert!(DEFAULT_TOML.contains(&format!("\nversion = {VERSION}\n")));
         assert!(NEW_BINDS.iter().all(|(version, _)| *version <= VERSION));
+    }
+
+    #[test]
+    fn older_files_get_the_new_look() {
+        let new = Config::default();
+        let old = Config::parse(include_str!("../../reka/tests/data/config-v0.3.0.toml")).unwrap();
+        assert_eq!((old.theme_name, &old.bar, &old.dock), (new.theme_name, &new.bar, &new.dock));
+        assert_eq!((old.border.enabled, old.hide_taskbar), (false, true));
+        // So do those that say nothing.
+        assert_eq!(Config::parse("").unwrap().bar, new.bar);
+
+        // What was chosen stays, and nothing is there twice.
+        let old = "[bar]\nheight = 40\nleft = ['clock']\ncenter = ['music']\n\
+                   right = ['cpu', 'memory', 'network', 'volume', 'battery', 'clock', 'power']";
+        assert!(Config::parse(old).is_err());
+        let old = old.replace("['clock']", "['window']");
+        let bar = Config::parse(&old).unwrap().bar;
+        assert_eq!((bar.height, &bar.left[..]), (40, &[crate::bar::Module::Window][..]));
+        assert!(bar.center.is_empty() && bar.right == new.bar.right);
+        let border = |text: &str| Config::parse(&format!("[border]\n{text}")).unwrap().border;
+        assert!(!border("enabled = true\nwidth = 3").enabled);
+        assert!(border("enabled = true\nwidth = 5").enabled);
+        assert!(border("enabled = true\nactive = '#ff0000'").enabled);
+        let recent = Config::parse("version = 4\n[border]\nenabled = true\nwidth = 3").unwrap();
+        assert!(recent.border.enabled);
+        assert!(!Config::parse("version = 4\nhide-taskbar = false").unwrap().hide_taskbar);
     }
 
     #[test]
@@ -1053,6 +1114,8 @@ mod tests {
             ("[bar.custom.a]\ncommand = 'x'\ninterval = 0", "bar.custom.a.interval"),
             ("[bar.custom.a]\ncommand = 'x'\nclick = 'x'", "bar.custom.a.click"),
             ("[bar]\ndisk = 'C'", "bar.disk"),
+            ("[dock]\nsize = 5", "dock.size"),
+            ("[dock]\nsize = 60\nmagnified-size = 50", "dock.magnified-size"),
             ("[bar]\nleft = ['weather']", "weather"),
             ("[bar]\nbackground = '#11223'", "#11223"),
             ("[bar]\nbackground = '#1122334'", "#1122334"),

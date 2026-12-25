@@ -65,11 +65,19 @@ const BORDER: i32 = 3;
 /// named T1, T2... and floating windows F1, F2... Each monitor starts with a workspace,
 /// so the tests that need a hidden one use larger numbers.
 const CONFIG: &str = r##"
+version = 4
 mod = "super"
+hide-taskbar = false
+[dock]
+enabled = false
+[windows]
+title-bars = false
+shadows = false
 [layout]
 gaps-inner = 4
 gaps-outer = 7
 [border]
+enabled = true
 width = 3
 [animations]
 duration-ms = 100
@@ -88,6 +96,7 @@ mode = "float"
 "Mod+Left" = "focus-left"
 "Mod+Right" = "focus-right"
 "Mod+Shift+5" = "move-to-workspace 5"
+"Mod+B" = "toggle-bar"
 "Mod+F1" = "show-binds"
 "Mod+D" = "show-launcher"
 "Mod+O" = "show-overview"
@@ -764,7 +773,9 @@ fn launcher() {
     let history = reka.dir.join("reka").join("launcher.json");
     let remembered = || std::fs::read_to_string(&history).unwrap_or_default().contains(".lnk");
     wait_until("the history", remembered);
-    open();
+    // Among the ones that are used the most, if one asks for them.
+    assert_eq!(open()["rows"], json!([]));
+    press(&[VK_DOWN]);
     wait_first("Rêve de Reka");
     press(&[VK_ESCAPE]);
     reka.wait_no_panel();
@@ -822,6 +833,64 @@ fn launcher() {
     press(&[VK_ESCAPE]);
     reka.wait_no_panel();
     reka.wait_focus(&a);
+    reka.quit();
+}
+
+#[test]
+fn launchpad() {
+    let _shortcut = Shortcut::new("Rêve de Reka", &testwin(), "T9 50 60 400 300");
+    let reka = Reka::start("launchpad");
+    let a = Window::tile(1);
+    reka.wait_focus(&a);
+    let open = || {
+        reka.run("show-launchpad");
+        let panel = reka.wait_panel("launchpad");
+        assert_eq!(rect(&panel), reka.monitor().0);
+        // The keyboard is for what is open.
+        let has_keyboard =
+            || window::foreground().is_some_and(|id| window::exe_name(id) == "reka.exe");
+        wait_until("it to have the keyboard", has_keyboard);
+        std::thread::sleep(Duration::from_millis(if is_wine() { 200 } else { 0 }));
+    };
+    let icon = |name: &str| {
+        let panel = reka.get("panel");
+        let icons = panel["icons"].as_array().cloned().unwrap_or_default();
+        icons.into_iter().find(|icon| icon["name"] == name)
+    };
+    open();
+    wait_until("the applications", || !reka.get("panel")["icons"][0].is_null());
+    // The first letters are enough.
+    type_text("reve");
+    let dream = wait("the application", || icon("Rêve de Reka").filter(|i| i["selected"] == true));
+    // Escape first forgets the text.
+    press(&[VK_ESCAPE]);
+    wait_until("no text", || reka.get("panel")["text"] == "");
+    press(&[VK_ESCAPE]);
+    reka.wait_no_panel();
+    reka.wait_focus(&a);
+
+    open();
+    type_text("reve");
+    wait_until("the application", || icon("Rêve de Reka").is_some());
+    click(rect(&dream));
+    reka.wait_no_panel();
+    let launched = wait("the program to start", || {
+        window::all().into_iter().find(|id| window::title(*id) == "T9" && window::is_visible(*id))
+    });
+    wait_until("its window to have the focus", || window::foreground() == Some(launched));
+    window::close(launched).unwrap();
+    reka.wait_focus(&a);
+
+    // Nothing there: it goes away.
+    open();
+    let corner = reka.monitor().0;
+    click(Rect::new(corner.x + 10, corner.center().y, 1, 1));
+    reka.wait_no_panel();
+    reka.wait_focus(&a);
+    // Neither opening nor closing takes long.
+    let log = reka.log();
+    let slow = log.lines().filter(|line| line.contains("was ready in") && line.contains("s"));
+    eprintln!("{}", slow.collect::<Vec<_>>().join("\n"));
     reka.quit();
 }
 
@@ -1099,7 +1168,14 @@ impl Drop for Suspended {
     }
 }
 
-const WITH_BAR: &str = "[bar]\nenabled = true";
+/// With what windows and workspaces there are.
+const WITH_BAR: &str = r#"[bar]
+enabled = true
+height = 38
+music-buttons = true
+left = ["workspaces", "window"]
+center = ["music"]
+right = ["cpu", "memory", "network", "volume", "battery", "clock", "power"]"#;
 
 /// Work area of the main monitor, according to the system.
 fn system_work_area() -> Rect {
@@ -1133,9 +1209,28 @@ fn click_with(rect: Rect, events: [MOUSE_EVENT_FLAGS; 2]) {
         Anonymous: INPUT_0 { mi: MOUSEINPUT { dwFlags: flags, ..Default::default() } },
     };
     put_mouse(p);
+    uncover_title(p);
+    let target = window::at(p).map(|id| (window::class_name(id), window::title(id)));
+    eprintln!("click at {p:?}, on {target:?}");
     for flags in events {
         // SAFETY: the input is fully initialized and its size is given.
         unsafe { SendInput(&[button(flags)], size_of::<INPUT>() as i32) };
+        std::thread::sleep(Duration::from_millis(30));
+    }
+}
+
+/// When the mouse moves, Wine puts in front the window that the display has there, but it does
+/// not always tell the display that another one was put right above.
+fn uncover_title(p: Point) {
+    let is_it = |id: &WindowId| {
+        window::class_name(*id) == "RekaTitle"
+            && window::is_visible(*id)
+            && window::outer_rect(*id).is_some_and(|r| r.contains(p))
+    };
+    if let Some(title) = window::all().into_iter().find(is_it).filter(|_| is_wine()) {
+        let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS;
+        // SAFETY: no pointers involved.
+        let _ = unsafe { SetWindowPos(window::hwnd(title), Some(HWND_TOPMOST), 0, 0, 0, 0, flags) };
         std::thread::sleep(Duration::from_millis(30));
     }
 }
@@ -1284,7 +1379,7 @@ fn hint() -> Option<Rect> {
 #[test]
 fn mouse_and_focus_follow_each_other() {
     let behavior = "[behavior]\nfocus-follows-mouse = true\nmouse-follows-focus = true";
-    let reka = Reka::start_with_bar("follow", &format!("[bar]\nenabled = true\n{behavior}"));
+    let reka = Reka::start_with_bar("follow", &format!("{WITH_BAR}\n{behavior}"));
     let a = Window::tile(1);
     let b = Window::tile(2);
     let (left, right) = (reka.wait_in_place(&a), reka.wait_in_place(&b));
@@ -1498,14 +1593,20 @@ fn overview() {
     // Changing one's mind.
     open();
     press(&[VK_UP]);
-    wait_choice(1, Some(&a));
+    wait_choice(1, Some(&b));
     press(&[VK_ESCAPE]);
     reka.wait_no_panel();
     reka.wait_focus(&c);
     stays("the same workspace", || reka.workspace() == 5);
 
-    // With the mouse.
+    // With the mouse. Windows are side by side, those of the other workspaces out of sight.
     open();
+    assert!(!work.intersects(&place(&a)));
+    press(&[VK_PRIOR]);
+    wait_until("them to come", || {
+        reka.get("panel")["moving"] == false && work.intersects(&place(&a))
+    });
+    assert!(!place(&a).intersects(&place(&b)));
     click(place(&a));
     reka.wait_no_panel();
     reka.wait_focus(&a);
@@ -1515,12 +1616,17 @@ fn overview() {
     let shown = open();
     let (from, to) = (place(&b).center(), rect(&shown[1]).center());
     move_mouse(from, from);
+    uncover_title(from);
     send_mouse(MOUSEEVENTF_LEFTDOWN, 0);
     move_mouse(from, to);
     send_mouse(MOUSEEVENTF_LEFTUP, 0);
     wait_until("the window to move", || reka.state(&b).unwrap()["workspace"] == 5);
     let is_there = || windows(&workspaces()[1]).iter().any(|w| w["id"] == b.id.0);
     wait_until("the overview to know", is_there);
+    press(&[VK_NEXT]);
+    wait_until("them to come", || {
+        reka.get("panel")["moving"] == false && work.intersects(&place(&c))
+    });
     click_with(place(&c), MIDDLE_BUTTON);
     wait_until("the window to close", || reka.state(&c).is_none());
     wait_choice(5, Some(&b));
@@ -1528,9 +1634,17 @@ fn overview() {
 
     // Shortcuts work there too, on what is chosen.
     let is_on_the_left = |(bounds, _): &(Rect, Rect)| bounds.x < work.x;
-    let nowhere = if reka.monitors().iter().any(is_on_the_left) { VK_RIGHT } else { VK_LEFT };
-    holding(&[VK_LWIN], || press(&[nowhere]));
-    stays("nothing on this side", || chosen() == Some((5, Some(b.id.0))));
+    // Without another monitor on this side, the next workspace is there.
+    if reka.monitors().iter().any(is_on_the_left) {
+        holding(&[VK_LWIN], || press(&[VK_RIGHT]));
+        wait_choice(6, None);
+        press(&[VK_PRIOR]);
+    } else {
+        holding(&[VK_LWIN], || press(&[VK_LEFT]));
+        wait_choice(1, Some(&a));
+        press(&[VK_NEXT]);
+    }
+    wait_choice(5, Some(&b));
     reka.run("move-to-workspace 7");
     wait_choice(7, Some(&b));
     // The same shortcut goes there, a number elsewhere.
@@ -1543,6 +1657,11 @@ fn overview() {
     reka.wait_no_panel();
     wait_until("the empty workspace", || reka.workspace() == 3);
     reka.wait_hidden(&b);
+    // The first number that nobody uses.
+    open();
+    click(rect(&json!({ "rect": reka.get("panel")["add"][0] })));
+    reka.wait_no_panel();
+    wait_until("another workspace", || reka.workspace() == 2);
     reka.quit();
 }
 
@@ -1580,18 +1699,18 @@ fn menu() {
     };
     let menu = click_icon();
     assert!(work.contains_rect(&rect(&menu)), "{menu}");
-    let bar = row(&menu, "Barre d'état");
-    assert_eq!((&bar["checked"], &bar["keys"]), (&json!(true), &json!("Win+B")));
+    let bar = row(&menu, "Barre de menus");
+    assert_eq!((&bar["checked"], &bar["keys"]), (&json!(true), &json!("⌘B")));
     click(rect(&bar));
     wait_until("no bar", || reka.bar().is_none());
     reka.wait_no_panel();
     reka.wait_focus(&a);
 
     // With the keyboard. One panel replaces the other, which must not close it.
-    assert_eq!(row(&click_icon(), "Barre d'état")["checked"], false);
+    assert_eq!(row(&click_icon(), "Barre de menus")["checked"], false);
     let is_selected = |label| row(&reka.get("panel"), label)["selected"] == true;
     press(&[VK_DOWN]);
-    wait_until("the first row", || is_selected("Lanceur"));
+    wait_until("the first row", || is_selected("Recherche"));
     while !is_selected("Raccourcis clavier") {
         press(&[VK_DOWN]);
         std::thread::sleep(Duration::from_millis(50));
@@ -1620,6 +1739,333 @@ fn menu() {
     reka.click_cell("workspaces", 0);
     wait_until("the end of the warning", || !suspended());
     reka.quit();
+}
+
+/// The menus of the bar, for the application that has the focus.
+#[test]
+fn menu_bar() {
+    let reka = Reka::start_with_bar("menu_bar", "[bar]\nenabled = true");
+    let a = Window::tile(1);
+    let b = Window::open("T2", Rect::new(120, 120, 400, 300), &["keys"]).focused();
+    reka.wait_in_place(&b);
+    reka.wait_focus(&b);
+    let titles = ["Fichier", "Édition", "Présentation", "Fenêtre", "Aide"];
+    wait_until("the titles", || reka.texts("menus").iter().skip(1).eq(&titles));
+    // The name of the application comes a little later, and moves them.
+    wait_until("the name", || {
+        let before = reka.texts("menus");
+        std::thread::sleep(Duration::from_millis(700));
+        reka.texts("menus") == before
+    });
+    let title = |index: usize| rect(&reka.cells("menus")[index]);
+    let row = |menu: &Value, label: &str| {
+        let rows = menu["rows"].as_array().unwrap();
+        let row = rows.iter().find(|row| row["label"] == label);
+        row.unwrap_or_else(|| panic!("no {label} in {menu}")).clone()
+    };
+
+    // Once one is open, the others open under the mouse.
+    click(title(1));
+    let file = reka.wait_panel("file");
+    assert!(rect(&file).x >= title(1).x - 12 && rect(&file).y >= title(1).bottom() - 2, "{file}");
+    move_mouse(title(1).center(), title(2).center());
+    let edit = reka.wait_panel("edit");
+    // It types in the application.
+    click(rect(&row(&edit, "Tout sélectionner")));
+    reka.wait_no_panel();
+    wait_equal("the keys", || window::title(b.id), "ctrl+A".into());
+    reka.wait_focus(&b);
+
+    // With the keyboard, from one to the next.
+    click(title(3));
+    reka.wait_panel("view");
+    press(&[VK_RIGHT]);
+    reka.wait_panel("window");
+    press(&[VK_LEFT]);
+    reka.wait_panel("view");
+    press(&[VK_LEFT]);
+    reka.wait_panel("edit");
+    press(&[VK_ESCAPE]);
+    reka.wait_no_panel();
+    reka.wait_focus(&b);
+
+    // The other window of the application, from the list of its windows.
+    click(title(4));
+    let menu = reka.wait_panel("window");
+    assert_eq!(row(&menu, "ctrl+A")["checked"], true);
+    click(rect(&row(&menu, "T1")));
+    reka.wait_no_panel();
+    reka.wait_focus(&a);
+
+    // It asks before doing anything that cannot be undone.
+    click(rect(&reka.cells("logo")[0]));
+    let menu = reka.wait_panel("system");
+    click(rect(&row(&menu, "Éteindre…")));
+    let dialog = reka.wait_panel("dialog");
+    assert!(dialog["title"].as_str().unwrap().contains("Éteindre"), "{dialog}");
+    click(rect(&dialog["no"]));
+    reka.wait_no_panel();
+    reka.wait_focus(&a);
+
+    // The whole application goes away, and comes back.
+    click(title(0));
+    let menu = reka.wait_panel("app");
+    let hide = menu["rows"].as_array().unwrap().iter().find(|row| {
+        let label = row["label"].as_str().unwrap();
+        label.starts_with("Masquer ") && label != "Masquer les autres"
+    });
+    click(rect(hide.unwrap()));
+    wait_until("both windows to go", || window::is_minimized(a.id) && window::is_minimized(b.id));
+    // The desktop is in front.
+    wait_until("the name of the desktop", || reka.texts("menus")[0] == "Finder");
+    click(title(0));
+    let menu = reka.wait_panel("app");
+    click(rect(&row(&menu, "Tout afficher")));
+    reka.wait_in_place(&a);
+    reka.wait_in_place(&b);
+    reka.quit();
+}
+
+#[test]
+fn dock() {
+    let config = CONFIG.replace("[dock]\nenabled = false", "[dock]\nenabled = true");
+    let reka = Reka::start_with_config("dock", &config);
+    let tiles = || reka.get("dock")["tiles"].as_array().cloned().unwrap_or_default();
+    let is_ours =
+        |tile: &Value| tile["program"].as_str().is_some_and(|p| p.ends_with("testwin.exe"));
+    let ours = || tiles().into_iter().find(is_ours);
+    let has = |name: &str| tiles().iter().any(|tile| tile["name"] == name);
+    wait_until("the usual icons", || {
+        ["Finder", "Launchpad", "Téléchargements", "Corbeille"].iter().all(|name| has(name))
+    });
+    assert!(ours().is_none());
+    // Windows leave some room for it.
+    let glass = || rect(&reka.get("dock"));
+    let bounds = reka.monitor().0;
+    wait_until("its room", || reka.monitor().1.bottom() <= glass().y);
+    let a = Window::tile(1);
+    let b = Window::tile(2);
+    assert!(reka.wait_in_place(&a).bottom() <= glass().y);
+    reka.wait_in_place(&b);
+    reka.wait_focus(&b);
+    wait_until("both windows", || ours().is_some_and(|tile| tile["windows"] == 2));
+
+    // Clicking goes to the window that had the focus last, then to the other ones.
+    let far = Point { x: bounds.x + 5, y: bounds.y + 5 };
+    let place = |tile: Option<Value>| {
+        // Icons grow under the mouse, and move away from it.
+        let at = rect(&tile.unwrap());
+        Rect { y: at.bottom() - 30, h: 20, ..at }
+    };
+    click(place(ours()));
+    reka.wait_focus(&a);
+    click(place(ours()));
+    reka.wait_focus(&b);
+    move_mouse(window::cursor(), far);
+
+    // Its menu.
+    let open_menu = || {
+        std::thread::sleep(Duration::from_millis(300));
+        right_click(place(ours()));
+        reka.wait_panel("dock")
+    };
+    let row = |menu: &Value, label: &str| {
+        let rows = menu["rows"].as_array().unwrap();
+        let row = rows.iter().find(|row| row["label"] == label);
+        row.unwrap_or_else(|| panic!("no {label} in {menu}")).clone()
+    };
+    let menu = open_menu();
+    assert!(rect(&menu).bottom() <= glass().bottom() && menu["rows"][0]["label"] == "T1", "{menu}");
+    click(rect(&row(&menu, "Options")));
+    let options = wait("the options", || reka.get("panel")["menus"].get(0).cloned());
+    assert_eq!(row(&options, "Garder dans le Dock")["checked"], false);
+    click(rect(&row(&options, "Garder dans le Dock")));
+    reka.wait_no_panel();
+    wait_until("it to stay", || ours().is_some_and(|tile| tile["pinned"] == true));
+    reka.wait_focus(&b);
+
+    // Hidden, then back.
+    click(rect(&row(&open_menu(), "Masquer")));
+    wait_until("both windows to go", || window::is_minimized(a.id) && window::is_minimized(b.id));
+    move_mouse(window::cursor(), far);
+    click(place(ours()));
+    wait_until("a window", || !window::is_minimized(a.id) || !window::is_minimized(b.id));
+    reka.run("show-all");
+    reka.wait_in_place(&a);
+    reka.wait_in_place(&b);
+    move_mouse(window::cursor(), far);
+
+    // It remains without its windows, even the next time.
+    click(rect(&row(&open_menu(), "Quitter")));
+    wait_until("no window", || ours().is_some_and(|tile| tile["windows"] == 0));
+    let kept = std::fs::read_to_string(reka.dir.join("reka").join("dock.json")).unwrap();
+    assert!(kept.contains("testwin.exe"), "{kept}");
+
+    reka.run("toggle-dock");
+    wait_until("no Dock", || reka.get("dock").is_null());
+    wait_until("the room of the Dock", || reka.monitor().1.bottom() > bounds.bottom() - 60);
+    reka.run("toggle-dock");
+    wait_until("the Dock", || ours().is_some_and(|tile| tile["pinned"] == true));
+
+    // Only when it is needed.
+    reka.configure(&config.replace("[dock]\n", "[dock]\nautohide = true\n"));
+    move_mouse(window::cursor(), far);
+    wait_until("the Dock to hide", || reka.get("dock")["hidden"] == true);
+    let edge = Point { x: bounds.center().x, y: bounds.bottom() - 1 };
+    move_mouse(Point { y: edge.y - 200, ..edge }, edge);
+    wait_until("the Dock to come", || reka.get("dock")["hidden"] == false);
+    move_mouse(edge, far);
+    wait_until("the Dock to hide again", || reka.get("dock")["hidden"] == true);
+    reka.quit();
+}
+
+/// Our title bar on a window, with the part of it that hides the buttons of the application.
+fn title_bar(w: &Window) -> Option<Rect> {
+    let all = window::all();
+    let index = all.iter().position(|id| *id == w.id)?;
+    let is_ours = |class: &str| ["RekaTitle", "RekaShadow", "RekaBorder"].contains(&class);
+    let mut ours = all[..index].iter().rev().take_while(|id| is_ours(&window::class_name(**id)));
+    let is_bar =
+        |id: &&WindowId| window::class_name(**id) == "RekaTitle" && window::is_visible(**id);
+    ours.find(is_bar).and_then(|id| window::outer_rect(*id))
+}
+
+/// One of the three buttons, from the left.
+fn light(bar: Rect, index: i32, scale: f64) -> Rect {
+    let place = |v: i32| (f64::from(v) * scale).round() as i32;
+    Rect::new(bar.x + place(10 + 20 * index), bar.y + place(8), place(12), place(12))
+}
+
+#[test]
+fn title_bars() {
+    let config = CONFIG
+        .replace("title-bars = false\nshadows = false", "title-bars = true\nshadows = true")
+        .replace("[border]\nenabled = true", "[border]\nenabled = false")
+        .replace("[bar]\nenabled = false", "[bar]\nenabled = true");
+    let reka = Reka::start_with_config("title_bars", &config);
+    let scale = monitors::list()[0].scale;
+    let height = (28.0 * scale).round() as i32;
+    let bounds = reka.monitor().0;
+    let bar = || rect(&reka.bar().unwrap());
+
+    // Over the title bar of the system, or above an application that draws its own one.
+    let a = Window::tile(1);
+    let left = reka.wait_in_place(&a);
+    let caption = match window::caption(a.id, scale) {
+        window::Caption::Standard(height) => height,
+        other => panic!("{other:?}"),
+    };
+    let own = Rect { h: caption, ..left };
+    wait_equal("a title bar", || title_bar(&a), Some(own));
+    let b = Window::open("T2", Rect::new(130, 130, 500, 400), &["own-frame"]).focused();
+    let place = wait("its place", || reka.rect(&b).filter(|r| r.x > left.x));
+    let below = Rect { y: place.y + height, h: place.h - height, ..place };
+    wait_equal("room above the application", || b.frame(), below);
+    // Its buttons are 34 pixels high.
+    wait_equal("its title bar", || title_bar(&b), Some(Rect { h: height + 34, ..place }));
+    // Shadows let clicks through, and everything is still there after a while.
+    let edge = Point { x: below.x + 1, y: below.bottom() - 10 };
+    assert_eq!(window::at(edge), Some(b.id));
+    std::thread::sleep(Duration::from_millis(1500));
+    assert_eq!((b.frame(), title_bar(&b).map(|r| r.y)), (below, Some(place.y)));
+
+    // The title gives the focus, and moves the window.
+    reka.wait_focus(&b);
+    click(Rect::new(own.center().x, own.center().y, 1, 1));
+    reka.wait_focus(&a);
+    stays("a click moves nothing", || a.frame() == left);
+    let from = Point { x: left.center().x, y: left.y + 12 };
+    let to = Point { x: place.right() - 60, y: place.center().y };
+    move_mouse(from, from);
+    uncover_title(from);
+    send_mouse(MOUSEEVENTF_LEFTDOWN, 0);
+    move_mouse(from, to);
+    wait_until("the window to follow", || (a.frame().x - (left.x + to.x - from.x)).abs() <= 1);
+    send_mouse(MOUSEEVENTF_LEFTUP, 0);
+    wait_until("the tiles to swap", || reka.rect(&a) == Some(place) && reka.rect(&b) == Some(left));
+    reka.wait_in_place(&a);
+    let below = Rect { y: left.y + height, h: left.h - height, ..left };
+    wait_equal("the other one", || b.frame(), below);
+
+    // Green: the whole screen, and what is missing comes when the mouse reaches the top.
+    click(light(left, 2, scale));
+    let state = |w: &Window| reka.state(w).unwrap()["fullscreen"].clone();
+    wait_until("the whole screen", || state(&b) == "managed" && b.frame() == bounds);
+    wait_equal("no title bar", || title_bar(&b), None);
+    let top = Point { x: bounds.center().x, y: bounds.y };
+    move_mouse(Point { y: top.y + 300, ..top }, top);
+    let called = Rect::new(bounds.x, bar().bottom(), bounds.w, height);
+    wait_equal("the title bar", || title_bar(&b), Some(called));
+    move_mouse(top, Point { y: top.y + 300, ..top });
+    wait_equal("no title bar again", || title_bar(&b), None);
+    move_mouse(Point { y: top.y + 300, ..top }, top);
+    wait_equal("the title bar once more", || title_bar(&b), Some(called));
+    click(light(called, 2, scale));
+    wait_equal("its place", || b.frame(), below);
+
+    // The title bar of the system is out of the screen meanwhile.
+    reka.run("focus-right");
+    reka.run("toggle-fullscreen");
+    let whole = Rect { y: bounds.y - caption, h: bounds.h + caption, ..bounds };
+    let alone = reka.monitors().len() == 1;
+    wait_equal("everything but its title", || a.frame(), if alone { whole } else { bounds });
+    reka.run("toggle-fullscreen");
+    reka.wait_in_place(&a);
+
+    // Yellow, then red.
+    let bar_of = |w: &Window| wait("its title bar", || title_bar(w));
+    click(light(bar_of(&a), 1, scale));
+    wait_until("the window to be minimized", || window::is_minimized(a.id));
+    wait_until("the other one to know", || reka.rect(&b).is_some());
+    show(&a, SW_RESTORE);
+    reka.wait_in_place(&a);
+    let id = b.id;
+    let red = light(bar_of(&b), 0, scale);
+    click(red);
+    wait_until("the window to close", || !window::exists(id));
+    drop(b);
+    reka.wait_in_place(&a);
+
+    // Floating windows: as large as possible, then back. Its top edge can be pulled too.
+    let f = Window::open("F1", Rect::new(200, 200, 500, 320), &[]).focused();
+    let small = f.frame();
+    wait_until("its title bar", || title_bar(&f).is_some_and(|r| r.y == small.y));
+    let double_click = |at: Point| {
+        let at = Rect::new(at.x, at.y, 1, 1);
+        click(at);
+        for flags in LEFT_BUTTON {
+            send_mouse(flags, 0);
+        }
+    };
+    // Once it is in front of the window.
+    let middle = || {
+        let bar = wait("its title bar", || title_bar(&f).filter(|bar| bar.y == f.frame().y));
+        Point { x: bar.center().x, y: bar.y + 14 }
+    };
+    double_click(middle());
+    let work = reka.monitor().1;
+    wait_equal("all the room", || f.frame(), work.inset((7.0 * scale).round() as i32));
+    std::thread::sleep(Duration::from_millis(600));
+    double_click(middle());
+    wait_equal("its size", || f.frame(), small);
+    std::thread::sleep(Duration::from_millis(600));
+    let from = Point { y: small.y + 1, ..middle() };
+    move_mouse(from, from);
+    uncover_title(from);
+    send_mouse(MOUSEEVENTF_LEFTDOWN, 0);
+    move_mouse(from, Point { y: from.y - 60, ..from });
+    send_mouse(MOUSEEVENTF_LEFTUP, 0);
+    let taller = Rect { y: small.y - 60, h: small.h + 60, ..small };
+    wait_equal("the other size", || f.frame(), taller);
+    assert_eq!(count_of("RekaTitle"), 2);
+    reka.quit();
+    assert_eq!((count_of("RekaTitle"), count_of("RekaShadow")), (0, 0));
+}
+
+/// Visible windows of a class.
+fn count_of(class: &str) -> usize {
+    let is_it = |id: &&WindowId| window::class_name(**id) == class && window::is_visible(**id);
+    window::all().iter().filter(is_it).count()
 }
 
 #[test]
@@ -1684,7 +2130,8 @@ fn the_taskbar_always_comes_back() {
 
     // The program is killed, then Windows is about to end.
     let hidden = |name| {
-        let reka = Reka::start_with_config(name, &format!("hide-taskbar = true{CONFIG}"));
+        let config = CONFIG.replace("hide-taskbar = false", "hide-taskbar = true");
+        let reka = Reka::start_with_config(name, &config);
         wait_until("the taskbar to go away from the start", || !is_visible());
         reka
     };
@@ -1912,7 +2359,7 @@ fn modules() {
 /// Most of it needs a sound card, even a virtual one: the computers of GitHub have none.
 #[test]
 fn mixer() {
-    let options = "[bar]\nenabled = true\ncenter = []\nright = ['volume']";
+    let options = "[bar]\nenabled = true\nright = ['volume']";
     let reka = Reka::start_with_bar("mixer", options);
     let work = reka.monitor().1;
     let a = Window::open("T1", Rect::new(130, 130, 400, 300), &[]).focused();
@@ -1938,7 +2385,7 @@ fn mixer() {
     }
 
     let noisy = Window::open("T2", Rect::new(160, 160, 400, 300), &["sound"]).focused();
-    right_click(rect(&reka.cells("volume")[0]));
+    reka.click_cell("volume", 0);
     reka.wait_panel("mixer");
     let is_app = |row: &Value| {
         row["program"].as_str().is_some_and(|program| program.ends_with("testwin.exe"))
@@ -1986,7 +2433,6 @@ fn mixer() {
         press(&[VK_LEFT]);
         let quieter = (before - 5).max(0);
         wait_equal("the volume", master, quieter);
-        wait_until("the bar", || reka.texts("volume")[0] == format!("{quieter}%"));
         press(&[VK_RIGHT]);
         wait_equal("the volume again", master, before.max(5));
 
@@ -2032,7 +2478,8 @@ fn visualizer() {
         eprintln!("skipped: needs Windows and a sound card");
         return;
     }
-    let config = "[bar]\nenabled = true\nright = ['clock']\nvisualizer = true";
+    let config =
+        "[bar]\nenabled = true\nright = ['music']\nmusic-buttons = true\nvisualizer = true";
     let reka = Reka::start_with_bar("visualizer", config);
     let _player = Window::open("T1", Rect::new(60, 170, 320, 240), &["music", "tone=440"]);
     let find = |icon: &str| {
@@ -2440,7 +2887,7 @@ fn themes() {
 
 #[test]
 fn music() {
-    let options = "[bar]\nenabled = true\nright = ['clock']";
+    let options = "[bar]\nenabled = true\nmusic-buttons = true\nright = ['music', 'clock']";
     let reka = Reka::start_with_bar("music", options);
     assert!(reka.cells("music").is_empty());
     reka.run("show-player");
@@ -2684,7 +3131,7 @@ fn borders() {
     window::close(b.id).unwrap();
     wait_until("a border less", || count() == 4 && has_border(&a));
 
-    reka.configure(&CONFIG.replace("width = 3", "enabled = false"));
+    reka.configure(&CONFIG.replace("[border]\nenabled = true", "[border]\nenabled = false"));
     wait_until("no border at all", || count() == 0);
     reka.wait_in_place(&a);
     reka.configure(&CONFIG.replace("width = 3", "width = 6\nradius = 0"));

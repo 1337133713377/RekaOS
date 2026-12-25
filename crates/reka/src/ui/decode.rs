@@ -22,6 +22,11 @@ fn factory() -> Result<IWICImagingFactory> {
 
 /// Reads a picture, made smaller if one of its sides is longer than `longest`.
 pub fn decode(file: &[u8], longest: u32) -> Result<Image> {
+    decode_with_size(file, longest).map(|(image, _)| image)
+}
+
+/// The same, with the size of the whole picture.
+pub fn decode_with_size(file: &[u8], longest: u32) -> Result<(Image, Size)> {
     // SAFETY: `file` outlives the stream that reads it.
     unsafe {
         let factory = factory()?;
@@ -32,7 +37,10 @@ pub fn decode(file: &[u8], longest: u32) -> Result<Image> {
             std::ptr::null(),
             WICDecodeMetadataCacheOnDemand,
         )?;
-        read(&factory, &decoder.GetFrame(0)?.into(), longest)
+        let frame = decoder.GetFrame(0)?.into();
+        let (mut w, mut h) = (0, 0);
+        IWICBitmapSource::GetSize(&frame, &mut w, &mut h)?;
+        Ok((read(&factory, &frame, longest)?, Size { w: w as i32, h: h as i32 }))
     }
 }
 
@@ -108,7 +116,8 @@ mod tests {
         let png = crate::ui::tray::largest_picture();
         let whole = decode(png, 1000).unwrap();
         assert_eq!(whole.size(), Size { w: 256, h: 256 });
-        let small = decode(png, 64).unwrap();
+        let (small, size) = decode_with_size(png, 64).unwrap();
+        assert_eq!(size, whole.size());
         assert_eq!(small.size(), Size { w: 64, h: 64 });
         // Rounded corners, and tiles in vivid colors.
         assert_eq!(small.pixels()[..4], [0; 4]);

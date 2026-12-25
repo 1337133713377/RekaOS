@@ -96,7 +96,10 @@ unsafe extern "system" fn on_event(
         return;
     }
     let event = match event {
-        EVENT_SYSTEM_FOREGROUND => WindowEvent::Foreground,
+        EVENT_SYSTEM_FOREGROUND => {
+            borders::restack();
+            WindowEvent::Foreground
+        }
         EVENT_SYSTEM_MOVESIZESTART => WindowEvent::DragStart,
         EVENT_SYSTEM_MOVESIZEEND => WindowEvent::DragEnd,
         EVENT_SYSTEM_MINIMIZESTART => WindowEvent::Minimized,

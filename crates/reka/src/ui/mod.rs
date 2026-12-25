@@ -13,20 +13,26 @@ pub mod canvas;
 pub mod catalog;
 pub mod commands;
 pub mod decode;
+pub mod dialog;
+pub mod dock;
+pub mod kit;
 pub mod launcher;
+pub mod launchpad;
 pub mod letters;
 pub mod media;
 pub mod menu;
-pub mod menus;
 pub mod mixer;
 pub mod overview;
 pub mod pane;
 pub mod panel;
 pub mod player;
+pub mod reservation;
 pub mod sheet;
+pub mod signs;
 pub mod status;
 pub mod themes;
 pub mod thumbnail;
+pub mod titlebar;
 pub mod tray;
 pub mod visualizer;
 
@@ -38,12 +44,18 @@ use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
-use reka_core::bar::{content, Command, Icon, Module, Screen, Status};
+use reka_core::apps::{guessed_name, known_name, Running};
+use reka_core::bar::{content, Command, Errand, Icon, Module, Screen, Status};
+use reka_core::dock::{Tile, DOWNLOADS, FULL_TRASH, TRASH};
+use reka_core::geometry::gap_sq;
 use reka_core::keys::Mods;
+use reka_core::layout::LayoutKind;
+use reka_core::menus::{self, Context, Front, MenuKind, State};
 use reka_core::mixer::Mixer;
 use reka_core::overview::{Choice, Stage};
 use reka_core::spectrum::{Levels, BARS};
 use reka_core::theme::Around;
+use reka_core::wallpaper::Backing;
 use reka_core::{Action, Config, MonitorInfo, Point, Rect, WindowId};
 use serde_json::{json, Value};
 use windows::core::{w, Error, Result};
@@ -65,30 +77,68 @@ use self::calendar::Calendar;
 use self::canvas::Canvas;
 use self::catalog::Catalog;
 use self::commands::Commands;
+use self::dialog::{Dialog, Question};
+use self::dock::Dock;
 use self::launcher::Launcher;
+use self::launchpad::Launchpad;
 use self::media::Playing;
-use self::menu::Menu;
+use self::menu::{From, Menu};
 use self::mixer::MixerPanel;
 use self::overview::Overview;
 use self::panel::Panel;
 use self::player::Player;
-use self::sheet::Sheet;
+use self::sheet::{character, Sheet};
 use self::themes::Themes;
 use self::tray::Tray;
 use crate::keyboard::VK_NOTHING;
 use crate::taskbar::{self, Taskbar};
-use crate::{keyboard, launch, monitors, power, send, session, window, Event};
+use crate::{autostart, keyboard, launch, monitors, power, send, session, window, Event};
 
-/// One monitor, for [`publish`].
-#[derive(Clone, Debug, PartialEq)]
+/// What there is on the screens, for [`publish`].
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Desk {
+    pub places: Vec<Place>,
+    /// Every application that has windows.
+    pub apps: Vec<Running>,
+    pub has_bar: bool,
+    pub has_dock: bool,
+}
+
+/// One monitor.
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Place {
     pub monitor: String,
     pub bounds: Rect,
     pub scale: f64,
-    /// Something covers the whole monitor: the bar goes away.
-    pub covered: bool,
+    pub is_primary: bool,
+    pub cover: Cover,
     pub screen: Screen,
+    pub front: Shown,
 }
+
+/// What covers a whole monitor, instead of the bar and the Dock.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Cover {
+    #[default]
+    Nothing,
+    /// A window that we made so: they come when the mouse reaches the edge of the screen.
+    Ours,
+    /// A game, a video... Nothing may disturb it.
+    Theirs,
+}
+
+/// The window that has the focus on a monitor, or would have it.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Shown {
+    pub window: Option<WindowId>,
+    pub is_floating: bool,
+    pub is_fullscreen: bool,
+    pub layout: LayoutKind,
+    pub workspace: u8,
+}
+
+/// What is in front when no window is.
+const DESKTOP: &str = "explorer.exe";
 
 /// What can be displayed over everything else.
 #[derive(Clone, Debug, PartialEq)]
@@ -101,6 +151,7 @@ pub enum Overlay {
     Themes,
     /// With the open windows and their workspaces.
     Launcher(Vec<(WindowId, u8)>),
+    Launchpad,
     /// With what the monitors show, and what is chosen at first.
     Overview(Vec<Stage>, Choice),
 }
@@ -134,6 +185,10 @@ trait View {
     fn offset(&self, window: HWND) -> Option<Point> {
         (self.panel().hwnd == window).then(|| self.panel().origin())
     }
+    /// Whether a point is out of what is displayed, even if a window of ours is there.
+    fn is_outside(&self, at: Point) -> bool {
+        self.panel().is_shadow(at)
+    }
     fn show(&mut self) {
         self.panel_mut().set_visible(true);
     }
@@ -161,6 +216,10 @@ trait View {
     fn outlives_focus(&self) -> bool {
         false
     }
+    /// Whether the Dock stays in front of it.
+    fn leaves_dock(&self) -> bool {
+        false
+    }
     /// Draws it again if something changed.
     fn refresh(&mut self, _: &Canvas, _: &Live) -> Result<()> {
         Ok(())
@@ -169,12 +228,12 @@ trait View {
     fn is_moving(&self) -> bool {
         false
     }
+    /// What happens after a while without any input.
+    fn timeout(&self) -> Option<Reaction> {
+        None
+    }
     /// Whether it changes at each frame of the screen.
     fn is_animated(&self) -> bool {
-        false
-    }
-    /// For the mouse cursor.
-    fn is_clickable(&self, _: Point) -> bool {
         false
     }
     /// For `rekactl get panel`.
@@ -213,8 +272,9 @@ const fn key(code: u8) -> VIRTUAL_KEY {
 /// What the other threads say, read by this one.
 struct Shared {
     config: Arc<Config>,
-    /// Where the bars go. Empty when there are none.
-    places: Vec<Place>,
+    desk: Arc<Desk>,
+    /// The wallpaper, once it was read.
+    backing: Option<Arc<Backing>>,
     /// Whether the taskbar of Windows must go away.
     hides_taskbar: bool,
     status: Status,
@@ -227,6 +287,8 @@ struct Shared {
     around: Around,
     /// Opens a panel, or closes it if it is already there.
     toggle: Option<(Overlay, Spot)>,
+    /// A menu to open, and where.
+    menu: Option<(MenuKind, Rect)>,
     /// A panel has, or will soon have, the keyboard.
     occupied: bool,
     /// What is chosen in the overview, while it is open.
@@ -238,8 +300,9 @@ struct Shared {
     steps: Vec<Action>,
     /// Told once everything is cleaned up.
     quit: Option<Sender<()>>,
-    /// What is displayed, for `rekactl get bar` and `rekactl get panel`.
+    /// What is displayed, for `rekactl get bar` and others.
     view: Value,
+    dock_view: Value,
     panel_view: Value,
 }
 
@@ -251,7 +314,8 @@ fn shared() -> MutexGuard<'static, Shared> {
     let new = || {
         Mutex::new(Shared {
             config: Arc::default(),
-            places: Vec::new(),
+            desk: Arc::default(),
+            backing: None,
             hides_taskbar: false,
             status: Status::default(),
             said: BTreeMap::new(),
@@ -260,6 +324,7 @@ fn shared() -> MutexGuard<'static, Shared> {
             mixer: None,
             around: Around::default(),
             toggle: None,
+            menu: None,
             occupied: false,
             choice: None,
             staged: false,
@@ -267,6 +332,7 @@ fn shared() -> MutexGuard<'static, Shared> {
             steps: Vec::new(),
             quit: None,
             view: json!([]),
+            dock_view: Value::Null,
             panel_view: Value::Null,
         })
     };
@@ -326,18 +392,26 @@ pub fn start() -> std::io::Result<()> {
     borders::start()
 }
 
-/// Says where the bars go and what the window manager knows. No place, no bar.
-pub fn publish(config: &Arc<Config>, places: Vec<Place>) {
+/// Says what the window manager knows.
+pub fn publish(config: &Arc<Config>, desk: Desk) {
     let changed = {
         let mut shared = shared();
-        let changed = !Arc::ptr_eq(&shared.config, config) || shared.places != places;
+        let is_new = *shared.desk != desk;
+        if is_new {
+            shared.desk = Arc::new(desk);
+        }
+        let changed = is_new || !Arc::ptr_eq(&shared.config, config);
         shared.config = config.clone();
-        shared.places = places;
         changed
     };
     if changed {
         wake();
     }
+}
+
+/// Says what the wallpaper looks like.
+pub fn set_backing(backing: Backing) {
+    change(|shared| &mut shared.backing, Some(Arc::new(backing)));
 }
 
 /// Hides the taskbar of Windows, or brings it back.
@@ -403,6 +477,11 @@ pub fn update_stages(stages: impl FnOnce() -> Vec<Stage>) {
     change(|shared| &mut shared.stages, stages);
 }
 
+/// Opens a menu next to a part of the screen.
+pub fn show_menu(kind: MenuKind, at: Rect) {
+    change(|shared| &mut shared.menu, Some((kind, at)));
+}
+
 /// Whether a panel has the keyboard, or is about to.
 pub fn has_panel() -> bool {
     let shared = shared();
@@ -427,6 +506,11 @@ pub fn stop() {
 /// What the bars display, monitor by monitor.
 pub fn view() -> Value {
     shared().view.clone()
+}
+
+/// What the Dock displays, or null.
+pub fn dock_view() -> Value {
+    shared().dock_view.clone()
 }
 
 /// The panel that is open, or null.
@@ -474,6 +558,15 @@ enum Input {
 }
 
 impl Input {
+    /// Where the mouse is.
+    fn point(&self) -> Option<Point> {
+        match self {
+            Self::Hover(p) | Self::Press(p) | Self::Drag(p) | Self::Click(p) => Some(*p),
+            Self::RightClick(p) | Self::MiddleClick(p) | Self::Wheel(_, p) => Some(*p),
+            _ => None,
+        }
+    }
+
     /// With points seen from somewhere else.
     fn offset(self, by: Point) -> Self {
         let from = |p: Point| Point { x: p.x + by.x, y: p.y + by.y };
@@ -575,8 +668,18 @@ fn held() -> Mods {
     }
 }
 
-/// Shows the right cursor, and asks to be told when the mouse leaves the window.
-fn set_cursor(h: HWND, clickable: bool) {
+/// What the mouse looks like.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Shape {
+    Arrow,
+    /// To pull an edge up or down, or a corner in one direction or the other.
+    Vertical,
+    Falling,
+    Rising,
+}
+
+/// Shows a cursor, and asks to be told when the mouse leaves the window.
+fn set_cursor(h: HWND, shape: Shape) {
     let mut track = TRACKMOUSEEVENT {
         cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
         dwFlags: TME_LEAVE,
@@ -587,7 +690,13 @@ fn set_cursor(h: HWND, clickable: bool) {
     // must not be released.
     unsafe {
         let _ = TrackMouseEvent(&mut track);
-        if let Ok(cursor) = LoadCursorW(None, if clickable { IDC_HAND } else { IDC_ARROW }) {
+        let name = match shape {
+            Shape::Arrow => IDC_ARROW,
+            Shape::Vertical => IDC_SIZENS,
+            Shape::Falling => IDC_SIZENWSE,
+            Shape::Rising => IDC_SIZENESW,
+        };
+        if let Ok(cursor) = LoadCursorW(None, name) {
             SetCursor(Some(cursor));
         }
     }
@@ -640,11 +749,15 @@ fn run() {
         taskbar: Taskbar::default(),
         canvas: None,
         bars: Vec::new(),
+        dock: None,
         saved: Vec::new(),
         open: None,
+        opener: None,
         mouse: Point::default(),
         clicked: false,
         error: String::new(),
+        desk: Arc::default(),
+        backing: None,
     };
     while ui.refresh() {
         let deadline = ui.deadline();
@@ -658,6 +771,7 @@ fn run() {
     ui.open = None;
     ui.tray = None;
     ui.bars.clear();
+    ui.dock = None;
     ui.save();
     ui.taskbar.refresh(false);
 }
@@ -724,6 +838,9 @@ struct Open {
     focusing: Option<Instant>,
     /// Invisible, and waiting for the focus to go elsewhere until then.
     closing: Option<Instant>,
+    /// What does it when it is clicked in the bar, and the monitor where it was.
+    command: Option<Command>,
+    monitor: Option<String>,
 }
 
 struct Ui {
@@ -748,36 +865,45 @@ struct Ui {
     taskbar: Taskbar,
     canvas: Option<Canvas>,
     bars: Vec<Bar>,
+    dock: Option<Dock>,
     /// Those that the crash recovery knows about.
     saved: Vec<WindowId>,
     open: Option<Open>,
+    /// What opens the next panel, and where.
+    opener: Option<(Command, Rect)>,
     /// Last known position of the mouse while a panel is open.
     mouse: Point,
     /// Whether what is being handled comes from the mouse.
     clicked: bool,
     /// Last drawing error, to log it once.
     error: String,
+    /// What the window manager said last.
+    desk: Arc<Desk>,
+    backing: Option<Arc<Backing>>,
 }
 
 impl Ui {
     /// Makes the windows match the shared state. Returns false to stop.
     fn refresh(&mut self) -> bool {
-        let (config, places, hides_taskbar, status, levels, live, toggle, stages, steps) = {
+        let (config, desk, hides_taskbar, status, levels, live, toggle, stages, steps) = {
             let mut shared = shared();
             if shared.quit.is_some() {
                 return false;
             }
-            let toggle = shared.toggle.take();
-            shared.occupied |= toggle.is_some();
+            let (toggle, menu) = (shared.toggle.take(), shared.menu.take());
+            shared.occupied |= toggle.is_some() || menu.is_some();
             let (stages, steps) = (shared.stages.take(), std::mem::take(&mut shared.steps));
-            let Shared { config, places, status, playing, .. } = &*shared;
-            let (config, places) = (config.clone(), places.clone());
+            let Shared { config, desk, status, playing, .. } = &*shared;
+            let (config, desk) = (config.clone(), desk.clone());
+            self.backing.clone_from(&shared.backing);
             let levels = shared.levels;
             let (is_heard, custom) = (levels.is_some(), shared.said.clone());
             let status = Status { is_heard, custom, ..status.clone() };
             let live = (playing.clone(), shared.mixer.clone(), shared.around);
-            (config, places, shared.hides_taskbar, status, levels, live, toggle, stages, steps)
+            let toggle = (toggle, menu);
+            (config, desk, shared.hides_taskbar, status, levels, live, toggle, stages, steps)
         };
+        self.desk = desk.clone();
         let (playing, mixer, around) = &live;
         let live = Live {
             playing: playing.as_ref(),
@@ -792,17 +918,26 @@ impl Ui {
             self.tray_due = again.then(|| Instant::now() + TRAY_DELAY);
         }
         self.taskbar.refresh(hides_taskbar);
-        self.bars.retain(|bar| places.iter().any(|p| p.monitor == bar.monitor));
-        for place in &places {
-            let awake = power::is_awake();
-            let screen = Screen { suspended, awake, ..place.screen.clone() };
+        self.need_icons(&desk);
+        let bars = if desk.has_bar { &desk.places[..] } else { &[] };
+        self.bars.retain(|bar| bars.iter().any(|p| p.monitor == bar.monitor));
+        for place in bars {
+            let (awake, app) = (power::is_awake(), self.front(place).name);
+            let screen = Screen { suspended, awake, app, ..place.screen.clone() };
             if let Err(e) = self.refresh_bar(place, &screen, &config, &status, &live) {
                 self.fail(&e);
             }
         }
+        if let Err(e) = self.refresh_dock(&config, status.trash == Some(true)) {
+            self.fail(&e);
+        }
         self.save();
+        let (toggle, menu) = toggle;
         if let Some((overlay, spot)) = toggle {
             self.toggle(overlay, spot, &live, &config);
+        }
+        if let Some((kind, at)) = menu {
+            self.open_menu(kind, at);
         }
         if let Some(stages) = stages {
             self.react(|view| view.update(stages));
@@ -810,16 +945,23 @@ impl Ui {
         for step in steps {
             self.react(|view| view.steer(step));
         }
+        let open = self.open.as_ref().filter(|open| open.closing.is_none());
+        if let Some(reaction) = open.and_then(|open| open.view.timeout()) {
+            self.react(|_| reaction);
+        }
         let now = Instant::now();
         self.open.take_if(|open| open.closing.is_some_and(|when| now >= when));
         if let Err(e) = self.refresh_panel(&live) {
             self.fail(&e);
         }
-        self.watch(&config, !places.is_empty());
+        self.watch(&config, desk.has_bar || desk.has_dock);
         self.hear(&config, &live);
 
         let mut shared = shared();
         shared.view = self.bars.iter().map(Bar::describe).collect();
+        let dock = self.dock.as_ref().filter(|_| desk.has_dock);
+        shared.dock_view =
+            dock.map_or(Value::Null, |dock| dock.describe(&|program| self.name_of(program)));
         let open = self.open.as_ref().filter(|open| open.closing.is_none());
         if shared.toggle.is_none() {
             shared.occupied = open.is_some();
@@ -849,11 +991,15 @@ impl Ui {
             .filter(|open| open.fading.is_some() || open.focusing.is_some())
             .map(|_| now + FRAME);
         // Waiting for the screen is what sets the pace.
-        let next = open.filter(|open| open.view.is_animated()).map(|_| now);
+        let is_animated = open.is_some_and(|open| open.view.is_animated());
+        let next =
+            (is_animated || self.dock.as_ref().is_some_and(Dock::is_animated)).then_some(now);
         let is_moving =
             open.is_some_and(|open| open.view.is_moving()) || self.bars.iter().any(Bar::is_moving);
         let tick = is_moving.then(|| now + TICK);
-        let services = self.tray_due.into_iter().chain(self.taskbar.due);
+        let dock = self.dock.as_ref().and_then(Dock::due);
+        let bars = self.bars.iter().filter_map(Bar::due);
+        let services = self.tray_due.into_iter().chain(self.taskbar.due).chain(dock).chain(bars);
         closing.into_iter().chain(services).chain(frame).chain(next).chain(tick).min()
     }
 
@@ -866,6 +1012,10 @@ impl Ui {
             let panel = window::id(open.view.panel().hwnd);
             if window::foreground() == Some(panel) || Instant::now() > until {
                 open.focusing = None;
+                // It came in front of everything with the keyboard.
+                if let Some(dock) = self.dock.as_ref().filter(|_| open.view.leaves_dock()) {
+                    window::put_first(window::id(dock.panel.hwnd));
+                }
             } else {
                 log::debug!("asking for the keyboard again");
                 window::focus(panel);
@@ -905,6 +1055,7 @@ impl Ui {
         live: &Live,
     ) -> Result<()> {
         self.canvas()?;
+        let all = self.desk.places.iter().map(|p| p.bounds).reduce(|a, b| a.union(&b));
         let known = self.bars.iter().position(|bar| bar.monitor == place.monitor);
         let index = match known {
             Some(index) => index,
@@ -915,8 +1066,15 @@ impl Ui {
         };
         // Before Explorer makes room for it.
         self.save();
+        let open = self.open.as_ref().filter(|open| open.closing.is_none());
+        let command = open.and_then(|open| open.command.as_ref());
+        let is_here = open.is_some_and(|open| open.monitor.as_deref() == Some(&*place.monitor));
+        // The overview does not cover the place of the bar.
+        let is_staged = self.open.as_ref().is_some_and(|open| open.view.choice().is_some());
+        let cover = if is_staged { Cover::Nothing } else { place.cover };
         let (bar, options) = (&mut self.bars[index], &config.bar);
         bar.dock(place, options);
+        let is_over = bar.come_or_go(cover, is_here);
         let song = live.playing.map(|playing| &playing.song);
         let content =
             collect(options, |module| content(module, options, screen, status, song, live.now));
@@ -926,31 +1084,168 @@ impl Ui {
             Icon::Program(id) => programs.and_then(|(catalog, _)| catalog.icon(id)),
             _ => None,
         };
+        let shown = bar.show(content);
+        bar.set_open(command.filter(|_| is_here));
+        let all = all.unwrap_or(place.bounds);
+        let behind = self.backing.as_ref().map(|b| b.color(bar.rect(), place.bounds, all));
+        let mut colors = options.colors_over(behind.filter(|_| !is_over));
+        if is_over {
+            // Not to mix with the application that is behind.
+            colors = options.colors_over(Some(config.theme.surface));
+            colors.background = config.theme.surface.alpha(246);
+        }
         let drawn = match &self.canvas {
-            Some(canvas) => bar.draw(canvas, content, &picture, live.levels, config),
+            Some(canvas) => bar.draw(canvas, shown, &picture, live.levels, (config, colors)),
             None => Ok(()),
         };
-        // The overview does not cover the place of the bar.
-        let is_staged = self.open.as_ref().is_some_and(|open| open.view.choice().is_some());
-        bar.panel.set_visible(!place.covered || is_staged);
-        self.need_icons(screen, place.scale);
+        bar.panel.set_visible(cover != Cover::Theirs);
         drawn
     }
 
-    /// Asks once for the icons of the windows.
-    fn need_icons(&mut self, screen: &Screen, scale: f64) {
-        let windows = screen.workspaces.iter().flat_map(|space| &space.windows);
-        let new: Vec<String> = windows
+    fn refresh_dock(&mut self, config: &Arc<Config>, is_trash_full: bool) -> Result<()> {
+        let desk = self.desk.clone();
+        let main = desk.places.iter().find(|place| place.is_primary).or(desk.places.first());
+        let Some(place) = main.filter(|_| desk.has_dock) else {
+            self.dock = None;
+            return Ok(());
+        };
+        self.canvas()?;
+        let mut dock = match self.dock.take() {
+            Some(dock) => dock,
+            None => {
+                let dock = Dock::new()?;
+                if let Some((_, messages)) = &self.programs {
+                    if dock.wants_pins() {
+                        let _ = messages.send(catalog::Message::Taskbar);
+                    }
+                    let side = catalog::side(place.scale);
+                    let _ = messages.send(catalog::Message::Need(side, dock.needed()));
+                }
+                dock
+            }
+        };
+        if let Some((catalog, messages)) = self.programs.as_ref().filter(|_| dock.wants_pins()) {
+            if let Some(pins) = catalog.taskbar() {
+                dock.import(&pins);
+                let side = catalog::side(place.scale);
+                let _ = messages.send(catalog::Message::Need(side, dock.needed()));
+            }
+        }
+        let is_open = |open: &Open| {
+            open.closing.is_none() && matches!(open.command, Some(Command::Program(..)))
+        };
+        dock.is_busy = self.open.as_ref().is_some_and(is_open);
+        dock.update(place, &desk.apps, is_trash_full, config);
+        let all = desk.places.iter().map(|p| p.bounds).reduce(|a, b| a.union(&b));
+        let all = all.unwrap_or(place.bounds);
+        let backing = self.backing.as_ref().map(|backing| (backing, place.bounds, all));
+        let icon = |id: &str| self.programs.as_ref()?.0.icon(id);
+        let name = |program: &str| self.name_of(program);
+        let result = match &self.canvas {
+            Some(canvas) => dock.draw(canvas, &icon, &name, backing),
+            None => Ok(()),
+        };
+        dock.panel.set_visible(place.cover != Cover::Theirs);
+        self.dock = Some(dock);
+        result
+    }
+
+    /// Opens the menu of something in the Dock.
+    fn open_dock_menu(&mut self, tile: &Tile, area: Rect) {
+        let (Some(program), Some((spot, place))) = (tile.program(), self.spot_of(area)) else {
+            return;
+        };
+        let config = shared().config.clone();
+        let items = match &**program {
+            DOWNLOADS => menus::folder(menus::DOWNLOADS_FOLDER),
+            TRASH => menus::trash(false),
+            FULL_TRASH => menus::trash(true),
+            _ => {
+                let Tile::App { app, is_pinned, .. } = tile else { return };
+                let windows = app.as_ref().map_or_else(Vec::new, |app| app.windows.clone());
+                let name = dock::label(tile, &|program| self.name_of(program));
+                let front = Front { name, program: program.clone(), windows, ..self.front(&place) };
+                let context = Context {
+                    binds: &config.binds,
+                    character: &character,
+                    front: &front,
+                    state: self.state(),
+                };
+                context.program(*is_pinned)
+            }
+        };
+        // Above the Dock, whatever the room that windows have is.
+        let spot = Spot { work: Rect { h: area.y - place.bounds.y, ..place.bounds }, ..spot };
+        let menu = self.canvas().and_then(|canvas| {
+            Menu::open("dock", canvas, spot, From::Middle(area), items, &config)
+        });
+        self.opener = Some((Command::Program(program.clone(), Errand::Activate), area));
+        self.show(menu, None, &config);
+    }
+
+    /// Asks a question in the middle of the monitor that has the focus.
+    fn ask(&mut self, question: Question) {
+        let focused = self.desk.places.iter().find(|place| place.screen.focused);
+        let area = focused.map_or_else(Rect::default, |place| place.bounds);
+        let Some((spot, _)) = self.spot_of(area) else { return };
+        let config = shared().config.clone();
+        let dialog = self.canvas().and_then(|c| Dialog::open(c, spot, question, &config));
+        self.show(dialog, None, &config);
+    }
+
+    /// Asks once for the icons and the names of the applications that are open.
+    fn need_icons(&mut self, desk: &Desk) {
+        let new: Vec<String> = desk
+            .apps
+            .iter()
             .filter(|app| !app.program.is_empty() && self.asked.insert(app.program.clone()))
             .map(|app| app.program.to_string())
             .collect();
         if let Some((_, messages)) = self.programs.as_ref().filter(|_| !new.is_empty()) {
-            let _ = messages.send(catalog::Message::Need(launcher::icon_side(scale), new));
+            let scale = desk.places.iter().map(|place| place.scale).fold(1.0, f64::max);
+            let _ = messages.send(catalog::Message::Need(catalog::side(scale), new));
+        }
+    }
+
+    /// What people call a program.
+    fn name_of(&self, program: &str) -> String {
+        let known = || self.programs.as_ref()?.0.name(program);
+        known_name(program)
+            .map(str::to_owned)
+            .or_else(known)
+            .unwrap_or_else(|| guessed_name(program))
+    }
+
+    /// The application in front on a monitor, for its menus.
+    fn front(&self, place: &Place) -> Front {
+        let Shown { window, is_floating, is_fullscreen, layout, workspace } = place.front;
+        let has_window = |app: &&Running| app.windows.iter().any(|open| Some(open.id) == window);
+        let app = self.desk.apps.iter().find(has_window);
+        let program = app.map_or_else(|| DESKTOP.into(), |app| app.program.clone());
+        let mut windows = app.map_or_else(Vec::new, |app| app.windows.clone());
+        for open in &mut windows {
+            open.focused = Some(open.id) == window;
+        }
+        let name = self.name_of(&program);
+        Front { name, program, windows, is_floating, is_fullscreen, layout, workspace }
+    }
+
+    /// What the options of the menus show.
+    fn state(&self) -> State {
+        State {
+            awake: power::is_awake(),
+            bar: self.desk.has_bar,
+            dock: self.desk.has_dock,
+            taskbar: !shared().hides_taskbar,
+            suspended: keyboard::is_suspended(),
+            starts_with_session: autostart::is_enabled(),
         }
     }
 
     fn save(&mut self) {
-        let windows: Vec<WindowId> = self.bars.iter().map(|b| window::id(b.panel.hwnd)).collect();
+        let bars = self.bars.iter().map(|bar| window::id(bar.panel.hwnd));
+        let windows: Vec<WindowId> =
+            bars.chain(self.dock.as_ref().and_then(Dock::windows)).collect();
         if windows != self.saved {
             if let Err(e) = session::save_bars(windows.clone()) {
                 log::warn!("could not prepare the crash recovery of the bar: {e}");
@@ -972,10 +1267,24 @@ impl Ui {
     // ----- Panels -----
 
     fn toggle(&mut self, overlay: Overlay, spot: Spot, live: &Live, config: &Arc<Config>) {
+        let start = Instant::now();
+        self.open_or_close(overlay, spot, live, config);
+        log::debug!("a panel was ready in {:.0?}", start.elapsed());
+    }
+
+    fn open_or_close(&mut self, overlay: Overlay, spot: Spot, live: &Live, config: &Arc<Config>) {
         let kind = std::mem::discriminant(&overlay);
         if self.open.as_ref().is_some_and(|o| o.closing.is_none() && o.overlay == Some(kind)) {
             return self.react(|view| view.toggled());
         }
+        self.opener = match overlay {
+            Overlay::Player => Some(Action::ShowPlayer),
+            Overlay::Mixer => Some(Action::ShowMixer),
+            Overlay::Calendar => Some(Action::ShowCalendar),
+            Overlay::Power => Some(Action::ShowPowerMenu),
+            _ => None,
+        }
+        .map(|action| (Command::Run(action), spot.work));
         // Any other one is replaced, once the new one has the keyboard.
         match overlay {
             Overlay::Sheet => {
@@ -990,10 +1299,13 @@ impl Ui {
             }
             Overlay::Power => {
                 let anchor = self.anchor(Module::Power, spot.work);
-                let items = menus::power(config, power::is_awake());
+                let (front, state) = (Front::default(), self.state());
+                let character = &character;
+                let items = Context { binds: &config.binds, character, front: &front, state };
+                let (items, from) = (items.power(), From::Middle(anchor));
                 let menu = self
                     .canvas()
-                    .and_then(|canvas| Menu::open("power", canvas, spot, anchor, items, config));
+                    .and_then(|canvas| Menu::open("power", canvas, spot, from, items, config));
                 self.show(menu, Some(kind), config);
             }
             Overlay::Mixer => {
@@ -1023,10 +1335,37 @@ impl Ui {
                 });
                 self.show(launcher, Some(kind), config);
             }
+            Overlay::Launchpad => {
+                let Some((catalog, messages)) = self.programs.clone() else { return };
+                let desk = self.desk.clone();
+                let near = |place: &&Place| place.bounds.distance_sq(spot.work.center());
+                let Some(place) = desk.places.iter().min_by_key(near) else { return };
+                let all = desk.places.iter().map(|p| p.bounds).reduce(|a, b| a.union(&b));
+                let backing = self.backing.as_ref();
+                let wallpaper = backing.map(|backing| {
+                    Arc::new(backing.out_of_focus(place.bounds, all.unwrap_or(place.bounds)))
+                });
+                let dock = self.dock.as_ref().filter(|_| place.is_primary && desk.has_dock);
+                let room = dock.map_or(0.0, Dock::room);
+                let screen = (place.bounds, place.scale);
+                let launchpad = self.canvas().and_then(|canvas| {
+                    Launchpad::open(canvas, screen, room, wallpaper, &catalog, &messages, config)
+                });
+                self.show(launchpad, Some(kind), config);
+            }
             Overlay::Overview(stages, choice) => {
                 let Some((catalog, messages)) = self.programs.clone() else { return };
+                let (backing, desk) = (self.backing.clone(), self.desk.clone());
+                let all = desk.places.iter().map(|p| p.bounds).reduce(|a, b| a.union(&b));
+                let wallpaper = |area: Rect| {
+                    let place = desk.places.iter().find(|p| p.bounds.intersects(&area));
+                    let bounds = place.map_or(area, |place| place.bounds);
+                    let view = backing.as_ref()?.view(area, bounds, all.unwrap_or(bounds), 1);
+                    Some(Arc::new(view))
+                };
                 let overview = self.canvas().and_then(|canvas| {
-                    Overview::open(canvas, stages, choice, &catalog, &messages, config)
+                    let wallpaper = &wallpaper;
+                    Overview::open(canvas, stages, choice, &catalog, &messages, wallpaper, config)
                 });
                 self.show(overview, Some(kind), config);
             }
@@ -1061,25 +1400,78 @@ impl Ui {
                 window::focus(window::id(view.panel().hwnd));
                 let focusing = Some(Instant::now() + FOCUS_PATIENCE);
                 let view = Box::new(view);
-                self.open = Some(Open { view, overlay, fading, focusing, closing: None });
+                let mut open = Open {
+                    view,
+                    overlay,
+                    fading,
+                    focusing,
+                    closing: None,
+                    command: None,
+                    monitor: None,
+                };
+                if let Some((command, at)) = self.opener.take() {
+                    let near = |place: &&Place| place.bounds.distance_sq(at.center());
+                    let place = self.desk.places.iter().min_by_key(near);
+                    open.monitor = place.map(|place| place.monitor.clone());
+                    open.command = Some(command);
+                }
+                self.open = Some(open);
             }
             Err(e) => self.fail(&e),
         }
     }
 
-    /// Opens the menu of Reka next to an area of the screen.
-    fn open_menu(&mut self, anchor: Rect) {
-        let monitors = monitors::list();
-        let distance = |m: &&MonitorInfo| m.bounds.distance_sq(anchor.center());
-        let Some(monitor) = monitors.iter().min_by_key(distance) else { return };
-        let spot = Spot { work: monitor.work, scale: monitor.scale };
-        let (config, has_bar, has_taskbar) = {
-            let shared = shared();
-            (shared.config.clone(), !shared.places.is_empty(), !shared.hides_taskbar)
-        };
-        let items = menus::main(&config, has_bar, has_taskbar);
-        let menu = self.canvas().and_then(|c| Menu::open("menu", c, spot, anchor, items, &config));
+    /// Opens a menu next to an area of the screen, or closes it.
+    fn open_menu(&mut self, kind: MenuKind, title: Rect) {
+        let command = Command::ShowMenu(kind);
+        if self.opened_by(&command) {
+            return self.react(|_| Reaction::CLOSE);
+        }
+        let Some((spot, place)) = self.spot_of(title) else { return };
+        let config = shared().config.clone();
+        let (front, state) = (self.front(&place), self.state());
+        let context = Context { binds: &config.binds, character: &character, front: &front, state };
+        let items = menus::items(kind, &context);
+        let menu = self.canvas().and_then(|canvas| {
+            Menu::open(kind.name(), canvas, spot, From::Title(title), items, &config)
+        });
+        self.opener = Some((command, title));
         self.show(menu, None, &config);
+    }
+
+    /// Whether this is what opened the panel that is open.
+    fn opened_by(&self, command: &Command) -> bool {
+        self.open
+            .as_ref()
+            .is_some_and(|open| open.closing.is_none() && open.command.as_ref() == Some(command))
+    }
+
+    /// The monitor of an area of the screen, and what is there.
+    fn spot_of(&self, area: Rect) -> Option<(Spot, Place)> {
+        let monitors = monitors::list();
+        let distance = |m: &&MonitorInfo| m.bounds.distance_sq(area.center());
+        let monitor = monitors.iter().min_by_key(distance)?;
+        let known = self.desk.places.iter().find(|place| place.monitor == monitor.id);
+        let spot = Spot { work: monitor.work, scale: monitor.scale };
+        Some((spot, known.cloned().unwrap_or_default()))
+    }
+
+    /// Goes to the menu on the left or on the right of the one that is open.
+    fn next_menu(&mut self, forward: bool) {
+        let kinds = [MenuKind::System, MenuKind::App].into_iter();
+        let kinds: Vec<MenuKind> = kinds.chain(MenuKind::TITLES.map(|(kind, _)| kind)).collect();
+        let current = kinds.iter().position(|kind| self.opened_by(&Command::ShowMenu(*kind)));
+        let Some(current) = current else { return };
+        let count = kinds.len();
+        let next = kinds[(current + if forward { 1 } else { count - 1 }) % count];
+        let command = Command::ShowMenu(next);
+        // On the monitor where the menus are.
+        let at = self.open.as_ref().map(|open| open.view.describe()["rect"].clone());
+        let at: Rect = at.and_then(|rect| serde_json::from_value(rect).ok()).unwrap_or_default();
+        let titles = self.bars.iter().filter_map(|bar| bar.place_of(&command));
+        if let Some(title) = titles.min_by_key(|title| gap_sq(title, &at)) {
+            self.open_menu(next, title);
+        }
     }
 
     /// Lets the open panel do something, and does what it wants.
@@ -1160,7 +1552,7 @@ impl Ui {
         let is_bound = config.binds.values().any(|action| *action == Action::ShowLauncher);
         if let Some((_, messages)) = self.programs.as_ref().filter(|_| is_bound) {
             let scale = monitors::list().iter().map(|m| m.scale).fold(1.0, f64::max);
-            let _ = messages.send(catalog::Message::Prepare(launcher::icon_side(scale)));
+            let _ = messages.send(catalog::Message::Prepare(catalog::side(scale)));
             self.prepared = true;
         }
     }
@@ -1186,9 +1578,17 @@ impl Ui {
         );
         let offset = self.open.as_ref().and_then(|open| open.view.offset(window));
         if let (Some(open), Some(offset)) = (&mut self.open, offset) {
-            let input = input.offset(offset);
-            if let Input::Hover(at) | Input::Drag(at) = input {
-                set_cursor(window, open.view.is_clickable(at));
+            let inside = input.offset(offset);
+            if inside.point().is_some_and(|at| open.view.is_outside(at)) {
+                // The shadow of a panel covers what is around it.
+                if let Some((below, input)) = self.below(window, input) {
+                    return self.handle_below(below, input);
+                }
+            }
+            let Some(open) = &mut self.open else { return };
+            let input = inside;
+            if let Input::Hover(_) | Input::Drag(_) = input {
+                set_cursor(window, Shape::Arrow);
                 // The system also says so when something moves under a still mouse, which
                 // must not undo what the keyboard selected.
                 if std::mem::replace(&mut self.mouse, window::cursor()) == self.mouse {
@@ -1196,6 +1596,9 @@ impl Ui {
                 }
             }
             return match input {
+                Input::Press(at) | Input::RightClick(at) if open.view.is_outside(at) => {
+                    self.react(|_| Reaction::CLOSE);
+                }
                 Input::Deactivated if !open.view.outlives_focus() => self.open = None,
                 // Only the window that had the keyboard matters.
                 Input::Deactivated if open.view.panel().hwnd != window => {}
@@ -1205,17 +1608,42 @@ impl Ui {
         }
         if let Some(tray) = self.tray.as_mut().filter(|tray| tray.hwnd == window) {
             match input {
-                Input::Tray(at) => self.open_menu(Rect::new(at.x, at.y, 1, 1)),
+                Input::Tray(at) => self.open_menu(MenuKind::Reka, Rect::new(at.x, at.y, 1, 1)),
                 Input::ExplorerRestarted => {
                     tray.forget();
                     self.bars.iter_mut().for_each(Bar::forget_place);
+                    self.dock.iter_mut().for_each(Dock::forget_place);
                 }
                 _ => {}
             }
             return;
         }
         if let Input::Rearrange = input {
+            self.dock.iter_mut().for_each(Dock::rearrange);
             return self.bars.iter_mut().for_each(Bar::rearrange);
+        }
+        self.handle_below(window, input);
+    }
+
+    /// The bar that is under a point of another window, and what happens there.
+    fn below(&self, window: HWND, input: Input) -> Option<(HWND, Input)> {
+        let (at, corner) = (input.point()?, window::outer_rect(window::id(window))?);
+        let on_screen = Point { x: corner.x + at.x, y: corner.y + at.y };
+        let is_there = |bar: &&Bar| bar.panel.is_visible() && bar.rect().contains(on_screen);
+        let bar = self.bars.iter().find(is_there)?;
+        let by = Point { x: corner.x - bar.rect().x, y: corner.y - bar.rect().y };
+        Some((bar.panel.hwnd, input.offset(by)))
+    }
+
+    /// What the mouse does to the bars and to the Dock.
+    fn handle_below(&mut self, window: HWND, input: Input) {
+        if let Some(dock) = self.dock.as_mut().filter(|dock| dock.panel.hwnd == window) {
+            match dock.handle(input) {
+                dock::Reaction::None => {}
+                dock::Reaction::Run(command) => self.run(Some(command), Rect::default()),
+                dock::Reaction::Menu(tile, area) => self.open_dock_menu(&tile, area),
+            }
+            return;
         }
         let Some(bar) = self.bars.iter_mut().find(|bar| bar.panel.hwnd == window) else { return };
         let command = match input {
@@ -1225,7 +1653,14 @@ impl Ui {
             Input::Wheel(delta, at) => bar.turn_wheel(delta, at),
             Input::Hover(at) => {
                 bar.hover(Some(at));
-                None
+                // Once a menu is open, the others open as soon as the mouse is over their title.
+                let command = bar.click(at);
+                let is_menu = |command: &Command| matches!(command, Command::ShowMenu(kind) if *kind != MenuKind::Reka);
+                let open = self.open.as_ref().filter(|open| open.closing.is_none());
+                let open = open.and_then(|open| open.command.as_ref());
+                command.filter(|new| {
+                    open.is_some_and(|old| is_menu(old) && is_menu(new) && old != new)
+                })
             }
             Input::Leave => {
                 bar.hover(None);
@@ -1234,9 +1669,13 @@ impl Ui {
             _ => None,
         };
         let anchor = match input {
-            Input::Click(at) | Input::RightClick(at) => bar.area(at),
+            Input::Click(at) | Input::RightClick(at) | Input::Hover(at) => bar.area(at),
             _ => Rect::default(),
         };
+        if command.is_none() && matches!(input, Input::Click(_)) {
+            // Nothing there: what is open goes away.
+            return self.react(|_| Reaction::CLOSE);
+        }
         self.run(command, anchor);
     }
 
@@ -1262,8 +1701,21 @@ impl Ui {
             }
             Some(Command::SetOutput(id)) => self.tell_status(status::Message::SetOutput(id)),
             Some(Command::SetAutostart(on)) => tray::set_autostart(on),
-            Some(Command::ShowMenu) => self.open_menu(anchor),
-            Some(Command::Launch(launch)) => send(Event::Launch(launch)),
+            Some(Command::ShowMenu(kind)) => self.open_menu(kind, anchor),
+            Some(Command::NextMenu(forward)) => self.next_menu(forward),
+            Some(Command::Type(combo)) => send(Event::Type(combo)),
+            Some(Command::Confirm(what)) => self.ask(Question::power(what)),
+            Some(Command::ConfirmEmptyTrash) => self.ask(Question::trash()),
+            Some(Command::EmptyTrash) => launch::empty_trash(),
+            Some(Command::About(program)) => log::info!("about {program}"),
+            Some(Command::Program(program, Errand::Pin(keep))) => {
+                self.dock.iter_mut().for_each(|dock| dock.pin(&program, keep));
+            }
+            Some(Command::Program(program, errand)) => send(Event::Program(program, errand)),
+            Some(Command::Launch(launch)) => {
+                self.dock.iter_mut().for_each(|dock| dock.announce(&launch.file));
+                send(Event::Launch(launch));
+            }
             Some(Command::CloseWindow(id)) => send(Event::CloseWindow(id)),
             Some(Command::SendWindow(id, n)) => send(Event::SendWindow(id, n)),
             Some(Command::Copy(text)) => launch::copy(text),

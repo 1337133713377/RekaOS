@@ -1,18 +1,18 @@
-//! The overview: every workspace at once, as seen from further away.
+//! The overview: every window of a workspace at once, side by side, and every workspace in
+//! small above them.
 //!
-//! Each monitor shows its own workspaces one above the other, like niri. Only the geometry
-//! and the choices are here, in pixels of the screen. Showing the windows is up to the
-//! `reka` crate.
+//! Only the geometry and the choices are here, in pixels of the screen. Showing the windows is
+//! up to the `reka` crate.
 
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
-use crate::action::Action;
+use crate::action::{Action, MAX_WORKSPACE};
 use crate::anim::Curve;
 use crate::geometry::{neighbor, Candidate, Direction, Point, Rect};
 use crate::wm::WindowId;
 
-/// A monitor and its workspaces, from top to bottom.
+/// A monitor and its workspaces, in order.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Stage {
     /// The part of the monitor that windows can use, covered by the overview.
@@ -58,8 +58,16 @@ impl Choice {
 /// Something that has a place in the overview.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Part {
+    /// In small, at the top.
     Workspace(u8),
+    /// Large enough to be recognized.
     Window(WindowId),
+    /// The same in its workspace, in small.
+    Mini(WindowId),
+    /// Opens another workspace, on the monitor at this position.
+    Add(usize),
+    /// Behind the workspaces in small.
+    Strip(usize),
 }
 
 pub type Places = HashMap<Part, Rect>;
@@ -73,17 +81,23 @@ pub struct Overview {
     camera: Choice,
 }
 
-/// Sizes in logical pixels, except the zooms. Three workspaces fit, even on a small screen.
-const MIN_ZOOM: f64 = 0.25;
-const MAX_ZOOM: f64 = 0.6;
-/// Above each workspace, for its title.
-pub const TITLE: f64 = 38.0;
-/// Between a workspace and the title of the next one.
-const GAP: f64 = 12.0;
-/// Around everything.
-const MARGIN: f64 = 24.0;
-/// Around each window, for its border.
-const BORDER: f64 = 2.0;
+/// Sizes in logical pixels. Of the workspaces in small, whose shape is the one of the monitor.
+const LEAST_CARD: f64 = 56.0;
+const MOST_CARD: f64 = 96.0;
+/// Between two of them, and around all of them.
+const CARD_GAP: f64 = 18.0;
+const STRIP_MARGIN: f64 = 14.0;
+/// Below each one, for its name.
+pub const CARD_TITLE: f64 = 24.0;
+/// Of what adds one.
+const ADD: f64 = 44.0;
+/// Around the windows, and between them.
+const MARGIN: f64 = 40.0;
+const GAP: f64 = 34.0;
+/// Below each window, for its title.
+pub const TITLE: f64 = 34.0;
+/// Windows never look larger than this.
+const MAX_ZOOM: f64 = 0.92;
 
 impl Overview {
     /// At least one stage must have a workspace.
@@ -123,83 +137,120 @@ impl Overview {
         self.stages.iter().flat_map(|stage| &stage.workspaces)
     }
 
+    /// The first number that no workspace has.
+    fn unused(&self) -> Option<u8> {
+        (1..=MAX_WORKSPACE).find(|n| self.scenes().all(|scene| scene.number != *n))
+    }
+
+    /// The workspace whose windows a monitor shows in large.
+    pub fn shown(&self, stage: &Stage) -> Option<u8> {
+        let has = |f: &dyn Fn(&&Scene) -> bool| stage.workspaces.iter().find(f);
+        let camera = has(&|scene| scene.number == self.camera.workspace);
+        let scene = camera.or_else(|| has(&|scene| scene.active));
+        scene.or(stage.workspaces.first()).map(|scene| scene.number)
+    }
+
     // ----- Where everything is -----
 
-    /// Everything, from far away.
+    /// Everything, once the overview is there.
     pub fn far(&self) -> Places {
-        self.stages.iter().flat_map(|stage| self.far_view(stage)).collect()
+        let views = self.stages.iter().enumerate();
+        views.flat_map(|(index, stage)| self.view(index, stage, None)).collect()
     }
 
     /// As without the overview, once the choice is made if `chosen` is set: the monitor
     /// that has it shows its workspace.
     pub fn near(&self, chosen: bool) -> Places {
-        let view = |stage: &Stage| {
-            let find = |f: &dyn Fn(&Scene) -> bool| stage.workspaces.iter().position(f);
+        let view = |(index, stage): (usize, &Stage)| {
+            let find = |f: &dyn Fn(&&Scene) -> bool| stage.workspaces.iter().find(f);
             let target = find(&|scene| chosen && scene.number == self.choice.workspace);
-            let shown = target.or_else(|| find(&|scene| scene.active)).unwrap_or(0);
-            // The same distance as from far away, seen from here.
-            let (zoom, gap) = stage.zoom();
-            let step = f64::from(stage.area.h) + gap / zoom;
-            let (x, y) = (f64::from(stage.area.x), f64::from(stage.area.y));
-            stage.view(1.0, (x, y - step * shown as f64), step, 0, |_| 0.0)
+            let shown = target.or_else(|| find(&|scene| scene.active));
+            self.view(index, stage, Some(shown.map_or(0, |scene| scene.number)))
         };
-        self.stages.iter().flat_map(view).collect()
+        self.stages.iter().enumerate().flat_map(view).collect()
     }
 
-    fn far_view(&self, stage: &Stage) -> Vec<(Part, Rect)> {
-        let area = stage.area;
-        let (zoom, gap) = stage.zoom();
-        let (w, h) = (f64::from(area.w) * zoom, f64::from(area.h) * zoom);
-        let step = h + gap;
-        let total = step * stage.workspaces.len() as f64 - gap;
-        let (first, last) = stage.room();
-        // In the middle if everything fits, or else around what must be visible.
-        let position = |f: &dyn Fn(&Scene) -> bool| stage.workspaces.iter().position(f);
-        let wanted = position(&|scene| scene.number == self.camera.workspace)
-            .or_else(|| position(&|scene| scene.active))
-            .unwrap_or(0) as f64;
-        let y = if total <= last - first {
-            (first + last - total) / 2.0
-        } else {
-            let centered = (first + last - h) / 2.0 - step * wanted;
-            centered.clamp(last - total, first)
-        };
-        let x = f64::from(area.x) + (f64::from(area.w) - w) / 2.0;
+    /// `real` is the workspace whose windows are in their own place, the rest being out of
+    /// sight.
+    fn view(&self, index: usize, stage: &Stage, real: Option<u8>) -> Vec<(Part, Rect)> {
+        let shown = real.or_else(|| self.shown(stage)).unwrap_or(0);
+        let position = stage.workspaces.iter().position(|scene| scene.number == shown).unwrap_or(0);
+        let mut places = self.strip(index, stage, real.is_some());
+        for (n, scene) in stage.workspaces.iter().enumerate() {
+            // The others are next to it, on its sides.
+            let away = (n as i32 - position as i32) * (stage.area.w + stage.pixels(GAP));
+            let rects = match real {
+                Some(_) => scene.windows.iter().map(|w| w.rect).collect(),
+                None => stage.spread(scene),
+            };
+            let windows = scene.windows.iter().zip(rects);
+            places.extend(windows.map(|(w, rect)| (Part::Window(w.id), rect.offset(away, 0))));
+        }
+        places
+    }
 
-        // A long workspace slides sideways, to show the right window.
-        let margin = MARGIN * stage.scale;
-        let slide = |scene: &Scene| {
-            let window = scene.windows.iter().find(|w| Some(w.id) == self.camera.window);
-            let Some(rect) = window.map(|w| w.rect) else { return 0.0 };
-            let left = x + f64::from(rect.x - area.x) * zoom;
-            let right = left + f64::from(rect.w) * zoom;
-            let (least, most) = (f64::from(area.x) + margin, f64::from(area.right()) - margin);
-            if left < least {
-                least - left
-            } else {
-                (most - right).min(0.0).max(least - left)
-            }
+    /// The workspaces in small.
+    fn strip(&self, index: usize, stage: &Stage, is_away: bool) -> Vec<(Part, Rect)> {
+        let area = stage.area;
+        let (card, gap) = (stage.card(), stage.pixels(CARD_GAP));
+        let height = stage.strip_height();
+        let up = if is_away { -height } else { 0 };
+        let count = stage.workspaces.len() as i32;
+        let total = count * card.w + (count - 1) * gap;
+        let (add, margin) = (stage.pixels(ADD), stage.pixels(STRIP_MARGIN));
+        let (first, last) = (area.x + margin, area.right() - 2 * margin - add);
+        // In the middle if everything fits, or else around what must be visible.
+        let x = if total <= last - first && area.x + (area.w + total) / 2 <= last {
+            area.x + (area.w - total) / 2
+        } else if total <= last - first {
+            last - total
+        } else {
+            let shown = self.shown(stage);
+            let wanted = stage.workspaces.iter().position(|scene| Some(scene.number) == shown);
+            let wanted = wanted.unwrap_or(0) as i32 * (card.w + gap);
+            ((first + last - card.w) / 2 - wanted).clamp(last - total, first)
         };
-        let border = (BORDER * stage.scale).round() as i32;
-        stage.view(zoom, (x, y), step, border, slide)
+        let y = area.y + margin + up;
+        let mut places = vec![
+            (Part::Strip(index), Rect { h: height, ..area }.offset(0, up)),
+            (Part::Add(index), Rect::new(last + margin, y + (card.h - add) / 2, add, add)),
+        ];
+        for (n, scene) in stage.workspaces.iter().enumerate() {
+            let card = Rect { x: x + n as i32 * (card.w + gap), y, ..card };
+            places.push((Part::Workspace(scene.number), card));
+            let zoom = f64::from(card.w) / f64::from(area.w.max(1));
+            let corner = (f64::from(card.x), f64::from(card.y));
+            places.extend(scene.windows.iter().filter_map(|w| {
+                // Long workspaces go out of the monitor.
+                let seen = place(w.rect.intersection(&area)?, area, zoom, corner);
+                Some((Part::Mini(w.id), seen))
+            }));
+        }
+        places
     }
 
     /// What is displayed at this point.
     pub fn at(&self, p: Point) -> Option<Choice> {
-        let stage = self.stages.iter().find(|stage| stage.area.contains(p))?;
-        let places: Places = self.far_view(stage).into_iter().collect();
+        let (index, stage) =
+            self.stages.iter().enumerate().find(|(_, stage)| stage.area.contains(p))?;
+        let places: Places = self.view(index, stage, None).into_iter().collect();
         let is_there = |part: Part| places.get(&part).is_some_and(|rect| rect.contains(p));
-        let window = stage.workspaces.iter().find_map(|scene| {
-            let mut windows = scene.windows.iter().rev();
-            let window = windows.find(|w| is_there(Part::Window(w.id)))?;
-            Some(Choice { workspace: scene.number, window: Some(window.id) })
-        });
-        let card = || {
-            let mut scenes = stage.workspaces.iter();
-            let scene = scenes.find(|scene| is_there(Part::Workspace(scene.number)))?;
-            Some(Choice { workspace: scene.number, window: None })
-        };
-        window.or_else(card)
+        if is_there(Part::Strip(index)) {
+            if is_there(Part::Add(index)) {
+                return Some(Choice { workspace: self.unused()?, window: None });
+            }
+            let title = stage.pixels(CARD_TITLE);
+            let is_card = |scene: &&Scene| {
+                let card = places.get(&Part::Workspace(scene.number));
+                card.is_some_and(|card| Rect { h: card.h + title, ..*card }.contains(p))
+            };
+            let scene = stage.workspaces.iter().find(is_card)?;
+            return Some(Choice { workspace: scene.number, window: None });
+        }
+        let shown = self.shown(stage)?;
+        let scene = stage.workspaces.iter().find(|scene| scene.number == shown)?;
+        let window = scene.windows.iter().rev().find(|w| is_there(Part::Window(w.id)))?;
+        Some(Choice { workspace: shown, window: Some(window.id) })
     }
 
     // ----- Choosing -----
@@ -220,13 +271,15 @@ impl Overview {
         choice.map(|choice| self.choose(choice)).is_some()
     }
 
-    /// To the closest window in a direction: first in the same workspace, then in the same
-    /// monitor, then anywhere.
+    /// To the closest window in a direction: first in the same workspace, then in another
+    /// monitor, and in the workspace before or after it at last.
     pub fn step(&mut self, dir: Direction) {
         let targets = self.targets();
         let Some(from) = targets.iter().find(|t| t.choice == self.choice).copied() else {
-            // The mouse is over a workspace, between its windows.
-            self.choose_workspace(self.choice.workspace);
+            // The mouse is over something else than a window.
+            if !self.choose_workspace(self.choice.workspace) {
+                self.choose(self.camera);
+            }
             return;
         };
         let search = |diagonal: bool, wanted: &dyn Fn(&Shown) -> bool| {
@@ -235,53 +288,50 @@ impl Overview {
                 |t: &Shown| Candidate { item: t.choice, rect: t.rect, recency: t.recency };
             neighbor(from.rect, others.map(candidate), dir, diagonal)
         };
-        let next = search(false, &|t| t.choice.workspace == from.choice.workspace)
-            .or_else(|| {
-                // Not further, even if nothing there is exactly in this direction.
-                let scene = self.beside(dir == Direction::Down).filter(|_| !dir.is_horizontal())?;
-                search(true, &|t| t.choice.workspace == scene.number)
-            })
-            .or_else(|| search(true, &|t| t.stage != from.stage));
+        let is_forward = matches!(dir, Direction::Right | Direction::Down);
+        let next = search(true, &|t| t.choice.workspace == from.choice.workspace)
+            .or_else(|| search(true, &|t| t.stage != from.stage))
+            .or_else(|| self.beside(is_forward).map(enter));
         self.choose(next.unwrap_or(from.choice));
     }
 
-    /// To the workspace above or below, on the same monitor.
-    pub fn step_workspace(&mut self, down: bool) {
-        if let Some(choice) = self.beside(down).map(enter) {
+    /// To the workspace before or after it, on the same monitor.
+    pub fn step_workspace(&mut self, forward: bool) {
+        if let Some(choice) = self.beside(forward).map(enter) {
             self.choose(choice);
         }
     }
 
-    /// The workspace above or below, on the same monitor.
-    fn beside(&self, down: bool) -> Option<&Scene> {
-        let is_chosen = |scene: &Scene| scene.number == self.choice.workspace;
+    /// The workspace before or after it, on the same monitor.
+    fn beside(&self, forward: bool) -> Option<&Scene> {
+        let is_chosen = |scene: &Scene| scene.number == self.camera.workspace;
         let stage = self.stages.iter().find(|stage| stage.workspaces.iter().any(is_chosen))?;
         let index = stage.workspaces.iter().position(is_chosen)?;
-        let next = if down { index + 1 } else { index.checked_sub(1)? };
+        let next = if forward { index + 1 } else { index.checked_sub(1)? };
         stage.workspaces.get(next)
     }
 
-    /// Everything that can be chosen: windows, and workspaces without any.
+    /// Everything that can be chosen: the windows in large, and the workspace if it has none.
     fn targets(&self) -> Vec<Shown> {
         let places = self.far();
-        let place = |part: Part| places.get(&part).copied().unwrap_or_default();
         let mut targets = Vec::new();
         for (index, stage) in self.stages.iter().enumerate() {
-            for scene in &stage.workspaces {
-                let shown = |window, rect, recency| Shown {
-                    stage: index,
-                    choice: Choice { workspace: scene.number, window },
-                    rect,
-                    recency,
-                };
-                if scene.windows.is_empty() {
-                    targets.push(shown(None, place(Part::Workspace(scene.number)), 0));
-                }
-                let windows = scene.windows.iter();
-                targets.extend(
-                    windows.map(|w| shown(Some(w.id), place(Part::Window(w.id)), w.recency)),
-                );
+            let number = self.shown(stage);
+            let Some(scene) = stage.workspaces.iter().find(|s| Some(s.number) == number) else {
+                continue;
+            };
+            let shown = |window, rect, recency| Shown {
+                stage: index,
+                choice: Choice { workspace: scene.number, window },
+                rect,
+                recency,
+            };
+            if scene.windows.is_empty() {
+                targets.push(shown(None, stage.room(), 0));
             }
+            targets.extend(scene.windows.iter().filter_map(|w| {
+                Some(shown(Some(w.id), *places.get(&Part::Window(w.id))?, w.recency))
+            }));
         }
         targets
     }
@@ -302,44 +352,102 @@ struct Shown {
 }
 
 impl Stage {
-    /// How far to go, and the distance between two workspaces from there.
-    fn zoom(&self) -> (f64, f64) {
-        let gap = (GAP + TITLE) * self.scale;
-        let count = self.workspaces.len().max(1) as f64;
-        let (first, last) = self.room();
-        let zoom = (last - first - gap * (count - 1.0)) / (count * f64::from(self.area.h.max(1)));
-        (zoom.clamp(MIN_ZOOM, MAX_ZOOM), gap)
+    fn pixels(&self, length: f64) -> i32 {
+        (length * self.scale).round() as i32
     }
 
-    /// From where to where there can be workspaces.
-    fn room(&self) -> (f64, f64) {
-        let (top, bottom) = ((TITLE + GAP) * self.scale, MARGIN * self.scale);
-        (f64::from(self.area.y) + top, f64::from(self.area.bottom()) - bottom)
+    /// A workspace in small, somewhere.
+    fn card(&self) -> Rect {
+        let height = (f64::from(self.area.h) / self.scale * 0.1).clamp(LEAST_CARD, MOST_CARD);
+        let h = self.pixels(height).min(self.area.h / 4).max(1);
+        let w = (f64::from(h) * f64::from(self.area.w) / f64::from(self.area.h.max(1))) as i32;
+        Rect::new(0, 0, w.clamp(1, self.area.w.max(1)), h)
     }
 
-    /// `corner` is where the first workspace goes, and `border` is taken off each side of
-    /// the windows.
-    fn view(
-        &self,
-        zoom: f64,
-        corner: (f64, f64),
-        step: f64,
-        border: i32,
-        slide: impl Fn(&Scene) -> f64,
-    ) -> Vec<(Part, Rect)> {
-        let mut places = Vec::new();
-        for (index, scene) in self.workspaces.iter().enumerate() {
-            let (x, y) = (corner.0, corner.1 + step * index as f64);
-            places.push((Part::Workspace(scene.number), place(self.area, self.area, zoom, (x, y))));
-            let x = x + slide(scene);
-            places.extend(scene.windows.iter().map(|w| {
-                let rect = place(w.rect, self.area, zoom, (x, y));
-                let least = rect.w.min(rect.h) / 4;
-                (Part::Window(w.id), rect.inset(border.min(least)))
-            }));
+    fn strip_height(&self) -> i32 {
+        self.card().h + self.pixels(STRIP_MARGIN + CARD_TITLE + 4.0)
+    }
+
+    /// Where the windows go.
+    fn room(&self) -> Rect {
+        let strip = self.strip_height();
+        let (x, y) = (self.pixels(MARGIN), self.pixels(MARGIN * 0.7));
+        let bottom = self.pixels(TITLE + 6.0);
+        let w = (self.area.w - 2 * x).max(1);
+        let h = (self.area.h - strip - y - bottom).max(1);
+        Rect::new(self.area.x + x, self.area.y + strip + y, w, h)
+    }
+
+    /// Places the windows of a workspace side by side, as large as possible.
+    fn spread(&self, scene: &Scene) -> Vec<Rect> {
+        let room = self.room();
+        let count = scene.windows.len();
+        if count == 0 {
+            return Vec::new();
+        }
+        // As one would read them: from left to right, one line after the other.
+        let mut order: Vec<usize> = (0..count).collect();
+        let line = |rect: Rect| (rect.center().y - self.area.y) * 3 / self.area.h.max(1);
+        order.sort_by_key(|i| {
+            let rect = scene.windows[*i].rect;
+            // What scrolls out of the monitor is on one line.
+            (if rect.h * 3 > self.area.h * 2 { 0 } else { line(rect) }, rect.center().x, *i)
+        });
+        let gap = (f64::from(self.pixels(GAP)), f64::from(self.pixels(TITLE + 10.0)));
+        let best = (1..=count.min(5))
+            .map(|rows| (self.fit(scene, &order, rows, gap, room), rows))
+            .max_by(|a, b| a.0.total_cmp(&b.0));
+        let (zoom, rows) = best.unwrap_or((0.1, 1));
+
+        let mut places = vec![Rect::default(); count];
+        let lines: Vec<&[usize]> = split(&order, rows);
+        let height = |line: &[usize]| {
+            let heights = line.iter().map(|i| f64::from(scene.windows[*i].rect.h));
+            heights.fold(0.0, f64::max) * zoom
+        };
+        let total: f64 =
+            lines.iter().map(|line| height(line)).sum::<f64>() + gap.1 * (rows - 1) as f64;
+        let mut y = f64::from(room.y) + (f64::from(room.h) - total) / 2.0;
+        for line in lines {
+            let widths = line.iter().map(|i| f64::from(scene.windows[*i].rect.w) * zoom);
+            let width = widths.sum::<f64>() + gap.0 * (line.len() - 1) as f64;
+            let mut x = f64::from(room.x) + (f64::from(room.w) - width) / 2.0;
+            let high = height(line);
+            for i in line {
+                let rect = scene.windows[*i].rect;
+                let (w, h) = (f64::from(rect.w) * zoom, f64::from(rect.h) * zoom);
+                let top = y + (high - h) / 2.0;
+                let round = |v: f64| v.round() as i32;
+                places[*i] = Rect::new(round(x), round(top), round(w).max(1), round(h).max(1));
+                x += w + gap.0;
+            }
+            y += high + gap.1;
         }
         places
     }
+
+    /// How large windows can be in so many lines.
+    fn fit(&self, scene: &Scene, order: &[usize], rows: usize, gap: (f64, f64), room: Rect) -> f64 {
+        let lines = split(order, rows);
+        let size = |i: &usize| scene.windows[*i].rect;
+        let mut zoom = MAX_ZOOM;
+        let mut heights = 0.0;
+        for line in &lines {
+            let widths: f64 = line.iter().map(|i| f64::from(size(i).w.max(1))).sum();
+            let free = f64::from(room.w) - gap.0 * (line.len().max(1) - 1) as f64;
+            zoom = zoom.min(free / widths);
+            heights += line.iter().map(|i| f64::from(size(i).h.max(1))).fold(0.0, f64::max);
+        }
+        let free = f64::from(room.h) - gap.1 * (rows - 1) as f64;
+        // Something must be visible, whatever happens.
+        zoom.min(free / heights).max(0.01)
+    }
+}
+
+/// Cuts a list into lines of about the same length.
+fn split(order: &[usize], rows: usize) -> Vec<&[usize]> {
+    let count = order.len();
+    (0..rows).map(|n| &order[count * n / rows..count * (n + 1) / rows]).collect()
 }
 
 /// A rectangle seen from further away. `area` is what has its corner at `to`.
@@ -448,36 +556,37 @@ mod tests {
     }
 
     #[test]
-    fn everything_fits_when_there_are_few_workspaces() {
+    fn workspaces_are_above_the_windows() {
         let far = sample().far();
+        let strip = far[&Part::Strip(0)];
         let cards = [1, 2, 4].map(|n| card(&far, n));
-        assert!(cards.iter().all(|card| AREA.contains_rect(card)), "{cards:?}");
-        // With a title above each one.
-        assert!(cards[0].y >= AREA.y + TITLE as i32);
-        assert_eq!(cards[1].y - cards[0].bottom(), (GAP + TITLE) as i32);
+        assert!(cards.iter().all(|card| strip.contains_rect(card)), "{cards:?} {strip:?}");
+        assert!(strip.contains_rect(&far[&Part::Add(0)]));
         // In the middle, with the shape of the monitor.
-        assert_eq!(cards[0].center().x, AREA.center().x);
+        assert!((cards[1].center().x - AREA.center().x).abs() <= 1);
         let shape = |r: Rect| f64::from(r.w) / f64::from(r.h);
-        assert!((shape(cards[0]) - shape(AREA)).abs() < 0.01);
-        // Windows are inside their workspace, or on its sides for the long one.
-        assert!([1, 2].iter().all(|id| cards[0].contains_rect(&window(&far, *id))));
-        assert!(window(&far, 10).right() < cards[1].x);
-        assert!(window(&far, 14).x > cards[1].right());
-        // There is room for their borders.
-        assert!(window(&far, 2).x - window(&far, 1).right() >= 2 * BORDER as i32);
+        assert!((shape(cards[0]) - shape(AREA)).abs() < 0.03);
+        // Windows are there twice, with their own shape.
+        let (large, small) = (window(&far, 1), far[&Part::Mini(WindowId(1))]);
+        assert!(cards[0].contains_rect(&small));
+        assert!(large.y >= strip.bottom() && AREA.contains_rect(&large));
+        assert!((shape(large) - 940.0 / 980.0).abs() < 0.01 && large.w > 4 * small.w);
+        // The others are out of sight, as is what goes out of the monitor.
+        assert!(!window(&far, 10).intersects(&AREA));
+        assert!(!far.contains_key(&Part::Mini(WindowId(14))));
     }
 
     #[test]
     fn near_is_the_real_place() {
         let mut overview = sample();
         let near = overview.near(false);
-        assert_eq!(card(&near, 1), AREA);
         assert_eq!(window(&near, 2), overview.stages()[0].workspaces[0].windows[1].rect);
-        assert!(!card(&near, 2).intersects(&AREA));
+        assert!(!near[&Part::Strip(0)].intersects(&AREA) && !card(&near, 2).intersects(&AREA));
         // After choosing another workspace, that one has the place.
         overview.choose_workspace(2);
-        assert_eq!(card(&overview.near(true), 2), AREA);
-        assert_eq!(card(&overview.near(false), 1), AREA);
+        let real = overview.stages()[0].workspaces[1].windows[1].rect;
+        assert_eq!(window(&overview.near(true), 11), real);
+        assert!(!window(&overview.near(false), 11).intersects(&AREA));
     }
 
     #[test]
@@ -487,15 +596,14 @@ mod tests {
         for (dir, expected) in [
             (Left, chosen(1, 1)),
             (Right, chosen(1, 2)),
-            (Right, chosen(1, 2)),
-            (Down, chosen(2, 12)),
-            (Right, chosen(2, 13)),
+            // Then to the next workspace.
             (Right, chosen(2, 14)),
-            (Right, chosen(2, 14)),
+            (Left, chosen(2, 13)),
             (Down, empty(4)),
             (Down, empty(4)),
-            (Up, chosen(2, 12)),
-            (Left, chosen(2, 11)),
+            (Up, chosen(2, 14)),
+            (Up, chosen(2, 11)),
+            (Up, chosen(1, 2)),
         ] {
             overview.step(dir);
             assert_eq!(overview.choice(), expected, "{dir:?}");
@@ -503,9 +611,6 @@ mod tests {
             let rect = place_of(&overview, expected);
             assert!(AREA.contains_rect(&rect), "{expected:?} {rect:?}");
         }
-        overview.step_workspace(false);
-        assert_eq!(overview.choice(), chosen(1, 2));
-        overview.step_workspace(false);
         overview.step_workspace(true);
         assert_eq!(overview.choice(), chosen(2, 14));
         assert!(!overview.choose_workspace(3));
@@ -514,49 +619,30 @@ mod tests {
         assert_eq!(overview.choice().action(), Action::FocusWorkspace(4));
     }
 
-    #[test]
-    fn no_workspace_is_skipped() {
-        // The second one has nothing under the window on the right.
-        let stage = Stage {
-            area: AREA,
-            scale: 1.0,
-            workspaces: vec![
-                scene(1, true, vec![actor(1, 10, 940), actor(2, 970, 940)]),
-                scene(2, false, vec![actor(3, 10, 940)]),
-                scene(3, false, Vec::new()),
-            ],
-        };
-        let mut overview = Overview::new(vec![stage], chosen(1, 2));
-        for expected in [chosen(2, 3), empty(3), empty(3)] {
-            overview.step(Direction::Down);
-            assert_eq!(overview.choice(), expected);
-        }
-        overview.step(Direction::Up);
-        assert_eq!(overview.choice(), chosen(2, 3));
-    }
-
     fn place_of(overview: &Overview, choice: Choice) -> Rect {
         let part = choice.window.map_or(Part::Workspace(choice.workspace), Part::Window);
         overview.far()[&part]
     }
 
     #[test]
-    fn the_mouse_finds_windows_then_workspaces() {
+    fn the_mouse_finds_windows_and_workspaces() {
         let mut overview = sample();
         let far = overview.far();
         assert_eq!(overview.at(window(&far, 2).center()), Some(chosen(1, 2)));
         assert_eq!(overview.at(card(&far, 4).center()), Some(empty(4)));
         assert_eq!(overview.at(Point { x: AREA.x + 1, y: AREA.y + 1 }), None);
         assert_eq!(overview.at(Point { x: -5, y: 0 }), None);
+        // A new workspace takes the first free number.
+        assert_eq!(overview.at(far[&Part::Add(0)].center()), Some(empty(3)));
         // Nothing moves under it.
-        overview.point(chosen(2, 14));
+        overview.point(empty(2));
         assert_eq!(overview.far(), far);
-        // Between two windows, the keyboard starts from the last one that was used.
-        let corner = Point { x: card(&far, 1).x, y: card(&far, 1).y };
-        assert_eq!(overview.at(corner), Some(empty(1)));
-        overview.point(empty(1));
+        // Over something else, the keyboard starts with what this is about.
         overview.step(Direction::Left);
-        assert_eq!(overview.choice(), chosen(1, 2));
+        assert_eq!(overview.choice(), chosen(2, 14));
+        overview.point(empty(3));
+        overview.step(Direction::Left);
+        assert_eq!(overview.choice(), chosen(2, 14));
     }
 
     #[test]
@@ -592,10 +678,11 @@ mod tests {
         let mut overview = Overview::new(stages, chosen(1, 2));
         overview.step(Direction::Right);
         assert_eq!(overview.choice(), chosen(3, 50));
-        // At the same height.
+        // The first one still shows what it did.
+        assert!(window(&overview.far(), 2).intersects(&AREA));
         overview.step(Direction::Left);
-        assert_eq!(overview.choice().workspace, 2);
-        let center = card(&overview.far(), 3).center();
+        assert_eq!(overview.choice(), chosen(1, 2));
+        let center = window(&overview.far(), 50).center();
         assert_eq!(overview.at(center), Some(chosen(3, 50)));
     }
 
@@ -612,11 +699,9 @@ mod tests {
         assert!(!motion.is_over(ms(99)));
         assert_eq!(motion.places(start), overview.near(false));
         assert_eq!(motion.places(ms(100)), overview.far());
-        // Half-way, windows are still where they must be in their workspace.
         let half = motion.places(ms(50));
-        let area = card(&half, 1);
-        assert!(area.w < AREA.w && area.w > card(&overview.far(), 1).w);
-        assert!(area.contains_rect(&window(&half, 1)));
+        let (near, far) = (window(&overview.near(false), 1).w, window(&overview.far(), 1).w);
+        assert!((window(&half, 1).w - (near + far) / 2).abs() <= 1);
         // Turning back starts from there, without a jump.
         motion.go(overview.near(false), ms(50));
         assert_eq!(motion.places(ms(50)), half);
@@ -629,9 +714,9 @@ mod tests {
     proptest! {
         #[test]
         fn the_choice_is_always_visible(
-            counts in prop::collection::vec(0usize..7, 1..12),
-            width in 300i32..2500,
-            height in 300i32..1500,
+            counts in prop::collection::vec(0usize..9, 1..12),
+            width in 400i32..2500,
+            height in 400i32..1500,
             scale in prop::sample::select(vec![1.0, 1.25, 1.5, 2.0]),
             steps in prop::collection::vec(0usize..6, 0..30),
         ) {
@@ -640,13 +725,14 @@ mod tests {
             let workspaces = counts.iter().enumerate().map(|(n, count)| {
                 let windows = (0..*count).map(|i| {
                     id += 1;
-                    let x = area.x + (i as i32 - 1) * width / 2;
-                    let rect = Rect::new(x, area.y, width / 2, height);
+                    let (x, y) = (area.x + (i as i32 - 1) * width / 2, area.y + id as i32 % 90);
+                    let rect = Rect::new(x, y, width / 2, height / (1 + id as i32 % 3));
                     Actor { id: WindowId(id), rect, recency: id as u64 }
                 });
                 Scene { number: n as u8 + 1, active: n == 0, windows: windows.collect() }
             });
             let stage = Stage { area, scale, workspaces: workspaces.collect() };
+            let room = stage.room();
             let mut overview = Overview::new(vec![stage], empty(1));
             for step in steps {
                 match step {
@@ -657,13 +743,21 @@ mod tests {
                 let choice = overview.choice();
                 let rect = place_of(&overview, choice);
                 prop_assert!(rect.intersects(&area), "{:?} {:?}", rect, area);
-                let found = overview.at(rect.center());
-                prop_assert!(found.is_some() || !area.contains(rect.center()));
+                prop_assert!(overview.at(rect.center()).is_some());
             }
-            // Workspaces never overlap.
+            // Nothing overlaps.
             let far = overview.far();
             for n in 1..counts.len() as u8 {
-                prop_assert!(card(&far, n).bottom() < card(&far, n + 1).y);
+                prop_assert!(card(&far, n).right() < card(&far, n + 1).x);
+            }
+            let shown = overview.shown(&overview.stages()[0]).unwrap();
+            let windows = &overview.stages()[0].workspaces[usize::from(shown) - 1].windows;
+            let rects: Vec<Rect> = windows.iter().map(|w| far[&Part::Window(w.id)]).collect();
+            for (i, rect) in rects.iter().enumerate() {
+                prop_assert!(room.inset(-3).contains_rect(rect), "{:?} {:?}", rect, room);
+                for other in &rects[..i] {
+                    prop_assert!(!rect.intersects(other), "{:?} {:?}", rect, other);
+                }
             }
         }
     }

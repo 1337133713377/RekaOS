@@ -116,6 +116,11 @@ fn families(binds: &Binds) -> Vec<Family> {
 
     list.extend([
         one(WINDOWS, CloseWindow),
+        one(WINDOWS, MinimizeWindow),
+        one(WINDOWS, HideApp),
+        one(WINDOWS, HideOthers),
+        one(WINDOWS, ShowAll),
+        one(WINDOWS, QuitApp),
         many(WINDOWS, directions(Move), "Déplacer"),
         many(WINDOWS, vec![ConsumeOrExpelLeft, ConsumeOrExpelRight], "Empiler, ou désempiler"),
         one(WINDOWS, ToggleFloating),
@@ -149,13 +154,17 @@ fn families(binds: &Binds) -> Vec<Family> {
         many(WORKSPACES, vec![MoveToScratchpad], "Y ranger la fenêtre, ou l'en sortir"),
         many(WORKSPACES, directions(MoveWorkspaceToMonitor), "Envoyer sur un autre écran"),
         one(PROGRAMS, ShowLauncher),
+        one(PROGRAMS, ShowLaunchpad),
         one(WORKSPACES, ShowOverview),
         one(REKA, ShowBinds),
+        one(REKA, ShowControls),
         one(REKA, ShowPlayer),
         one(REKA, ShowMixer),
         one(REKA, ShowCalendar),
         one(REKA, ShowThemes),
+        one(REKA, ToggleAppearance),
         one(REKA, ToggleBar),
+        one(REKA, ToggleDock),
         one(REKA, ToggleTaskbar),
         one(REKA, OpenConfig),
         one(REKA, ReloadConfig),
@@ -193,17 +202,36 @@ fn program_name(command: &str) -> String {
     }
 }
 
-/// The keys that run an action, such as `Win+Maj+E`.
+/// The keys that run an action, such as `⇧⌘E`.
 pub fn shortcut(
     binds: &Binds,
     action: &Action,
     character: &dyn Fn(u8) -> Option<char>,
 ) -> Option<String> {
     let combos = binds.iter().filter(|(_, a)| *a == action).map(|(combo, _)| combo);
-    let combo = combos.min_by_key(|combo| (combo.is_mouse(), combo.mods, combo.vk))?;
-    let mut keys = names(combo.mods);
-    keys.push(key_name(combo.vk, character));
-    Some(keys.join("+"))
+    combos
+        .min_by_key(|combo| (combo.is_mouse(), combo.mods, combo.vk))
+        .map(|combo| short(*combo, character))
+}
+
+/// A combination, as menus show it. The sign of each modifier is explained in the cheat sheet.
+pub fn short(KeyCombo { mods, vk }: KeyCombo, character: &dyn Fn(u8) -> Option<char>) -> String {
+    let signs = [(mods.ctrl, '⌃'), (mods.alt, '⌥'), (mods.shift, '⇧'), (mods.logo, '⌘')];
+    let mut text: String = signs.iter().filter(|(on, _)| *on).map(|(_, sign)| *sign).collect();
+    let key = match vk {
+        0x08 => "⌫",
+        0x09 => "⇥",
+        0x0D => "↩",
+        0x1B => "⎋",
+        0x24 => "↖",
+        0x23 => "↘",
+        0x2E => "⌦",
+        0x6B => "+",
+        0x6D => "−",
+        _ => &key_name(vk, character),
+    };
+    text.push_str(key);
+    text
 }
 
 // ----- Names of the keys -----
@@ -406,7 +434,7 @@ mod tests {
             ("Win+E", "Ouvrir bar"),
             ("Win+Flèches", "Changer de fenêtre"),
             ("Win+H / K", "Changer de fenêtre"),
-            ("Win+Oem8", "Afficher ou masquer la barre"),
+            ("Win+Oem8", "Afficher ou masquer la barre de menus"),
             ("Win+:", "Quitter Reka et remettre les fenêtres en place"),
         ];
         assert_eq!(rows, expected.map(|(keys, label)| (keys.to_owned(), label.to_owned())));
@@ -416,9 +444,12 @@ mod tests {
     fn shortcut_of_an_action() {
         let binds = binds(&[("Mod+Shift+E", "quit"), ("Mod+X", "quit"), ("Mod+B", "toggle-bar")]);
         let keys = |action: Action| shortcut(&binds, &action, &|_| None);
-        assert_eq!(keys(Action::Quit).as_deref(), Some("Win+X"));
-        assert_eq!(keys(Action::ToggleBar).as_deref(), Some("Win+B"));
+        assert_eq!(keys(Action::Quit).as_deref(), Some("⌘X"));
+        assert_eq!(keys(Action::ToggleBar).as_deref(), Some("⌘B"));
         assert_eq!(keys(Action::ReloadConfig), None);
+        let show = |text: &str| short(KeyCombo::parse(text, ModKey::Super).unwrap(), &|_| None);
+        assert_eq!(show("Super+Shift+Alt+Ctrl+Return"), "⌃⌥⇧⌘↩");
+        assert_eq!((show("Alt+F4"), show("Ctrl+Space")), ("⌥F4".into(), "⌃Espace".into()));
     }
 
     #[test]

@@ -107,6 +107,12 @@ impl Rect {
         Rect::new(x, y, size.w, size.h).fit_into(&self.inset(gap))
     }
 
+    /// Where a menu goes, under the left of its title, or above it in the lower half of this
+    /// rectangle.
+    pub fn dropdown(&self, title: Rect, size: Size, gap: i32) -> Rect {
+        Rect { x: title.x, ..self.popup(title, size, gap) }.fit_into(&self.inset(gap))
+    }
+
     pub const fn offset(&self, dx: i32, dy: i32) -> Rect {
         Rect::new(self.x + dx, self.y + dy, self.w, self.h)
     }
@@ -353,6 +359,10 @@ mod tests {
         assert_eq!(under, Rect::new(420, 50, 200, 300));
         let over = screen.popup(Rect::new(1080, 790, 20, 20), size, 10);
         assert_eq!(over, Rect::new(890, 480, 200, 300));
+        let menu = screen.dropdown(Rect::new(500, 0, 40, 40), size, 10);
+        assert_eq!(menu, Rect::new(500, 50, 200, 300));
+        let menu = screen.dropdown(Rect::new(1080, 790, 20, 20), size, 10);
+        assert_eq!(menu, Rect::new(890, 480, 200, 300));
         // Never larger than the screen.
         let huge = screen.popup(Rect::new(0, 0, 1, 1), Size { w: 5000, h: 5000 }, 10);
         assert_eq!(huge, screen.inset(10));

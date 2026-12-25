@@ -3,12 +3,14 @@
 use std::sync::Arc;
 
 use reka_core::calendar::{Date, Month};
-use reka_core::theme::readable;
+use reka_core::config::Color;
+use reka_core::symbols::Symbol;
 use reka_core::{Config, Point, Rect, Size};
 use serde_json::{json, Value};
 use windows::core::{Result, PCWSTR};
 use windows::Win32::Globalization::{
-    GetLocaleInfoEx, LOCALE_IFIRSTDAYOFWEEK, LOCALE_SMONTHNAME1, LOCALE_SSHORTESTDAYNAME1,
+    GetLocaleInfoEx, LOCALE_IFIRSTDAYOFWEEK, LOCALE_SDAYNAME1, LOCALE_SMONTHNAME1,
+    LOCALE_SSHORTESTDAYNAME1,
 };
 use windows::Win32::System::SystemInformation::GetLocalTime;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
@@ -16,25 +18,25 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::WindowsAndMessaging::WHEEL_DELTA;
 
-use super::canvas::{Align, Area, Canvas, Font, Weight};
+use super::canvas::{Align, Area, Canvas, Weight};
+use super::kit::{self, Kit};
 use super::panel::{Kind, Panel};
 use super::{key, Input, Live, Reaction, Spot, View};
 
-const PADDING: f32 = 14.0;
+const PADDING: f32 = 16.0;
+/// Today in full, at the top.
+const TODAY_HEIGHT: f32 = 62.0;
 /// The name of the month and the arrows, then the names of the days.
-const TITLE_HEIGHT: f32 = 36.0;
-const NAMES_HEIGHT: f32 = 26.0;
-/// Of the numbers of the weeks.
-const WEEK_WIDTH: f32 = 30.0;
-const DAY_WIDTH: f32 = 37.0;
+const TITLE_HEIGHT: f32 = 30.0;
+const NAMES_HEIGHT: f32 = 24.0;
+const DAY_WIDTH: f32 = 39.0;
 const DAY_HEIGHT: f32 = 32.0;
-const ARROW: f32 = 30.0;
-const RADIUS: f32 = 12.0;
-/// Between the panel and what opened it.
-const DISTANCE: f64 = 6.0;
+const ARROW: f32 = 26.0;
+/// Of today.
+const RED: Color = Color { r: 0xff, g: 0x3b, b: 0x30 };
 
-const WIDTH: f32 = 2.0 * PADDING + WEEK_WIDTH + 7.0 * DAY_WIDTH;
-const HEIGHT: f32 = 2.0 * PADDING + TITLE_HEIGHT + NAMES_HEIGHT + 6.0 * DAY_HEIGHT;
+const WIDTH: f32 = 2.0 * PADDING + 7.0 * DAY_WIDTH;
+const HEIGHT: f32 = 2.0 * PADDING + TODAY_HEIGHT + TITLE_HEIGHT + NAMES_HEIGHT + 6.0 * DAY_HEIGHT;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Part {
@@ -51,12 +53,12 @@ impl Part {
     fn area(self) -> Area {
         let arrow = |from_right: f32| {
             let x = WIDTH - PADDING - from_right * (ARROW + 2.0) + 2.0;
-            Area::new(x, PADDING, ARROW, ARROW)
+            Area::new(x, PADDING + TODAY_HEIGHT, ARROW, ARROW)
         };
         match self {
             Self::Title => {
-                let x = PADDING + WEEK_WIDTH;
-                Area::new(x, PADDING, WIDTH - PADDING - 2.0 * (ARROW + 2.0) - x, ARROW)
+                let w = WIDTH - 2.0 * PADDING - 2.0 * (ARROW + 2.0);
+                Area::new(PADDING, PADDING + TODAY_HEIGHT, w, ARROW)
             }
             Self::Previous => arrow(2.0),
             Self::Next => arrow(1.0),
@@ -67,8 +69,9 @@ impl Part {
 /// What the system calls days and months, in the language of the user.
 pub struct Names {
     months: [String; 12],
-    /// From Monday, in two or three letters.
+    /// From Monday, in two or three letters, then in full.
     days: [String; 7],
+    long_days: [String; 7],
     /// The day that starts a week, from 0 for Monday.
     first: u8,
 }
@@ -79,16 +82,20 @@ impl Names {
         Self {
             months: std::array::from_fn(|n| name(LOCALE_SMONTHNAME1 + n as u32)),
             days: std::array::from_fn(|n| name(LOCALE_SSHORTESTDAYNAME1 + n as u32)),
+            long_days: std::array::from_fn(|n| name(LOCALE_SDAYNAME1 + n as u32)),
             first: first.unwrap_or(0),
         }
     }
 
     fn title(&self, month: Month) -> String {
-        let name = &self.months[usize::from(month.month) - 1];
-        let mut letters = name.chars();
-        let first = letters.next().into_iter().flat_map(char::to_uppercase);
-        format!("{} {}", first.chain(letters).collect::<String>(), month.year)
+        format!("{} {}", capitalized(&self.months[usize::from(month.month) - 1]), month.year)
     }
+}
+
+fn capitalized(text: &str) -> String {
+    let mut letters = text.chars();
+    let first = letters.next().into_iter().flat_map(char::to_uppercase);
+    first.chain(letters).collect()
 }
 
 fn name(kind: u32) -> String {
@@ -126,7 +133,7 @@ impl Calendar {
         anchor: Rect,
         config: &Arc<Config>,
     ) -> Result<Self> {
-        let distance = (DISTANCE * spot.scale).round() as i32;
+        let distance = (kit::DISTANCE * spot.scale).round() as i32;
         let mut calendar = Self {
             panel: Panel::new(Kind::Focusable)?,
             config: config.clone(),
@@ -145,8 +152,8 @@ impl Calendar {
     fn draw(&mut self, canvas: &Canvas) -> Result<()> {
         let look = (self.month, today(), self.hovered);
         if self.drawn != Some(look) {
-            let background = Default::default();
-            self.panel.paint(canvas, self.rect, self.scale, background, |canvas| {
+            let pane = kit::pane(&self.config.theme);
+            self.panel.paint_glass(canvas, self.rect, self.scale, &pane, |canvas| {
                 draw(canvas, &self.names, look.0, look.1, look.2, &self.config);
                 Ok(())
             })?;
@@ -212,10 +219,6 @@ impl View for Calendar {
         Reaction::default()
     }
 
-    fn is_clickable(&self, at: Point) -> bool {
-        self.part(at).is_some()
-    }
-
     fn describe(&self) -> Value {
         let place = |part: Part| {
             let area = part.area().to_pixels(self.scale as f32);
@@ -244,63 +247,49 @@ pub fn draw(
     hovered: Option<Part>,
     config: &Config,
 ) {
-    let theme = &config.theme;
-    let family = config.bar.font.as_str();
-    let whole = Area::new(0.0, 0.0, WIDTH, HEIGHT);
-    canvas.fill(whole, RADIUS, theme.surface.alpha(0xfc));
-    canvas.outline(whole, RADIUS, 1.0, theme.overlay);
-    let write = |text: &str, size: f32, weight: Weight, area: Area, align: Align, color| {
-        if let Some(text) = canvas.text(text, Font { family, size, weight }) {
-            canvas.write(&text, area, align, color);
-        }
-    };
+    let kit = Kit::new(canvas, config);
+    let row = |y: f32, h: f32| Area::new(PADDING, y, WIDTH - 2.0 * PADDING, h);
+    // Today, as in a diary.
+    let day = names.long_days[usize::from(today.weekday() % 7)].to_uppercase();
+    kit.write(&day, (11.0, Weight::Bold), row(PADDING - 2.0, 14.0), Align::Left, RED);
+    let number = row(PADDING + 11.0, 38.0);
+    kit.write(&today.day.to_string(), (34.0, Weight::Normal), number, Align::Left, kit.ink(1.0));
+    kit.separator(PADDING, PADDING + TODAY_HEIGHT - 7.0, WIDTH - 2.0 * PADDING);
 
     let title = Part::Title.area();
-    let title = Area { x: title.x + 9.0, w: title.w - 9.0, ..title };
-    write(&names.title(month), 15.0, Weight::Bold, title, Align::Left, theme.text);
-    for (part, glyph) in [(Part::Previous, "\u{e76b}"), (Part::Next, "\u{e76c}")] {
+    let title = Area { x: title.x + 1.0, ..title };
+    kit.write(&names.title(month), (13.5, Weight::Bold), title, Align::Left, kit.ink(1.0));
+    for (part, symbol) in [(Part::Previous, Symbol::Left), (Part::Next, Symbol::Right)] {
+        let area = part.area();
         if hovered == Some(part) {
-            canvas.fill(part.area(), 8.0, theme.overlay.alpha(0xa0));
+            kit.hover(area, area.h / 2.0);
         }
-        if let Some(icon) = canvas.icon(glyph, 11.0) {
-            canvas.write(&icon, part.area(), Align::Center, theme.text);
-        }
+        canvas.symbol(symbol, area.square(11.0), kit.ink(0.8));
     }
 
-    let top = PADDING + TITLE_HEIGHT;
-    let left = PADDING + WEEK_WIDTH;
+    let top = PADDING + TODAY_HEIGHT + TITLE_HEIGHT;
     for column in 0..7u8 {
-        let x = left + f32::from(column) * DAY_WIDTH;
+        let x = PADDING + f32::from(column) * DAY_WIDTH;
         let area = Area::new(x, top, DAY_WIDTH, NAMES_HEIGHT);
-        let name = &names.days[usize::from((names.first + column) % 7)];
-        write(name, 11.5, Weight::Bold, area, Align::Center, theme.muted);
+        let name = capitalized(&names.days[usize::from((names.first + column) % 7)]);
+        kit.write(&name, (10.5, Weight::Bold), area, Align::Center, kit.ink(0.45));
     }
     for (row, week) in month.weeks(names.first).iter().enumerate() {
         let y = top + NAMES_HEIGHT + row as f32 * DAY_HEIGHT;
-        // The one of its Thursday, whatever the first day is.
-        let number = week.iter().find(|day| day.weekday() == 3).map_or(0, |day| day.week());
-        let area = Area::new(PADDING, y, WEEK_WIDTH, DAY_HEIGHT);
-        let faint = theme.muted.alpha(0x90);
-        if let Some(text) =
-            canvas.text(&number.to_string(), Font { family, size: 10.5, weight: Weight::Normal })
-        {
-            canvas.write(&text, area, Align::Center, faint);
-        }
         for (column, day) in week.iter().enumerate() {
-            let x = left + column as f32 * DAY_WIDTH;
-            let area = Area::new(x, y, DAY_WIDTH, DAY_HEIGHT);
-            let (mut color, mut weight) = (theme.text, Weight::Normal);
+            let area = Area::new(PADDING + column as f32 * DAY_WIDTH, y, DAY_WIDTH, DAY_HEIGHT);
+            let is_weekend = day.weekday() >= 5;
+            let (mut color, mut weight) =
+                (kit.ink(if is_weekend { 0.6 } else { 1.0 }), Weight::Medium);
             if day.month() != month {
-                color = theme.overlay;
+                color = kit.ink(0.25);
             }
             if *day == today {
-                let side = DAY_HEIGHT - 3.0;
-                let middle = Area::new(x + (DAY_WIDTH - side) / 2.0, y + 1.5, side, side);
-                canvas.fill(middle, side / 2.0, theme.accent);
-                color = readable(theme.accent, theme.surface, theme.text);
-                weight = Weight::Bold;
+                let disc = area.square(27.0);
+                canvas.pebble(disc, disc.w / 2.0, RED);
+                (color, weight) = (kit::WHITE.alpha(255), Weight::Bold);
             }
-            write(&day.day.to_string(), 13.0, weight, area, Align::Center, color);
+            kit.write(&day.day.to_string(), (13.0, weight), area, Align::Center, color);
         }
     }
 }

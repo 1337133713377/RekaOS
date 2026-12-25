@@ -9,11 +9,14 @@ use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, TryRecvError};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use reka_core::apps::is_same;
+use reka_core::dock::Pin;
+use reka_core::icons;
 use reka_core::image::Image;
-use reka_core::launcher::{search, Entry, Found, History};
+use reka_core::launcher::{search, Entry, Found, History, Target};
 
 use crate::files;
-use crate::programs::{Helper, Program};
+use crate::programs::{self, Helper, Program};
 
 /// After the start of Reka: the session has better things to do at first.
 const START_DELAY: Duration = Duration::from_secs(4);
@@ -32,6 +35,9 @@ struct Known {
     programs: Arc<Vec<Entry>>,
     /// By identifier of what they are for.
     icons: HashMap<String, Arc<Image>>,
+    names: HashMap<String, String>,
+    /// What the taskbar of Windows has, once it was asked for.
+    taskbar: Option<Vec<Pin>>,
     history: History,
 }
 
@@ -46,6 +52,8 @@ pub enum Message {
     Need(u32, Vec<String>),
     /// Something was started, designated by its [`Entry::key`].
     Used(String),
+    /// What the taskbar of Windows has is needed.
+    Taskbar,
 }
 
 impl Catalog {
@@ -62,9 +70,23 @@ impl Catalog {
         self.known().icons.get(id).cloned()
     }
 
+    /// What a program calls itself, once its icon was needed.
+    pub fn name(&self, id: &str) -> Option<String> {
+        self.known().names.get(id).cloned()
+    }
+
+    pub fn taskbar(&self) -> Option<Vec<Pin>> {
+        self.known().taskbar.clone()
+    }
+
     pub fn search(&self, query: &str, entries: &[Entry]) -> Vec<Found> {
         search(query, entries, &self.known().history, now())
     }
+}
+
+/// Of the icons, for a monitor of this scale: large enough for the largest ones.
+pub fn side(scale: f64) -> u32 {
+    (104.0 * scale).ceil() as u32
 }
 
 /// In seconds since 1970.
@@ -148,6 +170,12 @@ impl Worker {
                     ids.into_iter().for_each(|id| self.others.push_front(id));
                 }
                 Ok(Message::Used(key)) => self.record(&key),
+                Ok(Message::Taskbar) => {
+                    let pins = self.ask(Helper::taskbar).unwrap_or_default();
+                    log::info!("{} programs pinned to the taskbar", pins.len());
+                    self.catalog.known().taskbar = Some(pins);
+                    (self.changed)();
+                }
                 Err(RecvTimeoutError::Disconnected) => return,
                 Err(RecvTimeoutError::Timeout) => {}
             }
@@ -213,12 +241,32 @@ impl Worker {
             return;
         };
         let side = self.side;
-        let icon = self.ask(|helper| helper.icon(&id, side)).flatten();
+        let icon = match icons::art_of(&id) {
+            Some(art) => Some(icons::draw(art, side as i32)),
+            None => {
+                let icon = self.ask(|helper| helper.icon(&id, side)).flatten();
+                icon.map(|icon| icons::dress(&icon, side as i32))
+            }
+        };
         self.read.insert(id.clone());
-        if let Some(icon) = icon {
-            self.catalog.known().icons.insert(id, Arc::new(icon));
+        let name = self.name_of(&id);
+        let is_known = {
+            let mut known = self.catalog.known();
+            if let Some(name) = name {
+                known.names.insert(id.clone(), name);
+            }
+            icon.map(|icon| known.icons.insert(id, Arc::new(icon))).is_some()
+        };
+        if is_known {
             (self.changed)();
         }
+    }
+
+    /// The name of its entry in the Start menu, or the one that its file gives.
+    fn name_of(&self, id: &str) -> Option<String> {
+        let is_it = |entry: &&Entry| matches!(&entry.target, Target::Program(e) if is_same(e, id));
+        let listed = self.catalog.programs().iter().find(is_it).map(|entry| entry.name.clone());
+        listed.or_else(|| (!id.starts_with("shell:")).then(|| programs::name_of(id)))
     }
 
     // ----- History -----

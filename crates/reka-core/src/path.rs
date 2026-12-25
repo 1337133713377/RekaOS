@@ -128,6 +128,17 @@ impl Path {
         Self { steps: first.into_iter().chain(lines).chain([Step::Close]).collect() }
     }
 
+    /// Two straight lines, then a curve between them.
+    pub fn curved(corner: Pair, from: Pair, control: [Pair; 2], to: Pair) -> Self {
+        let steps = vec![
+            Step::Move(corner),
+            Step::Line(from),
+            Step::Curve(control[0], control[1], to),
+            Step::Close,
+        ];
+        Self { steps }
+    }
+
     /// Goes on with another line, in the same shape.
     pub fn joined(mut self, other: Self) -> Self {
         let steps = other.steps.into_iter().map(|step| match step {

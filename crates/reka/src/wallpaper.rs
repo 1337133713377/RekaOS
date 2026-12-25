@@ -1,31 +1,61 @@
-//! The wallpaper, whose colors make a theme.
+//! The wallpaper, whose colors make a theme, and which is behind the bar and the Dock.
 
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver};
 
 use reka_core::config::Color;
 use reka_core::tints::Tints;
-use windows::core::Result;
+use reka_core::wallpaper::{Backing, Fit};
+use reka_core::Size;
+use windows::core::{w, PCWSTR};
 use windows::Win32::Graphics::Gdi::{GetSysColor, COLOR_DESKTOP};
 use windows::Win32::System::Com::{CoInitializeEx, COINIT_MULTITHREADED};
+use windows::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_SZ};
 use windows::Win32::UI::WindowsAndMessaging::{
     SystemParametersInfoW, SPI_GETDESKWALLPAPER, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
 };
 
 use crate::files::{stamp, Stamp};
-use crate::ui::decode::decode;
-use crate::{send, Event};
+use crate::ui::decode::decode_with_size;
+use crate::{send, ui, Event};
 
+/// Large enough to look sharp through glass.
+const LONGEST: u32 = 1920;
 /// Large enough for the details that have a color of their own.
-const LONGEST: u32 = 200;
+const DETAILED: Size = Size { w: 200, h: 200 };
 
 /// What the wallpaper is made of. It is different as soon as the wallpaper is.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Source {
     /// The one that was chosen, then the copy that the system makes of it.
     files: Vec<(PathBuf, Stamp)>,
+    fit: Fit,
     /// Around the picture, or everywhere without one.
     color: u32,
+}
+
+/// What it looks like.
+pub struct Look {
+    pub tints: Tints,
+    pub backing: Backing,
+}
+
+/// One of the settings of the desktop, or nothing.
+fn setting(name: PCWSTR) -> String {
+    let mut buffer = [0u16; 16];
+    let mut size = size_of_val(&buffer) as u32;
+    let into = Some(buffer.as_mut_ptr().cast());
+    // SAFETY: the names are null-terminated, and the size of the buffer is given.
+    let result = unsafe {
+        let key = w!(r"Control Panel\Desktop");
+        RegGetValueW(HKEY_CURRENT_USER, key, name, RRF_RT_REG_SZ, None, into, Some(&mut size))
+    };
+    let length = buffer.iter().position(|unit| *unit == 0).unwrap_or(0);
+    if result.is_ok() {
+        String::from_utf16_lossy(&buffer[..length])
+    } else {
+        String::new()
+    }
 }
 
 /// Asks the system. This takes no time.
@@ -50,32 +80,39 @@ pub fn current() -> Source {
         }
     }
     let files = files.into_iter().map(|path| (stamp(&path), path)).map(|(s, p)| (p, s)).collect();
+    let fit = Fit::from_settings(&setting(w!("WallpaperStyle")), &setting(w!("TileWallpaper")));
     // SAFETY: no preconditions.
-    Source { files, color: unsafe { GetSysColor(COLOR_DESKTOP) } }
+    Source { files, fit, color: unsafe { GetSysColor(COLOR_DESKTOP) } }
 }
 
 /// Reads the picture. The thread must have initialized COM.
-fn read(source: &Source) -> Tints {
+fn read(source: &Source) -> Look {
+    let [r, g, b, _] = source.color.to_le_bytes();
+    let (color, fit) = (Color { r, g, b }, source.fit);
     for (path, _) in &source.files {
-        let image = std::fs::read(path).map_err(Into::into).and_then(|file| decode(&file, LONGEST));
-        match image as Result<_> {
-            Ok(image) => return Tints::of(&image),
+        let file = std::fs::read(path).map_err(windows::core::Error::from);
+        match file.and_then(|file| decode_with_size(&file, LONGEST)) {
+            Ok((image, size)) => {
+                let tints = Tints::of(&image.shrunk(DETAILED));
+                let backing = Backing { image: Some(image), size, fit, color };
+                return Look { tints, backing };
+            }
             Err(e) => log::info!("could not read the wallpaper: {e}"),
         }
     }
-    let [r, g, b, _] = source.color.to_le_bytes();
-    Tints::plain(Color { r, g, b })
+    Look { tints: Tints::plain(color), backing: Backing::plain(color) }
 }
 
-/// Reads the colors in another thread, since pictures can be large. They come with
-/// [`Event::Wallpaper`], and to the one who waits for them.
+/// Reads it in another thread, since pictures can be large. Its colors come with
+/// [`Event::Wallpaper`], and to the one who waits for them. The interface gets the rest.
 pub fn look(source: Source) -> Receiver<Tints> {
     let (sender, receiver) = mpsc::channel();
     let thread = std::thread::Builder::new().name("wallpaper".into()).spawn(move || {
         // SAFETY: first COM call of this thread.
         let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
-        let tints = read(&source);
+        let Look { tints, backing } = read(&source);
         log::debug!("wallpaper: {source:?}, {tints:?}");
+        ui::set_backing(backing);
         let _ = sender.send(tints);
         send(Event::Wallpaper(tints));
     });
@@ -100,14 +137,17 @@ mod tests {
         std::fs::write(&good, crate::ui::tray::largest_picture()).unwrap();
         let source = |paths: &[&PathBuf]| Source {
             files: paths.iter().map(|path| ((*path).clone(), stamp(path))).collect(),
+            fit: Fit::Fill,
             color: 0x00_20_80_f0,
         };
         let plain = Tints::plain(Color { r: 0xf0, g: 0x80, b: 0x20 });
-        assert_eq!(read(&source(&[])), plain);
-        assert_eq!(read(&source(&[&missing, &broken])), plain);
+        assert_eq!(read(&source(&[])).tints, plain);
+        let look = read(&source(&[&missing, &broken]));
+        assert_eq!((look.tints, look.backing.image), (plain, None));
         let found = read(&source(&[&missing, &broken, &good]));
-        assert_ne!(found, plain);
-        assert_ne!(found, Tints::default());
+        assert_ne!(found.tints, plain);
+        assert_ne!(found.tints, Tints::default());
+        assert_eq!(found.backing.size, Size { w: 256, h: 256 });
         assert_eq!(current(), current());
         std::fs::remove_dir_all(&dir).unwrap();
     }

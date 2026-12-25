@@ -40,7 +40,13 @@ pub enum Action {
     // Window state
     ToggleFloating,
     ToggleFullscreen,
+    MinimizeWindow,
     CloseWindow,
+    // About all the windows of an application
+    HideApp,
+    HideOthers,
+    ShowAll,
+    QuitApp,
     // For as long as a button of the mouse is held
     MouseMove,
     MouseResize,
@@ -59,12 +65,16 @@ pub enum Action {
     OpenConfig,
     ReloadConfig,
     ToggleBar,
+    ToggleDock,
     ToggleTaskbar,
+    ToggleAppearance,
     ToggleBinds,
     ShowBinds,
     ShowCalendar,
+    ShowControls,
     ShowMixer,
     ShowLauncher,
+    ShowLaunchpad,
     ShowOverview,
     ShowPlayer,
     ShowPowerMenu,
@@ -150,7 +160,12 @@ const SIMPLE: &[(&str, Action, &str)] = &[
     ("toggle-layout", Action::ToggleLayout, "changer la disposition du workspace"),
     ("toggle-floating", Action::ToggleFloating, "fenêtre flottante ou en tuile"),
     ("toggle-fullscreen", Action::ToggleFullscreen, "plein écran"),
+    ("minimize-window", Action::MinimizeWindow, "réduire la fenêtre dans le Dock"),
     ("close-window", Action::CloseWindow, "fermer la fenêtre"),
+    ("hide-app", Action::HideApp, "masquer l'application, dont les fenêtres vont dans le Dock"),
+    ("hide-others", Action::HideOthers, "masquer les autres applications"),
+    ("show-all", Action::ShowAll, "remontrer tout ce qui est dans le Dock"),
+    ("quit-app", Action::QuitApp, "fermer toutes les fenêtres de l'application"),
     (
         "mouse-move",
         Action::MouseMove,
@@ -196,14 +211,22 @@ const SIMPLE: &[(&str, Action, &str)] = &[
     ),
     ("open-config", Action::OpenConfig, "modifier la configuration"),
     ("reload-config", Action::ReloadConfig, "relire la configuration"),
-    ("toggle-bar", Action::ToggleBar, "afficher ou masquer la barre"),
+    ("toggle-bar", Action::ToggleBar, "afficher ou masquer la barre de menus"),
+    ("toggle-dock", Action::ToggleDock, "afficher ou masquer le Dock"),
     ("toggle-taskbar", Action::ToggleTaskbar, "afficher ou masquer la barre des tâches de Windows"),
+    (
+        "toggle-appearance",
+        Action::ToggleAppearance,
+        "passer Windows et ses applications du clair au sombre, ou l'inverse",
+    ),
     ("toggle-binds", Action::ToggleBinds, "suspendre ou reprendre tous les autres raccourcis"),
     ("show-binds", Action::ShowBinds, "afficher ou fermer l'aide-mémoire des raccourcis"),
     ("show-calendar", Action::ShowCalendar, "afficher ou fermer le calendrier"),
+    ("show-controls", Action::ShowControls, "régler le son, le réseau, la luminosité..."),
     ("show-launcher", Action::ShowLauncher, "chercher une application, une fenêtre ou une action"),
+    ("show-launchpad", Action::ShowLaunchpad, "voir toutes les applications"),
     ("show-mixer", Action::ShowMixer, "régler le volume de chaque application"),
-    ("show-overview", Action::ShowOverview, "voir tous les workspaces et leurs fenêtres"),
+    ("show-overview", Action::ShowOverview, "voir toutes les fenêtres et tous les bureaux"),
     ("show-player", Action::ShowPlayer, "afficher ou fermer le lecteur de musique"),
     (
         "show-power-menu",
@@ -271,7 +294,11 @@ impl Action {
                 | Self::ToggleSplit
                 | Self::ToggleFloating
                 | Self::ToggleFullscreen
+                | Self::MinimizeWindow
                 | Self::CloseWindow
+                | Self::HideApp
+                | Self::HideOthers
+                | Self::QuitApp
                 | Self::MouseMove
                 | Self::MouseResize
                 | Self::MoveToWorkspace(_)

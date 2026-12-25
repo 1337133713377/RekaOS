@@ -14,7 +14,8 @@ use windows::Win32::System::DataExchange::{
 use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
 use windows::Win32::System::Ole::CF_UNICODETEXT;
 use windows::Win32::UI::Shell::{
-    ShellExecuteExW, SEE_MASK_FLAG_NO_UI, SEE_MASK_NOASYNC, SHELLEXECUTEINFOW,
+    SHEmptyRecycleBinW, ShellExecuteExW, SEE_MASK_FLAG_NO_UI, SEE_MASK_NOASYNC, SHELLEXECUTEINFOW,
+    SHERB_NOCONFIRMATION, SHERB_NOPROGRESSUI,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AllowSetForegroundWindow, CreateWindowExW, DestroyWindow, ASFW_ANY, HWND_MESSAGE,
@@ -50,6 +51,22 @@ fn open(launch: &Launch) -> Result<()> {
         let _ = AllowSetForegroundWindow(ASFW_ANY);
         ShellExecuteExW(&mut info)
     }
+}
+
+/// Erases what is in the recycle bin, which was confirmed.
+pub fn empty_trash() {
+    in_background("trash", || {
+        let quietly = SHERB_NOCONFIRMATION | SHERB_NOPROGRESSUI;
+        // SAFETY: without any path, this is about every drive. Shell extensions need COM on
+        // this thread.
+        let result = unsafe {
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+            SHEmptyRecycleBinW(None, None, quietly)
+        };
+        if let Err(e) = result {
+            log::warn!("could not empty the recycle bin: {e}");
+        }
+    });
 }
 
 fn in_background(name: &str, f: impl FnOnce() + Send + 'static) {

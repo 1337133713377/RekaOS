@@ -256,6 +256,20 @@ impl Wm {
         self.monitor(&ws.monitor).map(|m| m.info.bounds)
     }
 
+    /// The largest place that a floating window should take: what tiles share on that monitor.
+    pub fn room_for(&self, id: WindowId) -> Option<Rect> {
+        let ws = self.workspaces.get(&self.windows.get(&id)?.workspace)?;
+        let info = &self.monitor(&ws.monitor)?.info;
+        let gap = f64::from(self.options.gaps_outer) * info.scale;
+        Some(info.work.inset(gap.round() as i32))
+    }
+
+    /// Whether the window is on this monitor.
+    pub fn is_on(&self, id: WindowId, monitor: &str) -> bool {
+        let workspace = self.windows.get(&id).and_then(|w| self.workspaces.get(&w.workspace));
+        workspace.is_some_and(|ws| ws.monitor == monitor)
+    }
+
     /// Scale of that monitor.
     pub fn scale_for(&self, id: WindowId) -> Option<f64> {
         let ws = self.workspaces.get(&self.windows.get(&id)?.workspace)?;
@@ -1093,14 +1107,23 @@ impl Wm {
             Action::MoveToWorkspaceSilent(n) => self.move_to_workspace(n, false),
             Action::MoveWorkspaceToMonitor(dir) => self.move_workspace_to_monitor(dir),
             Action::CloseWindow
+            | Action::MinimizeWindow
+            | Action::HideApp
+            | Action::HideOthers
+            | Action::ShowAll
+            | Action::QuitApp
             | Action::Spawn(_)
             | Action::OpenConfig
             | Action::ReloadConfig
             | Action::ToggleBinds
             | Action::ToggleBar
+            | Action::ToggleDock
             | Action::ToggleTaskbar
+            | Action::ToggleAppearance
             | Action::ShowBinds
             | Action::ShowCalendar
+            | Action::ShowControls
+            | Action::ShowLaunchpad
             | Action::ShowMixer
             | Action::ShowThemes
             | Action::SetTheme(_)
@@ -1439,6 +1462,7 @@ impl Wm {
                     work_area: m.info.work,
                     scale: m.info.scale,
                     active_workspace: m.active,
+                    primary: m.info.primary,
                     focused: i == self.focused_monitor,
                 })
                 .collect(),
@@ -1496,6 +1520,7 @@ pub struct MonitorState {
     pub work_area: Rect,
     pub scale: f64,
     pub active_workspace: u8,
+    pub primary: bool,
     pub focused: bool,
 }
 

@@ -15,7 +15,7 @@ fn main() -> windows::core::Result<()> {
 
 #[cfg(windows)]
 mod imp {
-    use std::sync::atomic::{AtomicI32, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 
     use windows::core::{factory, h, w, Result, HSTRING};
     use windows::Foundation::{TimeSpan, TypedEventHandler};
@@ -29,7 +29,11 @@ mod imp {
     use windows::Storage::Streams::{
         DataWriter, InMemoryRandomAccessStream, RandomAccessStreamReference,
     };
-    use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+    use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, RECT, WPARAM};
+    use windows::Win32::Graphics::Gdi::{
+        BeginPaint, CreateSolidBrush, DeleteObject, EndPaint, FillRect, COLOR_WINDOW, HBRUSH,
+        PAINTSTRUCT,
+    };
     use windows::Win32::Media::Audio::{
         eMultimedia, eRender, IAudioClient, IAudioRenderClient, IMMDeviceEnumerator,
         MMDeviceEnumerator, AUDCLNT_SHAREMODE_SHARED, WAVEFORMATEX,
@@ -42,11 +46,20 @@ mod imp {
     use windows::Win32::UI::HiDpi::{
         SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
     };
+    use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_CONTROL};
     use windows::Win32::UI::WindowsAndMessaging::*;
 
     const SECOND: i64 = 10_000_000;
 
     static MIN_WIDTH: AtomicI32 = AtomicI32::new(0);
+    /// It writes in its title what is typed with Ctrl.
+    static SHOWS_KEYS: AtomicBool = AtomicBool::new(false);
+    /// It draws its title bar itself, like browsers do.
+    static OWN_FRAME: AtomicBool = AtomicBool::new(false);
+    /// Of this title bar, and of each of its three buttons.
+    const BAR: i32 = 34;
+    const BUTTON: i32 = 46;
+    const BAR_COLOR: COLORREF = COLORREF(0x00_60_30_20);
 
     pub fn main() -> Result<()> {
         let args: Vec<String> = std::env::args().skip(1).collect();
@@ -67,15 +80,20 @@ mod imp {
         if has("tool") {
             ex_style = WS_EX_TOOLWINDOW;
         }
+        OWN_FRAME.store(has("own-frame"), Ordering::Relaxed);
+        SHOWS_KEYS.store(has("keys"), Ordering::Relaxed);
         // SAFETY: the class and the procedure live as long as the program, and the
         // message is writable.
         unsafe {
             let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
             let instance = GetModuleHandleW(None)?.into();
             let class = WNDCLASSW {
+                style: CS_HREDRAW | CS_VREDRAW,
                 lpfnWndProc: Some(procedure),
                 hInstance: instance,
                 lpszClassName: w!("RekaTestWindow"),
+                // As the system does, one more than the color.
+                hbrBackground: HBRUSH((COLOR_WINDOW.0 + 1) as usize as *mut _),
                 ..Default::default()
             };
             RegisterClassW(&class);
@@ -242,11 +260,66 @@ mod imp {
         file
     }
 
+    /// What is at a point of the screen, for a window that draws its title bar.
+    fn own_hit(h: HWND, l: LPARAM) -> Option<u32> {
+        let mut frame = RECT::default();
+        // SAFETY: `frame` is writable.
+        unsafe { GetWindowRect(h, &mut frame) }.ok()?;
+        let (x, y) = (i32::from(l.0 as i16), i32::from((l.0 >> 16) as i16));
+        if !(frame.top..frame.top + BAR).contains(&y) {
+            return None;
+        }
+        Some(match (frame.right - 1 - x) / BUTTON {
+            0 => HTCLOSE,
+            1 => HTMAXBUTTON,
+            2 => HTMINBUTTON,
+            _ => HTCAPTION,
+        })
+    }
+
+    /// The bar, with lighter buttons on its right.
+    fn paint_bar(h: HWND) {
+        // SAFETY: the structures are writable, and the brushes are released after their use.
+        unsafe {
+            let mut paint = PAINTSTRUCT::default();
+            let dc = BeginPaint(h, &mut paint);
+            let mut area = RECT::default();
+            let _ = GetClientRect(h, &mut area);
+            let light = COLORREF(0x00_c0_c0_c0);
+            for (left, right, color) in
+                [(0, area.right, BAR_COLOR), (area.right - 3 * BUTTON + 6, area.right - 6, light)]
+            {
+                let brush = CreateSolidBrush(color);
+                let inset = if color == light { 8 } else { 0 };
+                let part = RECT { left, top: inset, right, bottom: BAR - inset };
+                FillRect(dc, &part, brush);
+                let _ = DeleteObject(brush.into());
+            }
+            let _ = EndPaint(h, &paint);
+        }
+    }
+
     unsafe extern "system" fn procedure(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
         // SAFETY: the arguments are the ones we received, and with WM_GETMINMAXINFO
         // the last one points to a valid structure.
         unsafe {
             match m {
+                WM_KEYDOWN if SHOWS_KEYS.load(Ordering::Relaxed) => {
+                    let is_letter = (0x30..0x5B).contains(&w.0);
+                    if is_letter && GetKeyState(VK_CONTROL.0.into()) < 0 {
+                        let letter = char::from(w.0 as u8);
+                        let _ = SetWindowTextW(h, &HSTRING::from(format!("ctrl+{letter}")));
+                    }
+                    LRESULT(0)
+                }
+                // Nothing for the system to draw.
+                WM_NCCALCSIZE if OWN_FRAME.load(Ordering::Relaxed) => LRESULT(0),
+                WM_NCHITTEST if OWN_FRAME.load(Ordering::Relaxed) => own_hit(h, l)
+                    .map_or_else(|| DefWindowProcW(h, m, w, l), |hit| LRESULT(hit as isize)),
+                WM_PAINT if OWN_FRAME.load(Ordering::Relaxed) => {
+                    paint_bar(h);
+                    LRESULT(0)
+                }
                 WM_GETMINMAXINFO => {
                     let result = DefWindowProcW(h, m, w, l);
                     let min = &mut (*(l.0 as *mut MINMAXINFO)).ptMinTrackSize;

@@ -22,13 +22,13 @@ theme = "macos"
 # Commandes lancées au démarrage de Reka.
 startup = []
 
-# Icône près de l'horloge de Windows, avec un menu. Un clic droit sur les workspaces de la
-# barre ouvre le même.
+# Icône près de l'horloge de Windows, avec un menu. Un clic droit sur la barre de menus ouvre
+# le même.
 tray-icon = true
 
 # Masque la barre des tâches de Windows tant que Reka est là. Elle revient dans tous les cas
 # en le quittant, et à tout moment avec le raccourci « toggle-taskbar ».
-hide-taskbar = false
+hide-taskbar = true
 
 [layout]
 # Disposition des nouveaux workspaces :
@@ -66,9 +66,18 @@ curve = "ease-out-cubic"
 # Les fenêtres glissent quand on change de workspace.
 workspaces = true
 
-# Contour des fenêtres.
+# Habillage des fenêtres.
+[windows]
+# Barre de titre avec les boutons rouge (fermer), jaune (réduire) et vert (plein écran), à la
+# place de celle de Windows. Les applications qui dessinent leur propre cadre, comme les
+# navigateurs, en ont une au-dessus. Une règle peut l'éviter : title-bar = false.
+title-bars = true
+# Grande ombre autour de chaque fenêtre.
+shadows = true
+
+# Contour de couleur autour des fenêtres, comme sous Hyprland et niri.
 [border]
-enabled = true
+enabled = false
 # Épaisseur en pixels logiques, qui s'ajoute aux espaces. Avec 0, il ne reste que la ligne
 # d'un pixel que Windows 11 sait colorer lui-même.
 width = 3
@@ -81,41 +90,50 @@ width = 3
 # Direction du dégradé, en degrés : 0 va vers la droite, 90 vers le bas.
 angle = 45
 
-# Barre d'état, en haut de chaque écran.
+# Barre de menus, en haut de chaque écran.
 [bar]
 enabled = true
 # "top" ou "bottom"
 position = "top"
 # En pixels logiques, comme les espaces.
-height = 38
-font = "Segoe UI"
+height = 28
+# "Inter" est fournie avec Reka. Toute police installée convient aussi.
+font = "Inter"
 font-size = 13
 
-# Modules, de gauche à droite dans chaque zone. Retirez ceux dont vous ne voulez pas.
+# Modules, de gauche à droite dans chaque zone.
+#   logo        menu du système : réglages, veille, arrêt, et celui de Reka
+#   menus       application active et ses menus : Fichier, Édition, Présentation...
+#   music       tout lecteur qui s'annonce à Windows : Spotify, navigateurs...
+#               (pas VLC 3) ; masqué quand il n'y en a aucun ; clic : pochette, position
+#               dans le morceau et boutons ; clic droit : pause ; molette : précédent, suivant
+#   volume      clic : volume de chaque application et choix de la sortie ; molette :
+#               régler ; clic droit : couper le son
+#   battery     masqué sur un PC sans batterie
+#   network     clic : paramètres réseau
+#   search      recherche d'applications, de fenêtres, d'actions...
+#   controls    centre de contrôle
+#   clock       date et heure ; clic : calendrier
+# Et, pour une barre à la façon de niri :
 #   workspaces  clic : y aller ; molette : précédent, suivant ; clic droit : menu
 #   window      titre de la fenêtre active
-#   music       tout lecteur qui s'annonce à Windows : Spotify, navigateurs...
-#               (pas VLC 3) ; masqué quand il n'y en a aucun ; clic sur le titre :
-#               pochette, position dans le morceau et boutons
 #   cpu, memory clic : gestionnaire des tâches
 #   disk        place libre sur le disque ; clic : stockage
-#   network     clic : paramètres réseau
 #   traffic     débits de réception et d'envoi du réseau
-#   volume      clic : couper le son ; molette : régler ; clic droit : volume de chaque
-#               application et choix de la sortie
-#   battery     masqué sur un PC sans batterie
-#   clock       date et heure ; clic : calendrier
 #   power       verrouiller, mettre en veille, redémarrer, éteindre
 #   custom:nom  ce qu'écrit une commande, voir plus bas
-left = ["workspaces", "window"]
-center = ["music"]
-right = ["cpu", "memory", "network", "volume", "battery", "clock", "power"]
+left = ["logo", "menus"]
+center = []
+right = ["music", "volume", "battery", "network", "search", "controls", "clock"]
 
-# Icônes des fenêtres à côté de leur workspace. Clic : y aller ; clic molette : fermer.
+# Icônes des fenêtres à côté de leur workspace, avec le module workspaces. Clic : y aller ;
+# clic molette : fermer.
 window-icons = true
 
 # Barres qui suivent le son à côté du titre de la musique.
 visualizer = true
+# Boutons précédent, pause et suivant à côté du titre.
+music-buttons = false
 
 # Formats de Windows : "HH:mm:ss" pour les secondes, "dddd d MMMM" pour la date
 # complète, "" pour masquer.
@@ -125,14 +143,14 @@ date-format = "ddd d MMM"
 # Disque du module disk.
 disk = "C:"
 
-# Pour remplacer les couleurs du thème. Deux chiffres de plus règlent l'opacité des deux
-# premières, de 00 (invisible) à ff.
-# background = "#11111b00"
-# module-background = "#1e1e2ef2"
-# foreground = "#cdd6f4"
-# muted = "#9399b2"
-# accent = "#89b4fa"
-# warning = "#f38ba8"
+# Sans ces lignes, la barre est transparente et ses textes sont noirs ou blancs selon le fond
+# d'écran. Deux chiffres de plus règlent l'opacité des deux premières, de 00 (invisible) à ff.
+# background = "#1c1c1ee6"
+# module-background = "#2a2a2cf2"
+# foreground = "#f5f5f7"
+# muted = "#a1a1a6"
+# accent = "#0a84ff"
+# warning = "#ff6961"
 
 # Un module à vous, à ajouter plus haut sous le nom "custom:meteo" : la première ligne
 # qu'écrit la commande, comme dans un terminal. Il est masqué si elle n'écrit rien ou échoue.
@@ -142,6 +160,15 @@ disk = "C:"
 # interval = 900
 # label = "Paris"
 # click = "spawn https://meteofrance.com"
+
+# Dock, en bas de l'écran principal. Un clic droit sur une icône permet de l'y garder.
+[dock]
+enabled = true
+# Taille des icônes en pixels logiques, puis sous la souris : la même pour ne rien grossir.
+size = 50
+magnified-size = 78
+# Le masque tant que la souris ne va pas au bord de l'écran.
+autohide = false
 
 # Lanceur (Mod+D) : cherche les applications, les fenêtres ouvertes et les actions de Reka.
 # Il calcule aussi, ouvre les adresses et exécute les commandes.
@@ -162,7 +189,7 @@ hide-method = "auto"
 
 # Règles par fenêtre. exe, class et title sont des expressions régulières,
 # insensibles à la casse ; toutes celles qui sont présentes doivent correspondre.
-# mode : "tile", "float" ou "ignore". workspace et column-width sont facultatifs.
+# mode : "tile", "float" ou "ignore". workspace, column-width et title-bar sont facultatifs.
 # Elles s'appliquent aux fenêtres au moment où elles s'ouvrent.
 [[rules]]
 exe = '^(calculatorapp|calc)\.exe$'

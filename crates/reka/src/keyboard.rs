@@ -179,6 +179,36 @@ fn is_down(key: VIRTUAL_KEY) -> bool {
     unsafe { GetAsyncKeyState(i32::from(key.0)) < 0 }
 }
 
+/// Presses a combination, and releases it.
+pub fn press(combo: KeyCombo) {
+    let Mods { ctrl, alt, shift, logo } = combo.mods;
+    let held = [(ctrl, VK_CONTROL), (alt, VK_MENU), (shift, VK_SHIFT), (logo, VK_LWIN)];
+    let mut keys: Vec<VIRTUAL_KEY> =
+        held.into_iter().filter(|(on, _)| *on).map(|(_, key)| key).collect();
+    keys.push(VIRTUAL_KEY(combo.vk.into()));
+    let input = |key: VIRTUAL_KEY, up: bool| INPUT {
+        r#type: INPUT_KEYBOARD,
+        Anonymous: INPUT_0 {
+            ki: KEYBDINPUT {
+                wVk: key,
+                // SAFETY: no preconditions. Some programs only look at this one.
+                wScan: unsafe { MapVirtualKeyW(key.0.into(), MAPVK_VK_TO_VSC) } as u16,
+                dwFlags: if up { KEYEVENTF_KEYUP } else { KEYBD_EVENT_FLAGS(0) },
+                dwExtraInfo: SIGNATURE,
+                ..Default::default()
+            },
+        },
+    };
+    let down = keys.iter().map(|key| input(*key, false));
+    let up = keys.iter().rev().map(|key| input(*key, true));
+    let inputs: Vec<INPUT> = down.chain(up).collect();
+    // SAFETY: the inputs are fully initialized and their size is given.
+    let sent = unsafe { SendInput(&inputs, size_of::<INPUT>() as i32) };
+    if sent as usize != inputs.len() {
+        log::warn!("could not press {combo}");
+    }
+}
+
 /// Windows opens the Start menu, or activates the menu bar, when Super or Alt is
 /// pressed and released alone, which is how it looks once we hide the other key.
 /// Pressing a meaningless key in between prevents that.

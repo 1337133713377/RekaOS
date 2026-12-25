@@ -271,6 +271,11 @@ impl Letters {
     }
 }
 
+/// A name to compare with others, whatever its case and its accents are.
+pub fn folded(name: &str) -> String {
+    name.chars().map(fold).collect()
+}
+
 /// The same letter without its case nor its accents.
 fn fold(c: char) -> char {
     match c {
@@ -287,6 +292,16 @@ fn fold(c: char) -> char {
         '‑' | '–' | '—' => '-',
         _ => c.to_lowercase().next().unwrap_or(c),
     }
+}
+
+/// What to write after a text to say which entry it leads to: the end of its name, or all of it.
+pub fn completion(text: &str, name: &str) -> String {
+    let (typed, folded): (Vec<char>, Vec<char>) =
+        (text.chars().map(fold).collect(), name.chars().map(fold).collect());
+    if folded.starts_with(&typed) {
+        return name.chars().skip(typed.len()).collect();
+    }
+    format!(" — {name}")
 }
 
 // ----- What was typed itself -----
@@ -402,6 +417,15 @@ mod tests {
     use super::*;
 
     const DAY: u64 = 86_400;
+
+    #[test]
+    fn texts_are_completed() {
+        assert_eq!(completion("cal", "Calculatrice"), "culatrice");
+        assert_eq!(completion("CALCULATRICE", "Calculatrice"), "");
+        assert_eq!(completion("param", "Paramètres"), "ètres");
+        assert_eq!(completion("vsc", "Visual Studio Code"), " — Visual Studio Code");
+        assert_eq!(folded("Éditeur"), "editeur");
+    }
 
     fn programs(names: &[&str]) -> Vec<Entry> {
         names.iter().map(|name| Entry::program((*name).into(), format!("id:{name}"))).collect()

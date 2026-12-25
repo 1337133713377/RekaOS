@@ -1,7 +1,8 @@
-//! The overview: every workspace at once, with live pictures of the windows.
+//! Mission Control: live pictures of all the windows of a workspace, side by side over the
+//! wallpaper, and every workspace in small above them.
 //!
-//! Each monitor has its own window, over everything but its bar. The system draws the
-//! pictures, so what remains to draw is what goes around them.
+//! Each monitor has its own window, over everything but its bar and the Dock. The system draws
+//! the pictures, so what remains to draw is what goes around them.
 
 use std::collections::HashMap;
 use std::sync::mpsc::Sender;
@@ -12,17 +13,18 @@ use reka_core::bar::{one_line, Command};
 use reka_core::image::Image;
 use reka_core::keys::Mods;
 use reka_core::overview::{
-    Actor, Choice, Motion, Overview as Plan, Part, Places, Scene, Stage, TITLE,
+    Actor, Choice, Motion, Overview as Plan, Part, Places, Scene, Stage, CARD_TITLE, TITLE,
 };
+use reka_core::symbols::Symbol;
 use reka_core::{Action, Config, Direction, Point, Rect, WindowId};
 use serde_json::{json, Value};
 use windows::core::Result;
 use windows::Win32::Foundation::HWND;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 
-use super::canvas::{Align, Area, Canvas, Font, Weight};
+use super::canvas::{Align, Area, Canvas, Weight};
 use super::catalog::{Catalog, Message};
-use super::launcher::icon_side;
+use super::kit::{Kit, BLACK, WHITE};
 use super::panel::{Kind, Panel};
 use super::thumbnail::Thumbnail;
 use super::{key, Input, Live, Reaction, View};
@@ -30,10 +32,12 @@ use crate::window;
 
 /// The window manager moves the real windows below, at the same time: until it is done.
 const HOLD: Duration = Duration::from_millis(80);
-/// Of the borders, from far away and at least, in logical pixels.
-const RING: f64 = 3.0;
+/// Of the line around what is chosen, in logical pixels.
+const RING: f32 = 3.5;
 /// Of the icons, next to the titles.
-const ICON: f32 = 18.0;
+const ICON: f32 = 20.0;
+/// Of the corners of the workspaces in small.
+const CARD_RADIUS: f32 = 7.0;
 /// The mouse must move this much to take a window, in logical pixels.
 const DRAG: f64 = 6.0;
 /// Of a window that the mouse holds: what is behind matters too.
@@ -58,10 +62,14 @@ pub struct Overview {
     pace: Pace,
 }
 
+/// What the wallpaper looks like in a part of the screen.
+pub type Wallpapers<'a> = &'a dyn Fn(Rect) -> Option<Arc<Image>>;
+
 struct Screen {
     panel: Panel,
     area: Rect,
     scale: f64,
+    wallpaper: Option<Arc<Image>>,
     /// The last ones are in front.
     pictures: Vec<Picture>,
     drawn: Option<Look>,
@@ -116,20 +124,22 @@ impl Overview {
         choice: Choice,
         catalog: &Arc<Catalog>,
         messages: &Sender<Message>,
+        wallpaper: Wallpapers,
         config: &Arc<Config>,
     ) -> Result<Self> {
-        let now = Instant::now();
         let has_choice = |stage: &Stage| has_workspace(stage, choice.workspace);
         let main = stages.iter().position(has_choice).unwrap_or(0);
         let screen = |stage: &Stage| {
             let panel = Panel::new(Kind::Opaque)?;
-            let (area, scale) = (stage.area, stage.scale);
-            Ok(Screen { panel, area, scale, pictures: Vec::new(), drawn: None })
+            let (area, scale, wallpaper) = (stage.area, stage.scale, wallpaper(stage.area));
+            Ok(Screen { panel, area, scale, wallpaper, pictures: Vec::new(), drawn: None })
         };
         let screens = stages.iter().map(screen).collect::<Result<Vec<Screen>>>()?;
         let scale = stages.iter().map(|stage| stage.scale).fold(1.0, f64::max);
-        let _ = messages.send(Message::Open(icon_side(scale)));
+        let _ = messages.send(Message::Open(super::catalog::side(scale)));
 
+        // Preparing all this may have taken some time.
+        let now = Instant::now();
         let plan = Plan::new(stages, choice);
         let animations = &config.animations;
         let mut motion =
@@ -293,7 +303,6 @@ impl Overview {
         let held = self.pressed.as_ref().filter(|press| press.dragging);
         let held = held.and_then(|press| press.window);
         let target = self.target().map(|(_, n)| n);
-        let far = self.plan.far();
         for (index, stage) in self.plan.stages().iter().enumerate() {
             let Some(screen) = self.screens.get_mut(index) else { continue };
             screen.choose_pictures(stage, held);
@@ -301,12 +310,16 @@ impl Overview {
                 config: &self.config,
                 catalog: &self.catalog,
                 names: &self.names,
+                index,
                 stage,
+                shown: self.plan.shown(stage),
                 places: &places,
                 pictures: &screen.pictures,
+                wallpaper: screen.wallpaper.clone(),
                 choice: self.plan.choice(),
                 target,
-                distance: distance(stage, &places, &far),
+                held,
+                distance: distance(index, stage, &places),
             };
             let look = Some(painter.look());
             if look != screen.drawn {
@@ -332,31 +345,28 @@ fn close(window: Option<WindowId>) -> Reaction {
 }
 
 /// From 0, as without the overview, to 1.
-fn distance(stage: &Stage, places: &Places, far: &Places) -> f64 {
-    let Some(scene) = stage.workspaces.first() else { return 1.0 };
-    let width = |places: &Places| places.get(&Part::Workspace(scene.number)).map(|r| r.w);
-    let (Some(now), Some(end)) = (width(places), width(far)) else { return 1.0 };
-    let whole = f64::from((stage.area.w - end).max(1));
-    (f64::from(stage.area.w - now) / whole).clamp(0.0, 1.0)
+fn distance(index: usize, stage: &Stage, places: &Places) -> f32 {
+    let Some(strip) = places.get(&Part::Strip(index)) else { return 1.0 };
+    let seen = strip.bottom() - stage.area.y;
+    (seen as f32 / strip.h.max(1) as f32).clamp(0.0, 1.0)
 }
 
 impl Screen {
     /// Pictures have the depth of their creation: when something changes, those that are in
     /// front of it are created again.
     fn choose_pictures(&mut self, stage: &Stage, held: Option<WindowId>) {
-        let cards = stage.workspaces.iter().map(|scene| Part::Workspace(scene.number));
-        let windows = stage.workspaces.iter().flat_map(|scene| &scene.windows);
-        let windows = windows.map(|w| w.id).filter(|id| Some(*id) != held);
+        let all = || stage.workspaces.iter().flat_map(|scene| &scene.windows).map(|w| w.id);
+        let windows = all().filter(|id| Some(*id) != held).map(Part::Window);
         // It can come from another monitor.
         let parts: Vec<Part> =
-            cards.chain(windows.map(Part::Window)).chain(held.map(Part::Window)).collect();
+            all().map(Part::Mini).chain(windows).chain(held.map(Part::Window)).collect();
         let known = self.pictures.iter().map(|picture| picture.part);
         let same = parts.iter().zip(known).take_while(|(a, b)| **a == *b).count();
         self.pictures.truncate(same);
         for part in &parts[same..] {
             let thumbnail = match part {
-                Part::Workspace(_) => Thumbnail::of_desktop(self.panel.hwnd, self.area),
-                Part::Window(id) => Thumbnail::of_window(self.panel.hwnd, *id),
+                Part::Window(id) | Part::Mini(id) => Thumbnail::new(self.panel.hwnd, *id),
+                _ => continue,
             };
             if let Err(e) = &thumbnail {
                 log::debug!("no picture of {part:?}: {e}");
@@ -367,9 +377,10 @@ impl Screen {
 
     fn place_pictures(&mut self, places: &Places, held: Option<WindowId>) {
         for picture in &mut self.pictures {
-            let (Some(rect), Some(thumbnail)) =
-                (places.get(&picture.part), picture.thumbnail.as_mut())
-            else {
+            let Some(thumbnail) = picture.thumbnail.as_mut() else { continue };
+            // What scrolls out of a workspace is not there in small.
+            let Some(rect) = places.get(&picture.part) else {
+                thumbnail.hide();
                 continue;
             };
             let is_held = held.is_some_and(|id| picture.part == Part::Window(id));
@@ -389,13 +400,18 @@ struct Painter<'a> {
     config: &'a Config,
     catalog: &'a Catalog,
     names: &'a HashMap<WindowId, Name>,
+    index: usize,
     stage: &'a Stage,
+    /// The workspace whose windows are in large.
+    shown: Option<u8>,
     places: &'a Places,
     pictures: &'a [Picture],
+    wallpaper: Option<Arc<Image>>,
     choice: Choice,
     target: Option<u8>,
+    held: Option<WindowId>,
     /// See [`distance`].
-    distance: f64,
+    distance: f32,
 }
 
 impl Painter<'_> {
@@ -403,12 +419,10 @@ impl Painter<'_> {
         let windows = || self.stage.workspaces.iter().flat_map(|scene| &scene.windows);
         let names: Vec<_> = windows().map(|w| self.names.get(&w.id).cloned()).collect();
         let icons = windows().map(|w| self.icon(w.id).map(|icon| icon.id()));
+        let cards = self.stage.workspaces.iter().map(|scene| Part::Workspace(scene.number));
+        let parts = self.pictures.iter().map(|p| p.part).chain(cards);
         Look {
-            places: self
-                .pictures
-                .iter()
-                .filter_map(|p| self.places.get(&p.part).copied())
-                .collect(),
+            places: parts.filter_map(|part| self.places.get(&part).copied()).collect(),
             choice: self.choice,
             target: self.target,
             icons: icons.collect(),
@@ -428,115 +442,134 @@ impl Painter<'_> {
         Area::new(x, y, logical(rect.w), logical(rect.h))
     }
 
-    fn font(&self, size: f32, weight: Weight) -> Font<'_> {
-        let bar = &self.config.bar;
-        Font { family: &bar.font, size: bar.font_size * size, weight }
+    fn place(&self, part: Part) -> Option<Area> {
+        self.places.get(&part).map(|rect| self.area(*rect))
     }
 
     fn paint(&self, canvas: &Canvas) -> Result<()> {
+        let kit = Kit::new(canvas, self.config);
+        let whole = self.area(self.stage.area);
+        let part = |alpha: f32| (alpha * self.distance * 255.0) as u8;
+        if let Some(wallpaper) = &self.wallpaper {
+            canvas.image(wallpaper, whole, 0.0);
+        }
+        canvas.fill(whole, 0.0, BLACK.alpha(part(0.12)));
+        if let Some(strip) = self.place(Part::Strip(self.index)) {
+            canvas.fill(strip, 0.0, self.config.theme.base.alpha(part(0.42)));
+            let line = Area { y: strip.bottom() - 1.0, h: 1.0, ..strip };
+            canvas.fill(line, 0.0, WHITE.alpha(part(0.1)));
+        }
         for scene in &self.stage.workspaces {
-            let Some(card) = self.places.get(&Part::Workspace(scene.number)) else { continue };
-            self.paint_card(canvas, scene, self.area(*card));
+            if let Some(card) = self.place(Part::Workspace(scene.number)) {
+                self.paint_card(&kit, scene, card);
+            }
+        }
+        if let Some(add) = self.place(Part::Add(self.index)) {
+            let is_known = |n: u8| self.stage.workspaces.iter().any(|scene| scene.number == n);
+            let is_chosen = self.choice.window.is_none() && !is_known(self.choice.workspace);
+            canvas.pebble(add, 10.0, WHITE.alpha(part(if is_chosen { 0.34 } else { 0.18 })));
+            canvas.symbol(Symbol::Plus, add.square(18.0), kit.ink(0.95 * self.distance));
         }
         for scene in &self.stage.workspaces {
             for actor in &scene.windows {
-                if let Some(rect) = self.places.get(&Part::Window(actor.id)) {
-                    self.paint_window(canvas, actor, self.area(*rect))?;
+                let Some(area) = self.place(Part::Window(actor.id)) else { continue };
+                if area.right() > 0.0 && area.x < whole.right() {
+                    self.paint_window(&kit, actor, area);
                 }
             }
         }
         Ok(())
     }
 
-    fn paint_card(&self, canvas: &Canvas, scene: &Scene, card: Area) {
-        let theme = &self.config.theme;
-        let far = self.distance as f32;
-        canvas.fill(card, 0.0, theme.surface);
-        let is_chosen = scene.number == self.choice.workspace;
-        let is_target = self
-            .target
-            .map_or(is_chosen && self.choice.window.is_none(), |target| target == scene.number);
-        let (width, tint) = if is_target { (3.0, theme.accent) } else { (1.0, theme.overlay) };
-        let width = width * far;
-        if width > 0.0 {
-            canvas.outline(card.inset(-width), 0.0, width, tint);
+    fn paint_card(&self, kit: &Kit, scene: &Scene, card: Area) {
+        let canvas = kit.canvas;
+        canvas.soft_shadow(card.offset(0.0, 1.5), CARD_RADIUS, 4.0, 0.35);
+        match &self.wallpaper {
+            Some(wallpaper) => canvas.image(wallpaper, card, CARD_RADIUS),
+            None => canvas.pebble(card, CARD_RADIUS, self.config.theme.surface),
         }
-
-        // The number, then what the workspace is about.
-        let alpha = (far * 255.0) as u8;
-        let line = Area::new(card.x, card.y - TITLE as f32, card.w, TITLE as f32 - 4.0);
-        let side = 22.0;
-        let name = one_line(&self.config.workspace_name(scene.number));
-        let name = canvas.text(&name, self.font(1.0, Weight::Bold));
-        let wide = name.as_ref().map_or(0.0, |name| name.width + 14.0);
-        // Names can be long, and there is more to say.
-        let badge_width = wide.min(line.w / 3.0).max(side);
-        let badge = Area::new(line.x, line.y + (line.h - side) / 2.0, badge_width, side);
-        let (back, front) =
-            if is_chosen { (theme.accent, theme.base) } else { (theme.overlay, theme.text) };
-        canvas.fill(badge, 6.0, back.alpha(alpha));
-        if let Some(name) = name {
-            canvas.write(&name, badge, Align::Center, front.alpha(alpha));
+        for actor in &scene.windows {
+            let Some(mini) = self.place(Part::Mini(actor.id)) else { continue };
+            canvas.soft_shadow(mini, 2.0, 1.6, 0.4);
+            if !self.is_live(Part::Mini(actor.id)) {
+                self.paint_picture(kit, actor.id, mini, 2.0);
+            }
         }
-
-        let mut rest = Area { x: badge.right() + 10.0, w: line.w - badge.w - 10.0, ..line };
-        let count = match scene.windows.len() {
-            0 | 1 => String::new(),
-            count => format!("{count} fenêtres"),
+        let is_shown = self.shown == Some(scene.number);
+        let is_chosen = self.choice.workspace == scene.number && self.choice.window.is_none();
+        let is_target = self.target == Some(scene.number) || is_chosen;
+        if is_target {
+            canvas.edge(card.inset(-3.0), CARD_RADIUS + 3.0, 3.0, kit.theme.accent);
+        } else if is_shown {
+            canvas.edge(card.inset(-3.0), CARD_RADIUS + 3.0, 2.0, WHITE.alpha(235));
+        }
+        let title = Area {
+            x: card.x - 8.0,
+            y: card.bottom() + 5.0,
+            w: card.w + 16.0,
+            h: CARD_TITLE as f32 - 6.0,
         };
-        if let Some(count) = canvas.text(&count, self.font(0.92, Weight::Normal)) {
-            canvas.write(&count, rest, Align::Right, theme.muted.alpha(alpha));
-            rest.w -= count.width + 12.0;
-        }
-        let chosen = self.choice.window.filter(|_| is_chosen);
-        let shown = chosen.or_else(|| scene.windows.iter().max_by_key(|w| w.recency).map(|w| w.id));
-        let name = shown.and_then(|id| self.names.get(&id));
-        if let Some(icon) = shown.and_then(|id| self.icon(id)).filter(|_| alpha > 100) {
-            canvas.image(&icon, Area::new(rest.x, rest.y + (rest.h - ICON) / 2.0, ICON, ICON), 0.0);
-            rest = Area { x: rest.x + ICON + 8.0, w: rest.w - ICON - 8.0, ..rest };
-        }
-        let title = name.map_or("Workspace vide", |name| name.title.as_str());
-        if let Some(title) = canvas.text(title, self.font(1.0, Weight::Normal)) {
-            let tint = if is_chosen { theme.text } else { theme.muted };
-            canvas.write(&title, rest, Align::Left, tint.alpha(alpha));
+        let weight = if is_shown { Weight::Bold } else { Weight::Medium };
+        let ink = kit.ink(if is_shown || is_target { 1.0 } else { 0.75 });
+        kit.write(&self.name_of(scene.number), (12.0, weight), title, Align::Center, ink);
+    }
+
+    fn name_of(&self, number: u8) -> String {
+        let name = one_line(&self.config.workspace_name(number));
+        if name == number.to_string() {
+            format!("Bureau {number}")
+        } else {
+            name
         }
     }
 
-    fn paint_window(&self, canvas: &Canvas, actor: &Actor, area: Area) -> Result<()> {
-        let theme = &self.config.theme;
-        let border = &self.config.border;
-        let is_chosen = self.choice.window == Some(actor.id);
-        let zoom = f64::from(area.w) * self.stage.scale / f64::from(actor.rect.w.max(1));
-        let real = f64::from(border.drawn_width()) * if border.enabled { zoom } else { 0.0 };
-        let least = if is_chosen { RING } else { 1.0 };
-        let width = real.max(least * self.distance) as f32;
-        let corner = border.radius.unwrap_or_else(window::corner_radius);
-        let radius = (f64::from(corner) * zoom) as f32;
-        let paint = if is_chosen { border.colors.active } else { border.colors.inactive };
-        if width > 0.1 {
-            let around = if radius > 0.0 { radius + width } else { 0.0 };
-            canvas.outline_gradient(area.inset(-width), around, width, paint, border.angle)?;
-        }
+    fn is_live(&self, part: Part) -> bool {
+        self.pictures.iter().any(|p| p.part == part && p.thumbnail.is_some())
+    }
 
-        let is_live = |p: &Picture| p.part == Part::Window(actor.id) && p.thumbnail.is_some();
-        if self.pictures.iter().any(is_live) {
-            return Ok(());
+    fn paint_window(&self, kit: &Kit, actor: &Actor, area: Area) {
+        let canvas = kit.canvas;
+        canvas.soft_shadow(area.offset(0.0, 7.0), 8.0, 13.0, 0.42);
+        let is_held = self.held == Some(actor.id);
+        let is_chosen = self.choice.window == Some(actor.id) && !is_held;
+        if is_chosen && self.distance > 0.5 {
+            canvas.pebble(area.inset(-RING), 6.0, kit.theme.accent);
         }
-        canvas.fill(area, radius, theme.surface);
-        let Some(name) = self.names.get(&actor.id) else { return Ok(()) };
-        let side = 40f32.min(area.w * 0.5).min(area.h * 0.5);
-        let square = Area::new(area.x + (area.w - side) / 2.0, area.y + area.h * 0.3, side, side);
-        match self.icon(actor.id) {
-            Some(icon) => canvas.image(&icon, square, 0.0),
-            None => canvas.fill(square, side / 5.0, theme.overlay),
+        if !self.is_live(Part::Window(actor.id)) {
+            self.paint_picture(kit, actor.id, area, 6.0);
         }
-        if let Some(title) = canvas.text(&name.title, self.font(0.92, Weight::Normal)) {
-            let line = Area::new(area.x + 8.0, square.bottom() + 6.0, area.w - 16.0, 22.0);
-            if line.bottom() <= area.bottom() {
-                canvas.write(&title, line, Align::Center, theme.muted);
-            }
+        let Some(name) = self.names.get(&actor.id).filter(|_| is_chosen && self.distance >= 1.0)
+        else {
+            return;
+        };
+        // Its icon and its title, on a bubble that holds to its bottom.
+        let Some(title) = kit.measure(&one_line(&name.title), 13.0, Weight::Medium) else { return };
+        let icon = self.icon(actor.id);
+        let room = icon.as_ref().map_or(0.0, |_| ICON + 7.0);
+        let most = (area.w + 60.0).max(160.0);
+        let w = (title.width + room + 24.0).min(most);
+        let y = area.bottom() + RING + 3.0;
+        let bubble = Area::new(area.x + (area.w - w) / 2.0, y, w, TITLE as f32 - 6.0);
+        canvas.pebble(bubble, bubble.h / 2.0, kit.theme.surface.alpha(214));
+        let mut inner = bubble.inset(4.0);
+        inner = Area { x: bubble.x + 12.0, w: w - 24.0, ..inner };
+        if let Some(icon) = icon {
+            let square = Area::new(inner.x - 3.0, inner.y, ICON, inner.h).square(ICON);
+            canvas.image(&icon, square, 0.0);
+            inner = Area { x: inner.x + room, w: inner.w - room, ..inner };
         }
-        Ok(())
+        canvas.write(&title, inner, Align::Left, kit.ink(1.0));
+    }
+
+    /// What replaces the picture of a window that the system does not give.
+    fn paint_picture(&self, kit: &Kit, id: WindowId, area: Area, radius: f32) {
+        let canvas = kit.canvas;
+        canvas.pebble(area, radius, self.config.theme.surface);
+        let side = (area.w.min(area.h) * 0.42).min(64.0);
+        match self.icon(id) {
+            Some(icon) => canvas.image(&icon, area.square(side), 0.0),
+            None => canvas.pebble(area.square(side), side / 4.0, kit.ink(0.15)),
+        }
     }
 }
 
@@ -607,10 +640,6 @@ impl View for Overview {
 
     fn is_animated(&self) -> bool {
         !self.motion.is_over(Instant::now()) || self.pressed.as_ref().is_some_and(|p| p.dragging)
-    }
-
-    fn is_clickable(&self, at: Point) -> bool {
-        self.plan.at(at).is_some()
     }
 
     fn choice(&self) -> Option<Choice> {
@@ -698,12 +727,14 @@ impl View for Overview {
                 "id": scene.number,
                 "rect": far.get(&Part::Workspace(scene.number)),
                 "chosen": choice.workspace == scene.number,
+                "shown": self.plan.stages().iter().any(|s| self.plan.shown(s) == Some(scene.number)),
                 "windows": scene.windows.iter().map(window).collect::<Vec<_>>(),
             })
         };
         json!({
             "panel": "overview",
             "moving": self.is_animated(),
+            "add": self.plan.stages().iter().enumerate().map(|(n, _)| far.get(&Part::Add(n))).collect::<Vec<_>>(),
             "workspaces": scenes.map(workspace).collect::<Vec<_>>(),
         })
     }

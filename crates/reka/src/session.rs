@@ -151,8 +151,7 @@ pub fn restore(shell: &Shell, windows: &[Original]) -> usize {
                 log::warn!("could not uncloak {:?}: {e}", w.id);
             }
         }
-        let _ = window::set_border(w.id, window::DEFAULT_BORDER);
-        let _ = window::set_square(w.id, false);
+        window::undress(w.id);
         // The rectangle of a minimized window is not its real position.
         if window::is_minimized(w.id) {
             continue;

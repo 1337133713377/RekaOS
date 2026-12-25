@@ -14,16 +14,20 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use reka_core::anim::{path_is_clear, Animator};
-use reka_core::bar::{self, BarOptions, Scratchpad, Screen, Space};
+use reka_core::apps::{self, OpenWindow, Running};
+use reka_core::bar::{self, Edge, Errand, Scratchpad, Screen, Space};
 use reka_core::config::{Color, HideMethod, Rgba, RuleMode};
+use reka_core::frame::{self, Halo};
+use reka_core::keys::KeyCombo;
 use reka_core::launcher::Launch;
+use reka_core::layout::Tiling;
+use reka_core::menus::MenuKind;
 use reka_core::overview::Choice;
-use reka_core::ring::Ring;
 use reka_core::theme::{Around, Theme};
 use reka_core::tints::Tints;
 use reka_core::wm::{Snapshot, Target, WorkspaceState, SCRATCHPAD};
 use reka_core::{
-    Action, Config, Fullscreen, MonitorInfo, NewWindow, Placement, Point, Rect, Visibility,
+    Action, Config, Fullscreen, MonitorInfo, NewWindow, Placement, Point, Rect, Size, Visibility,
     WindowId, Wm,
 };
 use serde_json::{json, Value};
@@ -40,11 +44,13 @@ use crate::files::{self, Stamp};
 use crate::ipc::{Request, Response, Topic};
 use crate::session::{self, Original};
 use crate::shell::Shell;
-use crate::ui::borders::{self, Border};
+use crate::ui::borders::{self, Border, Dress};
+use crate::ui::titlebar::Title;
 use crate::ui::{Overlay, Spot};
-use crate::window::{self, Class, Margins};
+use crate::window::{self, Caption, Class, Margins};
 use crate::{
-    appearance, keyboard, launch, monitors, mouse, power, ui, wallpaper, Event, WindowEvent,
+    appearance, keyboard, launch, monitors, mouse, power, ui, wallpaper, Event, TitleAction,
+    WindowEvent,
 };
 
 mod grab;
@@ -74,8 +80,13 @@ const DISPLAY_DELAY: Duration = Duration::from_millis(300);
 const SWEEP: Duration = Duration::from_secs(1);
 /// Windows opened this soon after a `spawn` get the focus.
 const SPAWN_GRACE: Duration = Duration::from_secs(5);
+/// Keys wait for the window that must get them: how long at most, and how often to look.
+const TYPING_PATIENCE: Duration = Duration::from_secs(1);
+const TYPING_DELAY: Duration = Duration::from_millis(15);
 /// Longest time spent waiting for the colors of the wallpaper before starting without them.
 const WALLPAPER_DELAY: Duration = Duration::from_millis(700);
+/// How long applications take to open, at most.
+const OPENING: Duration = Duration::from_secs(3);
 /// Attempts at moving a window that does not go where it is told.
 const MAX_ATTEMPTS: u8 = 3;
 
@@ -94,7 +105,24 @@ struct Managed {
     /// What the shell gives its icon for.
     program: Arc<str>,
     original: Original,
+    /// Without what we put above it.
     margins: Margins,
+    /// Whether a rule lets it have our title bar, and whether it does.
+    may_have_title: bool,
+    has_title: bool,
+    caption: Caption,
+    /// Height of the title bar that we put above it, if it is not over its own.
+    title_height: i32,
+    /// Those that the application draws itself.
+    buttons: Option<Size>,
+    /// It covers its monitor: no title bar.
+    is_whole: bool,
+    /// Its own one is above the top of the screen then.
+    hides_caption: bool,
+    /// Where it was before it was made as large as possible, while it floats.
+    unzoomed: Option<Rect>,
+    /// How many times it was brought back from the size that the system calls maximized.
+    unmaximized: u8,
     /// Visible frame we last asked for; `None` when it must be placed again.
     target: Option<Rect>,
     last: Option<Placement>,
@@ -112,8 +140,9 @@ struct Managed {
     accepted: Option<Rect>,
     /// To give applications time while the mouse resizes them.
     asked: Option<Asked>,
-    /// The line that the system draws around it.
+    /// The colors of the line that the system draws around it, and of its title bar.
     border: Option<u32>,
+    caption_color: Option<u32>,
     square: bool,
     /// Where its visible frame is on the screen, for the border that we draw. `None`
     /// when it must have none.
@@ -122,6 +151,47 @@ struct Managed {
 }
 
 impl Managed {
+    /// Height of what we put above it, or less than nothing if the top of the window cannot be
+    /// seen.
+    fn above(&self) -> i32 {
+        match self.caption {
+            _ if !self.is_whole => self.title_height,
+            Caption::Standard(height) if self.hides_caption => -height,
+            _ => 0,
+        }
+    }
+
+    /// How far its window is from what people see of it, our title bar included.
+    fn outer(&self) -> Margins {
+        self.margins.below(self.above())
+    }
+
+    /// What people see of it.
+    fn frame(&self, id: WindowId) -> Option<Rect> {
+        let (above, frame) = (self.above(), window::frame_rect(id)?);
+        Some(Rect { y: frame.y - above, h: frame.h + above, ..frame })
+    }
+
+    /// Moves it so that people see it there.
+    fn place(&self, id: WindowId, frame: Rect) -> windows::core::Result<()> {
+        let is_cut = self.above() < 0;
+        let place = if is_cut { window::place_whole } else { window::place };
+        place(id, frame, &self.outer())
+    }
+
+    /// Prepares it for its next place.
+    fn go_to(&mut self, p: &Placement, others: &[Rect]) {
+        self.is_whole = p.fullscreen.is_some();
+        // Its title bar would be on the monitor above.
+        let is_free = |other: &Rect| {
+            let is_beside = other.right() <= p.rect.x || other.x >= p.rect.right();
+            is_beside || other.y >= p.rect.y
+        };
+        self.hides_caption = self.has_title
+            && p.fullscreen == Some(Fullscreen::Managed)
+            && others.iter().all(is_free);
+    }
+
     fn check_at(&mut self, when: Instant) {
         self.check = Some(self.check.map_or(when, |c| c.min(when)));
     }
@@ -179,13 +249,18 @@ pub struct App {
     borders_supported: bool,
     /// Something with a border moved without us.
     rings_due: bool,
+    /// The monitor where the bar is over the window that covers it.
+    revealed: Option<String>,
     /// The theme of the configuration file, while another one may be tried.
     kept_theme: Theme,
     /// What the wallpaper was when its colors were asked for.
     wallpaper: Option<wallpaper::Source>,
     around: Around,
+    /// Keys to press once their window has the focus, and until when to wait for that.
+    typing: Option<(KeyCombo, Instant)>,
     /// Toggled by the user, until the next start.
     bar_shown: bool,
+    dock_shown: bool,
     hides_taskbar: bool,
     /// Something that the bar shows may have changed.
     bar_due: bool,
@@ -210,7 +285,7 @@ impl App {
         // Loading creates the missing file.
         let first_run = loaded_stamp.is_none();
         let loaded_stamp = loaded_stamp.or_else(|| files::stamp(&config_path));
-        let wm = Wm::new(config.tiling(), usable_monitors(&config.bar, true))
+        let wm = Wm::new(config.tiling(), usable_monitors(&config, true, true))
             .ok_or("no usable monitor")?;
         let now = Instant::now();
         let mut app = Self {
@@ -247,15 +322,18 @@ impl App {
             restoring: None,
             borders_supported: true,
             rings_due: false,
+            revealed: None,
+            typing: None,
             bar_shown: true,
+            dock_shown: true,
             bar_due: true,
             dirty: true,
             quit: false,
         };
+        let tints = app.look_at_wallpaper();
         if app.kept_theme.is_from_wallpaper() {
             // Not to begin with other colors, unless this takes too long.
-            let tints = app.look_at_wallpaper().and_then(|t| t.recv_timeout(WALLPAPER_DELAY).ok());
-            app.around.tints = tints;
+            app.around.tints = tints.and_then(|t| t.recv_timeout(WALLPAPER_DELAY).ok());
         }
         app.wear(app.kept_theme);
         app.configure();
@@ -294,7 +372,7 @@ impl App {
                 self.publish_rings();
             }
             if std::mem::take(&mut self.bar_due) {
-                self.publish_bar();
+                self.publish_desk();
             }
             if !self.is_still() {
                 self.animate();
@@ -330,6 +408,8 @@ impl App {
         self.animator.duration = self.config.animations.duration();
         self.animator.curve = self.config.animations.curve;
         self.wm.set_options(self.config.tiling());
+        let ids: Vec<WindowId> = self.managed.keys().copied().collect();
+        ids.into_iter().for_each(|id| self.look_at_caption(id));
         self.dirty = true;
     }
 
@@ -341,11 +421,8 @@ impl App {
                 self.kept_theme = config.theme_name;
                 let old = std::mem::replace(&mut self.config, Arc::new(config));
                 self.wear(self.kept_theme);
-                if self.kept_theme.is_from_wallpaper() {
-                    self.look_at_wallpaper();
-                }
                 self.configure();
-                if old.bar != self.config.bar {
+                if (&old.bar, &old.dock) != (&self.config.bar, &self.config.dock) {
                     self.on_displays_changed();
                 }
                 if old.hide_taskbar != self.config.hide_taskbar {
@@ -413,9 +490,29 @@ impl App {
             Event::Clicked(action) => self.act(&action),
             Event::Mouse { action, at, wheel } => self.on_mouse(&action, at, wheel),
             Event::Release { canceled } => self.release(canceled),
+            Event::Title(id, action) => self.on_title(id, action),
+            Event::Reveal { monitor, on } => {
+                if on {
+                    self.revealed = Some(monitor);
+                } else {
+                    self.revealed.take_if(|known| *known == monitor);
+                }
+                self.rings_due = true;
+            }
+            Event::Buttons(id, size) => {
+                if let Some(m) = self.managed.get_mut(&id) {
+                    m.buttons = Some(size);
+                    self.rings_due = true;
+                }
+            }
             Event::MouseOver(id) => self.on_mouse_over(id),
             Event::Launch(launch) => self.launch(launch),
             Event::CloseWindow(id) => self.close(id),
+            Event::Program(program, errand) => self.run_errand(&program, errand),
+            Event::Type(combo) => {
+                self.typing = Some((combo, Instant::now() + TYPING_PATIENCE));
+                (self.refocus, self.dirty) = (true, true);
+            }
             Event::SendWindow(id, n) => {
                 self.wm.send(id, n, false);
                 self.dirty = true;
@@ -482,7 +579,7 @@ impl App {
             WindowEvent::Minimized if window::is_minimized(id) => self.on_minimized(id),
             WindowEvent::Appeared => self.on_restored(id),
             WindowEvent::DragStart if self.is_shown(id) && !self.is_held(id) => {
-                if let Some(frame) = window::frame_rect(id) {
+                if let Some(frame) = self.frame(id) {
                     self.animator.cancel(id);
                     self.drag = Some((id, frame));
                 }
@@ -496,7 +593,7 @@ impl App {
                 if event == WindowEvent::Cloaked && m.hidden.is_none() {
                     self.rings_due |= m.ring.take_if(|_| window::is_cloaked(id)).is_some();
                 } else if free && m.ring.is_some() && self.animator.current(id, now).is_none() {
-                    m.ring = window::frame_rect(id);
+                    m.ring = m.frame(id);
                     self.rings_due = true;
                 }
             }
@@ -607,7 +704,7 @@ impl App {
         }
         let Some((dragged, before)) = self.drag.take() else { return };
         self.raised_for = None;
-        let (Some(after), true) = (window::frame_rect(id), dragged == id) else { return };
+        let (Some(after), true) = (self.frame(id), dragged == id) else { return };
         self.dirty = true;
         if !window::is_maximized(id) {
             if self.wm.is_floating(id) {
@@ -654,7 +751,8 @@ impl App {
 
     fn on_displays_changed(&mut self) {
         self.bar_due = true;
-        if !self.wm.set_monitors(usable_monitors(&self.config.bar, self.bar_shown)) {
+        let monitors = usable_monitors(&self.config, self.bar_shown, self.dock_shown);
+        if !self.wm.set_monitors(monitors) {
             return;
         }
         // The system moved windows around on its own.
@@ -676,6 +774,7 @@ impl App {
         let next = checks
             .chain(self.jump.map(|(_, when)| when))
             .chain(self.displays_due)
+            .chain(self.typing.map(|_| Instant::now() + TYPING_DELAY))
             .chain(self.foreground_due.map(|(when, _)| when))
             .chain(self.focus_due.map(|(when, _)| when))
             .chain(self.stack_due.map(|(when, _)| when))
@@ -690,10 +789,17 @@ impl App {
             self.bar_due = true;
             self.poll_config();
             self.check_appearance();
-            if self.config.theme_name.is_from_wallpaper() {
-                self.look_at_wallpaper();
-            }
+            self.look_at_wallpaper();
             self.sweep(now);
+        }
+        if let Some((combo, until)) = self.typing {
+            let foreground = window::foreground();
+            if now >= until {
+                self.typing = None;
+            } else if foreground.is_some() && foreground == self.wm.focused_window() {
+                self.typing = None;
+                keyboard::press(combo);
+            }
         }
         if self.displays_due.is_some_and(|when| now >= when) {
             self.displays_due = None;
@@ -840,7 +946,8 @@ impl App {
             }
             return;
         }
-        let Some(frame) = window::frame_rect(id) else { return };
+        self.look_at_caption(id);
+        let Some(frame) = self.frame(id) else { return };
         if self.animator.current(id, now).is_some() {
             return; // Checked again on arrival.
         }
@@ -869,7 +976,7 @@ impl App {
             // Typically a change of DPI, to which applications react by resizing.
             m.attempts += 1;
             m.margins = Margins::of(id);
-            let _ = window::place(id, target, &m.margins);
+            let _ = m.place(id, target);
             m.check_at(now + SETTLE * u32::from(m.attempts));
         } else if m.accepted != Some(frame) {
             log::debug!("{id:?} insists on {frame:?} instead of {target:?}");
@@ -886,7 +993,21 @@ impl App {
         // A lone tile without gaps can cover the monitor too.
         let covers = self.wm.monitor_bounds().any(|b| frame.contains_rect(&b))
             && (self.wm.is_floating(id) || m.target != Some(frame));
-        let new = if window::is_maximized(id) {
+        let is_maximized = window::is_maximized(id);
+        if is_maximized && m.has_title && m.caption == Caption::Own && m.unmaximized < MAX_ATTEMPTS
+        {
+            // There is no room for our title bar around it: it is made larger in our own way.
+            // Applications also do that when they start, to be as they were the last time.
+            m.unmaximized += 1;
+            m.target = None;
+            let is_wanted = m.since.elapsed() > OPENING;
+            window::unmaximize(id);
+            self.dirty = true;
+            return if is_wanted {
+                self.zoom(id)
+            };
+        }
+        let new = if is_maximized {
             Some(Fullscreen::Maximized)
         } else if current == Some(Fullscreen::Managed) {
             current
@@ -950,6 +1071,13 @@ impl App {
 
         let maximized = window::is_maximized(id);
         let margins = Margins::of(id);
+        let may_have_title = rule.title_bar != Some(false);
+        let scale = self.wm.scale_at(frame.center());
+        let caption = window::caption(id, scale);
+        let has_title = self.config.windows.title_bars && may_have_title;
+        let title_height =
+            if has_title && caption == Caption::Own { title_height(scale) } else { 0 };
+        let frame = Rect { y: frame.y - title_height, h: frame.h + title_height, ..frame };
         let original = Original {
             id,
             pid: window::pid(id),
@@ -968,7 +1096,7 @@ impl App {
         self.wm.add_window(NewWindow {
             id,
             rect: if maximized { rect } else { frame },
-            min_size: window::min_size(id, &margins),
+            min_size: window::min_size(id, &margins.below(title_height)),
             floating,
             target: rule.workspace.map_or(target, Target::Workspace),
             share: rule.column_width,
@@ -981,6 +1109,15 @@ impl App {
                 program: window::program(id).into(),
                 original,
                 margins,
+                may_have_title,
+                has_title,
+                caption,
+                title_height,
+                buttons: None,
+                is_whole: false,
+                hides_caption: false,
+                unzoomed: None,
+                unmaximized: 0,
                 // Floating windows stay where they opened.
                 target: (floating && !maximized).then_some(frame),
                 last: None,
@@ -993,6 +1130,7 @@ impl App {
                 accepted: None,
                 asked: None,
                 border: None,
+                caption_color: None,
                 square: false,
                 ring: None,
                 marked_fullscreen: false,
@@ -1000,6 +1138,9 @@ impl App {
         );
         // Before anything else happens to the window.
         self.save_session();
+        if title_height > 0 {
+            ask_for_buttons(id, scale);
+        }
         if maximized && !floating {
             window::unmaximize(id);
         } else if maximized {
@@ -1029,8 +1170,7 @@ impl App {
             if m.hidden.is_some() {
                 session::restore(&self.shell, &[m.original]);
             } else {
-                let _ = window::set_border(id, window::DEFAULT_BORDER);
-                let _ = window::set_square(id, false);
+                window::undress(id);
             }
         }
         self.wm.remove_window(id);
@@ -1095,6 +1235,10 @@ impl App {
             }
         }
         if let Action::FocusWindow(id) = action {
+            // It may have happened just now.
+            if self.managed.contains_key(id) && window::is_minimized(*id) {
+                self.on_minimized(*id);
+            }
             if self.wm.is_minimized(*id) {
                 self.restoring = Some(*id);
                 window::restore(*id);
@@ -1109,6 +1253,31 @@ impl App {
                         self.close(id);
                     }
                 }
+                Action::MinimizeWindow => {
+                    if let Some(id) = self.wm.focused_window() {
+                        self.minimize(id);
+                    }
+                }
+                Action::HideApp | Action::QuitApp => {
+                    if let Some(app) = self.front_app() {
+                        let is_hiding = *action == Action::HideApp;
+                        let errand = if is_hiding { Errand::Hide } else { Errand::Quit };
+                        self.run_errand(&app.program, errand);
+                    }
+                }
+                Action::HideOthers => {
+                    if let Some(front) = self.front_app() {
+                        let others = self.apps().into_iter();
+                        for app in others.filter(|app| app.program != front.program) {
+                            self.run_errand(&app.program, Errand::Hide);
+                        }
+                    }
+                }
+                Action::ShowAll => {
+                    // Whatever we know about them.
+                    let ids = self.wm.window_ids().into_iter();
+                    ids.filter(|id| window::is_minimized(*id)).for_each(window::restore);
+                }
                 Action::Spawn(command) => self.launch(Launch::command(command)),
                 Action::OpenConfig => {
                     // Files of this kind may have no editor.
@@ -1121,6 +1290,14 @@ impl App {
                 Action::ToggleBar => {
                     self.bar_shown = !self.bar_shown;
                     self.on_displays_changed();
+                }
+                Action::ToggleDock => {
+                    self.dock_shown = !self.dock_shown;
+                    self.on_displays_changed();
+                }
+                Action::ToggleAppearance => {
+                    appearance::set_light(!self.around.is_light);
+                    self.check_appearance();
                 }
                 Action::ToggleTaskbar => {
                     self.hides_taskbar = !self.hides_taskbar;
@@ -1138,6 +1315,7 @@ impl App {
                     let stages = self.wm.stages();
                     self.toggle_panel(Overlay::Overview(stages, choice));
                 }
+                Action::ShowLaunchpad => self.toggle_panel(Overlay::Launchpad),
                 Action::ShowPlayer => self.toggle_panel(Overlay::Player),
                 Action::ShowMixer => self.toggle_panel(Overlay::Mixer),
                 Action::ShowCalendar => self.toggle_panel(Overlay::Calendar),
@@ -1164,6 +1342,63 @@ impl App {
     fn toggle_panel(&mut self, overlay: Overlay) {
         let (work, scale) = self.wm.focused_screen();
         ui::toggle(overlay, Spot { work, scale });
+    }
+
+    // ----- Applications -----
+
+    /// Those that have windows, the oldest ones first.
+    fn apps(&mut self) -> Vec<Running> {
+        let snapshot = self.wm.snapshot();
+        let mut windows: Vec<_> =
+            snapshot.windows.iter().filter_map(|w| Some((self.managed.get(&w.id)?, w))).collect();
+        windows.sort_by_key(|(m, w)| (m.since, w.id));
+        apps::group(windows.into_iter().map(|(m, w)| {
+            let window = OpenWindow {
+                id: w.id,
+                title: window::title(w.id),
+                workspace: w.workspace,
+                focused: w.focused,
+                minimized: w.minimized,
+            };
+            (m.program.clone(), window)
+        }))
+    }
+
+    /// The one that has the focus.
+    fn front_app(&mut self) -> Option<Running> {
+        let focused = self.wm.focused_window()?;
+        self.apps().into_iter().find(|app| app.windows.iter().any(|w| w.id == focused))
+    }
+
+    /// Does something about all the windows of a program.
+    fn run_errand(&mut self, program: &str, errand: Errand) {
+        let app = self.apps().into_iter().find(|app| apps::is_same(&app.program, program));
+        let windows = app.as_ref().map_or(&[][..], |app| &app.windows);
+        match errand {
+            Errand::Activate => match app.as_ref().and_then(Running::wanted) {
+                Some(id) => self.act(&Action::FocusWindow(id)),
+                None => self.launch(Launch::program(program)),
+            },
+            Errand::Open => self.launch(Launch::program(program)),
+            Errand::Hide => {
+                let shown: Vec<WindowId> =
+                    windows.iter().filter(|w| !w.minimized).map(|w| w.id).collect();
+                shown.into_iter().for_each(|id| self.minimize(id));
+            }
+            Errand::Quit => windows.iter().for_each(|w| self.close(w.id)),
+            Errand::Reveal => {
+                let arguments = format!("/select,\"{program}\"");
+                self.launch(Launch { arguments, ..Launch::program("explorer.exe") });
+            }
+            // The Dock knows what it keeps.
+            Errand::Pin(_) => {}
+        }
+    }
+
+    /// The focus goes to another one at once.
+    fn minimize(&mut self, id: WindowId) {
+        window::minimize(id);
+        self.on_minimized(id);
     }
 
     fn close(&self, id: WindowId) {
@@ -1196,6 +1431,7 @@ impl App {
             Topic::Version => Ok(json!(env!("CARGO_PKG_VERSION"))),
             Topic::Monitors => serde_json::to_value(snapshot.monitors),
             Topic::Bar => Ok(ui::view()),
+            Topic::Dock => Ok(ui::dock_view()),
             Topic::Panel => Ok(ui::panel_view()),
             Topic::Theme => Ok(json!({
                 "name": self.config.theme_name.to_string(),
@@ -1239,11 +1475,12 @@ impl App {
         shown.chain(minimized.filter_map(|w| icon(w.id, true))).collect()
     }
 
-    fn publish_bar(&mut self) {
+    /// Tells the interface what it needs to know.
+    fn publish_desk(&mut self) {
         ui::hide_taskbar(self.hides_taskbar);
-        if !self.config.bar.enabled || !self.bar_shown {
-            return ui::publish(&self.config, Vec::new());
-        }
+        let has_bar = self.config.bar.enabled && self.bar_shown;
+        let has_dock = self.config.dock.enabled && self.dock_shown;
+        let apps = self.apps();
         // Games, videos and other windows that are not ours can be fullscreen too.
         let foreign = window::foreground()
             .filter(|id| !self.managed.contains_key(id))
@@ -1266,23 +1503,45 @@ impl App {
                     screen.title = workspace.focused_window.map(window::title).unwrap_or_default();
                 }
             }
+            // The scratchpad first, if it is open.
+            let mut shown = snapshot.workspaces.iter().filter(|w| w.monitor == m.id && w.active);
+            let front = shown.next().map(|workspace| {
+                let window = workspace.focused_window;
+                let state = snapshot.windows.iter().find(|w| Some(w.id) == window);
+                ui::Shown {
+                    window,
+                    is_floating: state.is_some_and(|w| w.floating),
+                    is_fullscreen: state.is_some_and(|w| w.fullscreen.is_some()),
+                    layout: workspace.layout,
+                    workspace: workspace.id,
+                }
+            });
             let is_here = |n: u8| {
                 snapshot.workspaces.iter().any(|w| w.id == n && w.active && w.monitor == m.id)
             };
-            let covered = snapshot.windows.iter().any(|w| {
-                w.visible
-                    && is_here(w.workspace)
-                    && matches!(w.fullscreen, Some(Fullscreen::Managed | Fullscreen::App))
-            });
+            let covers = |what: Fullscreen| {
+                let mut windows = snapshot.windows.iter();
+                windows.any(|w| w.visible && is_here(w.workspace) && w.fullscreen == Some(what))
+            };
+            let is_theirs = covers(Fullscreen::App)
+                || foreign.is_some_and(|foreign| foreign.contains_rect(&m.bounds));
+            let cover = match covers(Fullscreen::Managed) {
+                _ if is_theirs => ui::Cover::Theirs,
+                true => ui::Cover::Ours,
+                false => ui::Cover::Nothing,
+            };
             ui::Place {
                 monitor: m.id.clone(),
                 bounds: m.bounds,
                 scale: m.scale,
-                covered: covered || foreign.is_some_and(|f| f.contains_rect(&m.bounds)),
+                is_primary: m.primary,
+                cover,
                 screen,
+                front: front.unwrap_or_default(),
             }
         });
-        ui::publish(&self.config, places.collect());
+        let places = places.collect();
+        ui::publish(&self.config, ui::Desk { places, apps, has_bar, has_dock });
     }
 
     // ----- Applying the state -----
@@ -1303,7 +1562,7 @@ impl App {
         if let Some((id, _)) = self.drag.filter(|_| self.grab.is_some()) {
             // The mouse can take a window to another workspace.
             if placements.iter().any(|p| p.id == id && p.visibility != Visibility::Visible) {
-                window::raise(id);
+                borders::raise(id);
             }
         }
         self.sync_borders();
@@ -1327,6 +1586,7 @@ impl App {
         let Some(m) = self.managed.get_mut(&p.id) else { return };
         let previous = m.last.replace(*p);
         m.leaving = false;
+        m.go_to(p, &others);
 
         let fullscreen = p.fullscreen == Some(Fullscreen::Managed);
         if m.marked_fullscreen != fullscreen {
@@ -1376,7 +1636,7 @@ impl App {
                     p.rect
                 }
             };
-            if let Err(e) = window::place(p.id, start, &m.margins) {
+            if let Err(e) = m.place(p.id, start) {
                 log::debug!("could not place {:?}: {e}", p.id);
             }
             (m.target, m.ring) = (Some(p.rect), Some(start));
@@ -1417,6 +1677,7 @@ impl App {
         let workspaces_slide = self.workspaces_slide();
         let Some(m) = self.managed.get_mut(&p.id) else { return };
         m.last = Some(*p);
+        m.go_to(p, &others);
         if m.hidden.is_some() {
             return;
         }
@@ -1439,7 +1700,7 @@ impl App {
         if let (Some(from), Some(goal)) = (from, goal) {
             if path_is_clear(&from, &goal, &others) && self.animator.start(p.id, from, goal, now) {
                 let start = Rect { x: from.x, y: from.y, ..goal };
-                let _ = window::place(p.id, start, &m.margins);
+                let _ = m.place(p.id, start);
                 (m.target, m.ring) = (Some(goal), Some(start));
                 m.leaving = true;
                 return;
@@ -1474,7 +1735,7 @@ impl App {
         }
         let from = match (m.hidden, home) {
             (Some(Hidden::Offscreen(rect)), _) => rect,
-            (_, Some(home)) => m.margins.outer(home.rect),
+            (_, Some(home)) => m.outer().outer(home.rect),
             _ => window::outer_rect(id).unwrap_or(m.original.rect),
         };
         m.hidden = Some(Hidden::Offscreen(from));
@@ -1526,8 +1787,7 @@ impl App {
             let displayed: Vec<WindowId> = window::all().into_iter().filter(can_move).collect();
             let low = self.wm.to_raise(&displayed);
             if !low.is_empty() {
-                low.into_iter().for_each(window::raise);
-                borders::restack();
+                low.into_iter().for_each(borders::raise);
             }
         }
         self.stack_due = (delay < SWEEP / 4).then(|| (now + delay, delay * 2));
@@ -1546,14 +1806,28 @@ impl App {
                 m.square = square;
                 let _ = window::set_square(*id, square);
             }
+            // Ours is not always in front of it, for a very short time.
+            let has_caption = m.has_title && matches!(m.caption, Caption::Standard(_));
+            let caption = if has_caption {
+                colorref(frame::tint(&self.config.theme, focused == Some(*id)).into())
+            } else {
+                window::DEFAULT_COLOR
+            };
+            if m.caption_color.unwrap_or(window::DEFAULT_COLOR) != caption {
+                m.caption_color = Some(caption);
+                let _ = window::set_caption(*id, caption);
+            }
+            let has_shadow = self.config.windows.shadows && m.caption != Caption::None;
             let color = match (border.enabled, border.width, focused == Some(*id)) {
-                (false, ..) => window::DEFAULT_BORDER,
+                // There is one with our shadow.
+                (false, ..) if has_shadow => window::NO_BORDER,
+                (false, ..) => window::DEFAULT_COLOR,
                 (true, 0, true) => colorref(border.colors.active.from),
                 (true, 0, false) => colorref(border.colors.inactive.from),
                 // We draw it ourselves.
                 (true, ..) => window::NO_BORDER,
             };
-            if m.border.unwrap_or(window::DEFAULT_BORDER) == color {
+            if m.border.unwrap_or(window::DEFAULT_COLOR) == color {
                 continue;
             }
             m.border = Some(color);
@@ -1567,31 +1841,158 @@ impl App {
         }
     }
 
-    /// Tells which windows have a border, and where they are.
+    /// Tells what windows wear, and where they are.
     fn publish_rings(&mut self) {
         self.rings_due = false;
-        let options = &self.config.border;
+        let border = &self.config.border;
+        let options = &self.config.windows;
         let focused = self.wm.focused_window();
-        let border = |(id, m): (&WindowId, &Managed)| {
-            let frame = m.ring.filter(|_| m.hidden.is_none() && !self.wm.is_minimized(*id))?;
-            if self.wm.fullscreen(*id).is_some() || m.last.is_some_and(|p| p.bare) {
+        let dress = |(id, m): (&WindowId, &Managed)| {
+            if m.hidden.is_some() || self.wm.is_minimized(*id) {
                 return None;
             }
             let scale = self.wm.scale_for(*id)?;
+            let is_active = focused == Some(*id);
+            let is_bare = m.last.is_some_and(|p| p.bare);
+            if let Some(state) = self.wm.fullscreen(*id) {
+                return self.dress_whole(*id, m, state, scale);
+            }
+            let frame = m.ring?;
             let pixels = |length: u16| (f64::from(length) * scale).round() as i32;
-            let width = pixels(options.drawn_width());
-            let radius = pixels(options.radius.unwrap_or_else(window::corner_radius));
-            let colors = &options.colors;
-            (width > 0).then_some(Border {
-                window: *id,
-                ring: Ring { frame, width, radius },
-                paint: if focused == Some(*id) { colors.active } else { colors.inactive },
-                angle: options.angle,
-            })
+            let radius = pixels(border.radius.unwrap_or_else(window::corner_radius));
+            let radius = if is_bare { 0 } else { radius };
+            let width = pixels(border.drawn_width());
+            let colors = &border.colors;
+            let border = (width > 0 && !is_bare).then_some(Border {
+                width,
+                radius,
+                paint: if is_active { colors.active } else { colors.inactive },
+                angle: border.angle,
+            });
+            let height = match m.caption {
+                Caption::Standard(height) => height,
+                Caption::Own => m.title_height,
+                Caption::None => 0,
+            };
+            let title = (m.has_title && height > 0).then(|| Title {
+                radius,
+                is_outside: m.caption == Caption::Own,
+                can_resize: window::is_resizable(*id),
+                buttons: m.buttons,
+                ..plain_title(*id, height, scale, is_active)
+            });
+            let has_shadow = options.shadows && !is_bare && m.caption != Caption::None;
+            let halo = has_shadow.then(|| Halo::new(is_active, radius, scale));
+            let is_plain = border.is_none() && title.is_none() && halo.is_none();
+            (!is_plain).then_some(Dress { window: *id, frame, border, halo, title })
         };
-        let mut borders: Vec<Border> = self.managed.iter().filter_map(border).collect();
-        borders.sort_by_key(|b| b.window);
-        borders::show(borders);
+        let mut dresses: Vec<Dress> = self.managed.iter().filter_map(dress).collect();
+        dresses.sort_by_key(|dress| dress.window);
+        borders::show(dresses, &self.config);
+    }
+
+    // ----- Title bars -----
+
+    /// What goes on a window that covers its monitor.
+    fn dress_whole(
+        &self,
+        id: WindowId,
+        m: &Managed,
+        state: Fullscreen,
+        scale: f64,
+    ) -> Option<Dress> {
+        let bounds = self.wm.bounds_for(id)?;
+        let is_active = self.wm.focused_window() == Some(id);
+        let (frame, height) = match (state, m.caption) {
+            // Over its own title bar.
+            (Fullscreen::Maximized, Caption::Standard(height)) => (window::frame_rect(id)?, height),
+            // Under the bar, when both are called.
+            (Fullscreen::Managed, _) => {
+                let is_here = |name: &&String| self.wm.is_on(id, name);
+                self.revealed.as_ref().filter(is_here)?;
+                let bar = &self.config.bar;
+                let is_above = bar.enabled && self.bar_shown && bar.position == Edge::Top;
+                let y = bounds.y + if is_above { bar.thickness(scale) } else { 0 };
+                (Rect { y, ..bounds }, title_height(scale))
+            }
+            _ => return None,
+        };
+        let title = m.has_title.then(|| plain_title(id, height, scale, is_active))?;
+        Some(Dress { window: id, frame, border: None, halo: None, title: Some(title) })
+    }
+
+    /// What people see of a window, our title bar included.
+    fn frame(&self, id: WindowId) -> Option<Rect> {
+        self.managed.get(&id).and_then(|m| m.frame(id))
+    }
+
+    /// Applications can change the way they show their name, and options too.
+    fn look_at_caption(&mut self, id: WindowId) {
+        let Some(scale) = self.wm.scale_for(id) else { return };
+        let has_titles = self.config.windows.title_bars;
+        let Some(m) = self.managed.get_mut(&id).filter(|m| !m.is_whole) else { return };
+        let caption = window::caption(id, scale);
+        m.has_title = has_titles && m.may_have_title;
+        let is_outside = m.has_title && caption == Caption::Own;
+        let height = if is_outside { title_height(scale) } else { 0 };
+        if (m.caption, m.title_height) == (caption, height) {
+            return;
+        }
+        let was_there = m.title_height > 0;
+        (m.caption, m.title_height) = (caption, height);
+        if !was_there && height > 0 {
+            ask_for_buttons(id, scale);
+        }
+        // It has to leave some room for it, or takes it back.
+        m.target = None;
+        if let Some(frame) = m.frame(id).filter(|_| self.wm.is_floating(id)) {
+            m.target = Some(frame);
+            self.wm.float_moved(id, frame);
+        }
+        (self.dirty, self.rings_due) = (true, true);
+    }
+
+    fn on_title(&mut self, id: WindowId, action: TitleAction) {
+        if !self.is_shown(id) {
+            return;
+        }
+        match action {
+            TitleAction::Close => return self.close(id),
+            TitleAction::Minimize => return self.minimize(id),
+            _ => self.act(&Action::FocusWindow(id)),
+        }
+        match action {
+            TitleAction::FullScreen => self.act(&Action::ToggleFullscreen),
+            TitleAction::Zoom => self.zoom(id),
+            TitleAction::Hold(at) => self.hold(id, at, false),
+            TitleAction::Resize(at) => self.hold(id, at, true),
+            TitleAction::Menu(at) => {
+                self.publish_desk();
+                ui::show_menu(MenuKind::Window, Rect::new(at.x, at.y, 1, 1));
+            }
+            TitleAction::Close | TitleAction::Minimize => {}
+        }
+    }
+
+    /// Makes a window as large as possible, or brings it back.
+    fn zoom(&mut self, id: WindowId) {
+        self.wm.focus(id);
+        if self.wm.fullscreen(id).is_some() {
+            return self.act(&Action::ToggleFullscreen);
+        }
+        if !self.wm.is_floating(id) {
+            let is_scrolling = matches!(self.wm.layout_of(id), Some(Tiling::Scrolling(_)));
+            let whole = Action::ToggleFullscreen;
+            return self.act(if is_scrolling { &Action::MaximizeColumn } else { &whole });
+        }
+        let (Some(frame), Some(room)) = (self.frame(id), self.wm.room_for(id)) else { return };
+        let Some(m) = self.managed.get_mut(&id) else { return };
+        let before = m.unzoomed.take().filter(|_| frame == room);
+        if before.is_none() {
+            m.unzoomed = Some(frame);
+        }
+        self.wm.float_moved(id, before.unwrap_or(room));
+        self.dirty = true;
     }
 
     /// Moves everything to where it must be now.
@@ -1602,22 +2003,66 @@ impl App {
             if frame.done && m.leaving {
                 self.hide(frame.id);
             } else if frame.done {
-                let _ = window::place(frame.id, frame.rect, &m.margins);
+                let _ = m.place(frame.id, frame.rect);
             } else {
-                let _ = window::slide(frame.id, frame.rect, &m.margins);
+                let _ = window::slide(frame.id, frame.rect, &m.outer());
             }
         }
         self.publish_rings();
     }
 }
 
-/// Connected monitors, without the room taken by the bar.
-fn usable_monitors(bar: &BarOptions, shown: bool) -> Vec<MonitorInfo> {
+/// Connected monitors, without the room taken by the bar and the Dock.
+fn usable_monitors(config: &Config, has_bar: bool, has_dock: bool) -> Vec<MonitorInfo> {
     let mut monitors = monitors::list();
-    if bar.enabled && shown {
-        monitors.iter_mut().for_each(|m| bar.reserve(m));
+    if config.bar.enabled && has_bar {
+        monitors.iter_mut().for_each(|m| config.bar.reserve(m));
+    }
+    if config.dock.enabled && has_dock {
+        monitors.iter_mut().filter(|m| m.primary).for_each(|m| config.dock.reserve(m));
     }
     monitors
+}
+
+/// The title bar of a window that covers its monitor. The others add something to it.
+fn plain_title(id: WindowId, height: i32, scale: f64, is_active: bool) -> Title {
+    let (can_minimize, can_zoom) = window::abilities(id);
+    Title {
+        text: window::title(id),
+        height,
+        radius: 0,
+        scale,
+        is_outside: false,
+        is_active,
+        can_minimize,
+        can_zoom,
+        can_resize: false,
+        buttons: None,
+    }
+}
+
+/// Of our title bar, in pixels.
+fn title_height(scale: f64) -> i32 {
+    (f64::from(frame::HEIGHT) * scale).round() as i32
+}
+
+/// Looks for the buttons that an application draws itself, without waiting for it. They come
+/// with [`Event::Buttons`].
+fn ask_for_buttons(id: WindowId, scale: f64) {
+    /// Applications may not be ready at first.
+    const ATTEMPTS: [Duration; 3] =
+        [Duration::from_millis(150), Duration::from_millis(900), Duration::from_secs(4)];
+    let ask = move || {
+        for delay in ATTEMPTS {
+            std::thread::sleep(delay);
+            if let Some(size) = window::own_buttons(id, scale) {
+                return crate::send(Event::Buttons(id, size));
+            }
+        }
+    };
+    if let Err(e) = std::thread::Builder::new().name("buttons".into()).spawn(ask) {
+        log::error!("could not start a thread: {e}");
+    }
 }
 
 fn colorref(c: Rgba) -> u32 {

@@ -24,12 +24,14 @@ pub mod wallpaper;
 pub mod window;
 
 use std::sync::mpsc::Sender;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
+use reka_core::bar::Errand;
+use reka_core::keys::KeyCombo;
 use reka_core::launcher::Launch;
 use reka_core::theme::Theme;
 use reka_core::tints::Tints;
-use reka_core::{Action, Point, WindowId};
+use reka_core::{Action, Point, Size, WindowId};
 
 /// Everything the window manager thread reacts to.
 #[derive(Debug)]
@@ -45,6 +47,10 @@ pub enum Event {
     /// Something was chosen in the launcher.
     Launch(Launch),
     CloseWindow(WindowId),
+    /// About all the windows of a program.
+    Program(Arc<str>, Errand),
+    /// Keys to press in the window that has the focus.
+    Type(KeyCombo),
     /// To a workspace, without following it.
     SendWindow(WindowId, u8),
     /// An action, with a button or the wheel of the mouse, there.
@@ -57,6 +63,15 @@ pub enum Event {
     Release {
         canceled: bool,
     },
+    /// Something was done with the title bar of a window.
+    Title(WindowId, TitleAction),
+    /// The bar comes over the window that covers a monitor, or goes away again.
+    Reveal {
+        monitor: String,
+        on: bool,
+    },
+    /// The size of the buttons that an application draws itself, in its corner.
+    Buttons(WindowId, Size),
     /// The mouse entered another window.
     MouseOver(WindowId),
     /// A panel of ours has no use for the focus anymore.
@@ -66,6 +81,21 @@ pub enum Event {
     /// The colors of the wallpaper.
     Wallpaper(Tints),
     Request(ipc::Request, Sender<ipc::Response>),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TitleAction {
+    Close,
+    Minimize,
+    FullScreen,
+    /// As large as possible, or back.
+    Zoom,
+    /// The mouse takes the window from this point of the screen, until [`Event::Release`].
+    Hold(Point),
+    /// The same with its edges.
+    Resize(Point),
+    /// Opens its menu there.
+    Menu(Point),
 }
 
 /// Hints only: they are delivered late, so the handler always checks the actual

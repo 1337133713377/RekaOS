@@ -34,6 +34,7 @@ pub enum Topic {
     Workspaces,
     Monitors,
     Bar,
+    Dock,
     /// The panel that is open over the rest.
     Panel,
     /// The current theme and its colors, for other programs to use the same.

@@ -5,10 +5,10 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use reka_core::action::Action;
-use reka_core::bar::{Command, Icon};
+use reka_core::bar::{Command, Volume};
 use reka_core::image::Image;
 use reka_core::mixer::{Eager, Mixer, Row, Target};
-use reka_core::theme::readable;
+use reka_core::symbols::Symbol;
 use reka_core::{Config, Point, Rect, Size};
 use serde_json::{json, Value};
 use windows::core::Result;
@@ -16,39 +16,38 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     VK_DOWN, VK_END, VK_ESCAPE, VK_HOME, VK_LEFT, VK_M, VK_RETURN, VK_RIGHT, VK_SPACE, VK_UP,
 };
 
-use super::bar::glyph;
-use super::canvas::{Align, Area, Canvas, Font, Weight};
+use super::canvas::{Align, Area, Canvas, Weight};
 use super::catalog::{Catalog, Message};
-use super::launcher::icon_side;
+use super::kit::{self, Kit};
 use super::panel::{Kind, Panel};
 use super::{key, Input, Live, Reaction, Spot, View};
 
-const WIDTH: f32 = 350.0;
-const PADDING: f32 = 8.0;
-/// Of the lines with a volume, when there is enough room for all of them, and at least.
-const HIGH: f32 = 52.0;
-const LOW: f32 = 36.0;
+const WIDTH: f32 = 316.0;
+const PADDING: f32 = 12.0;
+/// Of the title, and of the names of the parts.
+const TITLE: f32 = 26.0;
+const HEADING: f32 = 24.0;
+/// Of the line of the whole computer.
+const MASTER: f32 = 34.0;
+/// Of the lines of the applications, when there is enough room for all of them, and at least.
+const HIGH: f32 = 46.0;
+const LOW: f32 = 34.0;
+/// Of the other lines.
 const LINE: f32 = 34.0;
-const SEPARATOR: f32 = 9.0;
+const SEPARATOR: f32 = 13.0;
 /// Room for the icon, which mutes.
-const ICON_WIDTH: f32 = 46.0;
-const ICON: f32 = 24.0;
-/// Room for the volume in figures.
-const PERCENT_WIDTH: f32 = 52.0;
-const RADIUS: f32 = 10.0;
-/// Between the panel and what it belongs to.
-const DISTANCE: f64 = 6.0;
+const ICON_WIDTH: f32 = 42.0;
+const ICON: f32 = 30.0;
+/// Of the lines that show a volume.
+const THICK: f32 = 22.0;
+const THIN: f32 = 16.0;
+
 /// How long to stay invisible without knowing what to show.
 const PATIENCE: Duration = Duration::from_millis(300);
 /// Percentage points, for a key and for a notch of the wheel.
 const STEP: i8 = 5;
 const WHEEL_STEP: i32 = 2;
 const NOTCH: i32 = 120;
-
-const SPEAKERS: &str = "\u{e7f5}";
-const HEADPHONES: &str = "\u{e7f6}";
-const SETTINGS: &str = "\u{e713}";
-const CHECK: &str = "\u{e73e}";
 
 /// What a point of a line does.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -62,6 +61,8 @@ enum Part {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Layout {
     lines: Vec<(Row, Area)>,
+    /// Names of the parts.
+    headings: Vec<(&'static str, Area)>,
     separators: Vec<f32>,
     height: f32,
 }
@@ -70,6 +71,7 @@ impl Layout {
     /// `room` is the height of the screen. If it is not enough, the last applications are left
     /// out: that takes twenty of them.
     pub fn new(mixer: &Mixer, room: f32) -> Self {
+        const NAMES: [&str; 4] = ["", "Applications", "Sortie", ""];
         let mut rows = mixer.rows();
         let kind = |row: &Row| match row {
             Row::Volume(Target::Master) => 0,
@@ -77,33 +79,39 @@ impl Layout {
             Row::Output(_) => 2,
             Row::Settings => 3,
         };
-        let volumes = rows.iter().filter(|row| kind(row) < 2).count();
-        let others = rows.len() - volumes;
-        // With the message that takes the place of the volumes.
-        let rest = 2.0 * PADDING + 3.0 * SEPARATOR + (others.max(1) + 1) as f32 * LINE;
+        let count = |wanted: usize| rows.iter().filter(|row| kind(row) == wanted).count();
+        let (apps, others) = (count(1), count(2) + count(3));
+        let rest =
+            2.0 * PADDING + TITLE + MASTER + 2.0 * HEADING + 3.0 * SEPARATOR + others as f32 * LINE;
         let left = (room - rest).max(LOW);
-        let high = (left / volumes.max(1) as f32).clamp(LOW, HIGH);
+        let high = (left / apps.max(1) as f32).clamp(LOW, HIGH);
         let most = (left / high) as usize;
         let mut place = 0;
         rows.retain(|row| {
-            place += usize::from(kind(row) < 2);
-            kind(row) >= 2 || place <= most
+            place += usize::from(kind(row) == 1);
+            kind(row) != 1 || place <= most
         });
 
         let mut layout = Self::default();
-        let mut y = PADDING;
-        if volumes == 0 {
-            y += LINE;
+        let width = WIDTH - 2.0 * PADDING;
+        let mut y = PADDING + TITLE;
+        if mixer.master.is_none() {
+            y += MASTER;
         }
-        let mut last = if volumes == 0 { 0 } else { kind(&rows[0]) };
+        let mut last = 0;
         for row in rows {
-            if kind(&row) != last {
+            let kind = kind(&row);
+            if kind != last {
                 layout.separators.push(y + SEPARATOR / 2.0);
                 y += SEPARATOR;
-                last = kind(&row);
+                last = kind;
+                if !NAMES[kind].is_empty() {
+                    layout.headings.push((NAMES[kind], Area::new(PADDING, y, width, HEADING)));
+                    y += HEADING;
+                }
             }
-            let h = if kind(&row) < 2 { high } else { LINE };
-            layout.lines.push((row, Area::new(PADDING, y, WIDTH - 2.0 * PADDING, h)));
+            let h = [MASTER, high, LINE, LINE][kind];
+            layout.lines.push((row, Area::new(PADDING, y, width, h)));
             y += h;
         }
         layout.height = y + PADDING;
@@ -116,10 +124,13 @@ impl Layout {
     }
 }
 
-/// Where the volume of a line can be changed. It is thinner than that.
-fn slider(line: Area) -> Area {
-    let y = line.y + line.h * 0.46;
-    Area::new(line.x + ICON_WIDTH, y, line.w - ICON_WIDTH - PERCENT_WIDTH, line.bottom() - y)
+/// Where the volume of a line can be changed.
+fn slider(row: &Row, line: Area) -> Area {
+    if *row == Row::Volume(Target::Master) {
+        return Area::new(line.x, line.y + (line.h - THICK) / 2.0, line.w, THICK);
+    }
+    let y = line.bottom() - THIN - (line.h - LOW) * 0.35;
+    Area::new(line.x + ICON_WIDTH, y, line.w - ICON_WIDTH, THIN)
 }
 
 pub struct MixerPanel {
@@ -194,9 +205,11 @@ impl MixerPanel {
         let scale = self.spot.scale as f32;
         let is_in = |area: Area| area.to_pixels(scale).contains(p);
         let (row, area) = self.layout.lines.iter().find(|(_, area)| is_in(*area))?;
+        // Its symbol is inside the slider.
+        let icon = if *row == Row::Volume(Target::Master) { THICK } else { ICON_WIDTH };
         let part = match row {
-            Row::Volume(_) if is_in(Area { w: ICON_WIDTH, ..*area }) => Part::Icon,
-            Row::Volume(_) if is_in(slider(*area).inset(-6.0)) => Part::Slider,
+            Row::Volume(_) if is_in(Area { w: icon, ..*area }) => Part::Icon,
+            Row::Volume(_) if is_in(slider(row, *area).inset(-5.0)) => Part::Slider,
             _ => Part::Rest,
         };
         Some((row, part))
@@ -206,7 +219,10 @@ impl MixerPanel {
     fn follow(&mut self, target: &Target, p: Point) -> Option<Command> {
         let row = Row::Volume(target.clone());
         let (_, area) = self.layout.lines.iter().find(|(known, _)| *known == row)?;
-        let track = slider(*area).to_pixels(self.spot.scale as f32);
+        let track = slider(&row, *area);
+        // The knob is under the mouse, and does not go past the ends.
+        let track = Area { x: track.x + track.h / 2.0, w: track.w - track.h, ..track };
+        let track = track.to_pixels(self.spot.scale as f32);
         let part = f64::from(p.x - track.x) / f64::from(track.w.max(1));
         self.eager.set_percent(
             target,
@@ -286,7 +302,8 @@ impl View for MixerPanel {
             .collect();
         let is_new = self.drawn.as_ref().is_none_or(|drawn| drawn.mixer.apps != self.shown.apps);
         if is_new && !missing.is_empty() {
-            let _ = self.messages.send(Message::Need(icon_side(self.spot.scale), missing));
+            let _ =
+                self.messages.send(Message::Need(super::catalog::side(self.spot.scale), missing));
         }
 
         let scale = self.spot.scale;
@@ -298,13 +315,19 @@ impl View for MixerPanel {
             held: self.held.clone(),
         });
         if look != self.drawn {
-            let distance = (DISTANCE * scale).round() as i32;
+            let distance = (kit::DISTANCE * scale).round() as i32;
             self.rect = self.spot.work.popup(self.anchor, self.layout.size(scale), distance);
-            let background = Default::default();
+            let pane = kit::pane(&self.config.theme);
+            if self.drawn.is_none() {
+                // It grows as soon as the applications are known.
+                let size = Size { h: self.spot.work.h, ..self.layout.size(scale) };
+                let most = self.spot.work.popup(self.anchor, size, distance);
+                self.panel.expect(most, &pane, scale);
+            }
             let (layout, mixer, selected) = (&self.layout, &self.shown, self.selected.as_ref());
             let (held, config) = (self.held.as_ref(), &self.config);
             let catalog = &self.catalog;
-            self.panel.paint(canvas, self.rect, scale, background, |canvas| {
+            self.panel.paint_glass(canvas, self.rect, scale, &pane, |canvas| {
                 let icon = |program: &str| catalog.icon(program);
                 draw(canvas, layout, mixer, icon, selected, held, config);
                 Ok(())
@@ -391,13 +414,6 @@ impl View for MixerPanel {
         Reaction { close: false, run }
     }
 
-    fn is_clickable(&self, at: Point) -> bool {
-        self.held.is_some()
-            || self
-                .at(at)
-                .is_some_and(|(row, part)| !matches!((row, part), (Row::Volume(_), Part::Rest)))
-    }
-
     fn describe(&self) -> Value {
         let scale = self.spot.scale as f32;
         let on_screen = |area: Area| {
@@ -415,7 +431,7 @@ impl View for MixerPanel {
                     value["name"] = name(&self.shown, target).into();
                     value["percent"] = volume.map(|volume| volume.percent).into();
                     value["muted"] = volume.map(|volume| volume.muted).into();
-                    value["slider"] = json!(on_screen(slider(*area)));
+                    value["slider"] = json!(on_screen(slider(row, *area)));
                     value["program"] = match target {
                         Target::Master => Value::Null,
                         Target::App(program) => program.to_string().into(),
@@ -446,14 +462,28 @@ fn name(mixer: &Mixer, target: &Target) -> String {
 }
 
 /// What an output looks like, from its name: nothing else is certain.
-fn output_glyph(name: &str) -> &'static str {
+fn output_symbol(name: &str) -> Symbol {
     const WORN: [&str; 7] =
         ["casque", "écouteurs", "headphone", "headset", "earphone", "airpods", "buds"];
+    const SCREENS: [&str; 5] = ["hdmi", "displayport", "écran", "monitor", "nvidia"];
     let name = name.to_lowercase();
-    if WORN.iter().any(|word| name.contains(word)) {
-        HEADPHONES
+    let has = |words: &[&str]| words.iter().any(|word| name.contains(word));
+    if has(&WORN) {
+        Symbol::Headphones
+    } else if has(&SCREENS) {
+        Symbol::Display
     } else {
-        SPEAKERS
+        Symbol::Speaker
+    }
+}
+
+/// How loud it is.
+pub fn volume_symbol(volume: Volume) -> Symbol {
+    match (volume.muted, volume.percent) {
+        (true, _) => Symbol::SpeakerMute,
+        (_, 0) => Symbol::SpeakerOff,
+        (_, 1..=33) => Symbol::SpeakerLow,
+        _ => Symbol::SpeakerHigh,
     }
 }
 
@@ -467,128 +497,84 @@ pub fn draw(
     held: Option<&Target>,
     config: &Config,
 ) {
-    let theme = &config.theme;
-    let (family, size) = (config.bar.font.as_str(), config.bar.font_size);
-    let font = |size, weight| Font { family, size, weight };
-    let whole = Area::new(0.0, 0.0, WIDTH, layout.height);
-    canvas.fill(whole, RADIUS, theme.surface.alpha(0xfc));
-    canvas.outline(whole, RADIUS, 1.0, theme.overlay);
+    let kit = Kit::new(canvas, config);
+    let title = Area::new(PADDING + 4.0, PADDING - 2.0, WIDTH - 2.0 * PADDING, TITLE - 4.0);
+    kit.title("Son", title);
+    for (name, area) in &layout.headings {
+        kit.heading(name, Area { x: area.x + 4.0, h: area.h - 4.0, ..*area });
+    }
     for y in &layout.separators {
-        let line = Area::new(PADDING + 6.0, y - 0.5, WIDTH - 2.0 * (PADDING + 6.0), 1.0);
-        canvas.fill(line, 0.0, theme.overlay);
+        kit.separator(PADDING + 4.0, *y, WIDTH - 2.0 * PADDING - 8.0);
     }
     if mixer.master.is_none() {
-        let line = Area::new(PADDING, PADDING, WIDTH - 2.0 * PADDING, LINE);
-        if let Some(text) = canvas.text("Aucune sortie audio", font(size, Weight::Normal)) {
-            canvas.write(&text, line, Align::Center, theme.muted);
-        }
+        let line = Area::new(PADDING, PADDING + TITLE, WIDTH - 2.0 * PADDING, MASTER);
+        let text = "Aucune sortie audio";
+        kit.write(text, (13.0, Weight::Normal), line, Align::Center, kit.ink(0.55));
     }
 
     for (row, area) in &layout.lines {
         let area = *area;
         let is_selected = selected == Some(row);
+        let around = Area { x: area.x - 4.0, w: area.w + 8.0, ..area };
+        let middle = |side: f32| Area::new(area.x + 2.0, area.y, side, area.h).square(side);
         let Row::Volume(target) = row else {
-            let (glyph, label, is_used) = match row {
-                Row::Output(id) => {
-                    let output = mixer.outputs.iter().find(|output| output.id == *id);
-                    let name = output.map_or("", |output| output.name.as_str());
-                    (output_glyph(name), name, output.is_some_and(|output| output.used))
-                }
-                _ => (SETTINGS, "Paramètres du son", false),
-            };
-            let mut color = if is_used { theme.accent } else { theme.text };
             if is_selected {
-                canvas.fill(area, RADIUS - 4.0, theme.accent);
-                color = readable(theme.accent, theme.surface, theme.text);
+                kit.hover(around, 9.0);
             }
-            if let Some(icon) = canvas.icon(glyph, size * 1.15) {
-                canvas.write(&icon, Area { w: ICON_WIDTH, ..area }, Align::Center, color);
-            }
-            let end = if is_used { 34.0 } else { 12.0 };
-            let inner = Area { x: area.x + ICON_WIDTH, w: area.w - ICON_WIDTH - end, ..area };
-            if let Some(text) = canvas.text(label, font(size, Weight::Normal)) {
-                canvas.write(&text, inner, Align::Left, color);
-            }
-            if let Some(check) = canvas.icon(CHECK, size).filter(|_| is_used) {
-                let right = Area { x: area.right() - 34.0, w: 34.0, ..area };
-                canvas.write(&check, right, Align::Center, color);
+            let inner = Area { x: area.x + 36.0, w: area.w - 40.0, ..area };
+            if let Row::Output(id) = row {
+                let output = mixer.outputs.iter().find(|output| output.id == *id);
+                let name = output.map_or("", |output| output.name.as_str());
+                kit.disc(
+                    middle(26.0),
+                    output_symbol(name),
+                    output.is_some_and(|output| output.used),
+                );
+                kit.write(name, (13.0, Weight::Normal), inner, Align::Left, kit.ink(1.0));
+            } else {
+                let text = Area { x: area.x + 4.0, ..area };
+                let label = "Réglages Son…";
+                kit.write(label, (13.0, Weight::Normal), text, Align::Left, kit.ink(1.0));
             }
             continue;
         };
 
         let Some(volume) = mixer.volume(target) else { continue };
+        let part = f32::from(volume.percent.min(100)) / 100.0;
+        let track = slider(row, area);
+        let is_held = held == Some(target);
+        let Target::App(program) = target else {
+            kit.slider(track, part, Some(volume_symbol(volume)), !volume.muted);
+            continue;
+        };
         if is_selected {
-            canvas.fill(area, RADIUS - 4.0, theme.overlay.alpha(0x55));
+            kit.hover(around, 11.0);
         }
         let faded = if volume.muted { 0.4 } else { 1.0 };
-        let left = Area { w: ICON_WIDTH, ..area };
-        let square = Area::new(
-            left.x + (ICON_WIDTH - ICON) / 2.0,
-            left.y + (left.h - ICON) / 2.0,
-            ICON,
-            ICON,
-        );
-        let color = if volume.muted { theme.muted } else { theme.text };
-        let level = volume.percent.min(100).div_ceil(34);
-        let picture = match target {
-            Target::Master => {
-                Err(glyph(&if volume.muted { Icon::Mute } else { Icon::Volume(level) }))
-            }
-            Target::App(program) if program.is_empty() => Err(SPEAKERS),
-            Target::App(program) => icon(program).ok_or(glyph(&Icon::Program(program.clone()))),
-        };
-        match picture {
-            Ok(image) => canvas.faded_image(&image, square, 0.0, faded),
-            Err(glyph) => {
-                if let Some(glyph) = canvas.icon(glyph, 19.0) {
-                    canvas.write(&glyph, left, Align::Center, color);
-                }
-            }
+        match icon(program) {
+            Some(image) => canvas.faded_image(&image, middle(ICON), 0.0, faded),
+            None => kit.disc(middle(26.0), Symbol::Bell, false),
         }
-
-        let track = slider(area);
-        let title = Area::new(track.x, area.y + area.h * 0.1, track.w, track.y - area.y);
-        let weight = if *target == Target::Master { Weight::Bold } else { Weight::Normal };
-        if let Some(text) = canvas.text(&name(mixer, target), font(size * 0.96, weight)) {
-            canvas.write(&text, title, Align::Left, color);
+        if volume.muted {
+            let corner = middle(ICON);
+            let badge = Area::new(corner.right() - 12.0, corner.bottom() - 13.0, 14.0, 14.0);
+            canvas.symbol(Symbol::SpeakerMute, badge, kit.ink(1.0));
         }
-        let middle = track.y + track.h * 0.46;
-        let thickness = 6.0;
-        let line = Area::new(track.x, middle - thickness / 2.0, track.w, thickness);
-        canvas.fill(line, thickness / 2.0, theme.overlay);
-        let done = line.w * f32::from(volume.percent.min(100)) / 100.0;
-        let tint = if volume.muted { theme.muted } else { theme.accent };
-        canvas.fill(Area { w: done.max(thickness), ..line }, thickness / 2.0, tint);
-        let radius = if held == Some(target) {
-            8.0
-        } else if is_selected {
-            7.0
-        } else {
-            0.0
-        };
-        let x = (line.x + done).clamp(line.x + thickness / 2.0, line.right());
-        canvas.fill(
-            Area::new(x - radius, middle - radius, 2.0 * radius, 2.0 * radius),
-            radius,
-            tint,
-        );
-
-        let x = area.right() - PERCENT_WIDTH;
-        let right = Area::new(x, middle - 10.0, PERCENT_WIDTH, 20.0);
-        let text = if volume.muted {
-            canvas.icon(glyph(&Icon::Mute), size * 1.1)
-        } else {
-            canvas.text(&format!("{}%", volume.percent), font(size * 0.96, Weight::Normal))
-        };
-        if let Some(text) = text {
-            canvas.write(&text, right, Align::Center, color);
+        let title = Area::new(track.x + 2.0, area.y, track.w - 4.0, track.y - area.y);
+        let percent = kit.measure(&format!("{}\u{a0}%", volume.percent), 11.0, Weight::Normal);
+        let right = percent.as_ref().map_or(0.0, |text| text.width + 8.0);
+        let ink = kit.ink(if volume.muted { 0.5 } else { 1.0 });
+        let label = Area { w: title.w - right, ..title };
+        kit.write(&name(mixer, target), (11.5, Weight::Medium), label, Align::Left, ink);
+        if let Some(percent) = percent.filter(|_| is_selected || is_held) {
+            canvas.write(&percent, title, Align::Right, kit.ink(0.55));
         }
+        kit.slider(track, part, None, !volume.muted);
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use reka_core::bar::Volume;
     use reka_core::mixer::{App, Output};
 
     use super::*;
@@ -613,9 +599,11 @@ mod tests {
                     let what = format!("{apps} {outputs} {room} {layout:?}");
                     assert!(layout.height <= room, "{what}");
                     let mut y = PADDING;
-                    for (_, area) in &layout.lines {
+                    for (row, area) in &layout.lines {
                         assert!(area.y >= y, "{what}");
                         y = area.bottom();
+                        let slider = slider(row, *area);
+                        assert!(slider.y >= area.y && slider.bottom() <= y, "{what}");
                     }
                     assert_eq!(y + PADDING, layout.height, "{what}");
                     assert_eq!(layout.lines.last().unwrap().0, Row::Settings);
@@ -628,12 +616,13 @@ mod tests {
         }
         let layout = Layout::new(&mixer(3, 1), 1000.0);
         assert_eq!((layout.lines.len(), layout.separators.len()), (5, 2));
-        assert_eq!(layout.lines[1].1.h, HIGH);
+        assert_eq!((layout.lines[1].1.h, layout.headings.len()), (HIGH, 1));
     }
 
     #[test]
     fn outputs_look_like_what_they_are() {
-        assert_eq!(output_glyph("Casque (WH-1000XM4)"), HEADPHONES);
-        assert_eq!(output_glyph("Haut-parleurs (Realtek(R) Audio)"), SPEAKERS);
+        assert_eq!(output_symbol("Casque (WH-1000XM4)"), Symbol::Headphones);
+        assert_eq!(output_symbol("Haut-parleurs (Realtek(R) Audio)"), Symbol::Speaker);
+        assert_eq!(output_symbol("DELL (NVIDIA High Definition Audio)"), Symbol::Display);
     }
 }

@@ -260,7 +260,7 @@ En cas de problème, le journal est dans `%LOCALAPPDATA%\reka\reka.log`. La vari
 
 ```powershell
 cargo test -p reka-core                              # logique et fuzzing, sur tout système
-cargo run -p reka --example shots -- <dossier>       # dessine l'interface dans des images
+cargo run -p reka --example gallery -- <dossier>     # dessine l'interface dans des images
 cargo build -p reka --example testwin                # fenêtre utilisée par la suite :
 cargo test -p reka --test e2e -- --test-threads=1    # pilote le vrai Reka ; ne touchez à rien
 ```

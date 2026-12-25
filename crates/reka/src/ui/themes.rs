@@ -225,10 +225,6 @@ impl View for Themes {
         Reaction::default()
     }
 
-    fn is_clickable(&self, at: Point) -> bool {
-        self.layout.theme_at(at).is_some()
-    }
-
     fn describe(&self) -> Value {
         let themes = Theme::ALL.into_iter().enumerate().map(|(i, theme)| {
             let card = self.layout.card(i).to_pixels(self.layout.scale as f32);
