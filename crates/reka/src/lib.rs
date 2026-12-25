@@ -4,6 +4,7 @@
 #![cfg(windows)]
 
 pub mod app;
+pub mod appearance;
 pub mod autostart;
 pub mod files;
 pub mod ipc;

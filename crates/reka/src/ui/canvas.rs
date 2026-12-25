@@ -1,36 +1,34 @@
 //! Draws with Direct2D and DirectWrite into bitmaps with transparency.
 //!
 //! In software, on purpose: what Reka shows is small or rarely changes, and there is no
-//! device to lose when the graphics driver restarts.
+//! device to lose when the graphics driver restarts. Shapes are drawn by `raster`, so they are
+//! the same with every version of Windows.
 
-use std::cell::{OnceCell, RefCell};
+use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::mem::size_of;
+use std::rc::Rc;
 
 use reka_core::config::{Color, Paint, Rgba};
+use reka_core::glass::Shadow;
 use reka_core::image::Image;
+use reka_core::path::Path;
+use reka_core::raster::{self, Drawing, Ink};
+use reka_core::symbols::{self, Symbol};
 use reka_core::{Rect, Size};
-use windows::core::{w, Result, HSTRING, PCWSTR};
+use windows::core::{Interface, Result};
 use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Direct2D::Common::{
-    D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_GRADIENT_STOP, D2D1_PIXEL_FORMAT, D2D_RECT_F,
-    D2D_SIZE_U,
+    D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_PIXEL_FORMAT, D2D_RECT_F, D2D_SIZE_U,
 };
 use windows::Win32::Graphics::Direct2D::{
     D2D1CreateFactory, ID2D1Bitmap, ID2D1DCRenderTarget, ID2D1Factory, ID2D1SolidColorBrush,
-    D2D1_BITMAP_BRUSH_PROPERTIES, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, D2D1_BITMAP_PROPERTIES,
-    D2D1_BRUSH_PROPERTIES, D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
-    D2D1_EXTEND_MODE_CLAMP, D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_GAMMA_2_2,
-    D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES, D2D1_RENDER_TARGET_PROPERTIES,
-    D2D1_RENDER_TARGET_TYPE_SOFTWARE, D2D1_ROUNDED_RECT, D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE,
-};
-use windows::Win32::Graphics::DirectWrite::{
-    DWriteCreateFactory, IDWriteFactory, IDWriteTextFormat, IDWriteTextLayout,
-    DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL,
-    DWRITE_FONT_WEIGHT, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_WEIGHT_SEMI_BOLD,
-    DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_TEXT_METRICS, DWRITE_TEXT_RANGE, DWRITE_TRIMMING,
-    DWRITE_TRIMMING_GRANULARITY_CHARACTER, DWRITE_WORD_WRAPPING_NO_WRAP,
+    D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_BITMAP_INTERPOLATION_MODE,
+    D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR,
+    D2D1_BITMAP_PROPERTIES, D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
+    D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_RENDER_TARGET_PROPERTIES,
+    D2D1_RENDER_TARGET_TYPE_SOFTWARE, D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE,
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Graphics::Gdi::{
@@ -39,6 +37,8 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows_numerics::{Matrix3x2, Vector2};
 
+use super::letters::Writer;
+pub use super::letters::{Align, Font, Text, Weight, OWN_FONT};
 use crate::window;
 
 /// Memory bitmap that both GDI and Direct2D can use.
@@ -140,6 +140,21 @@ impl Area {
         Self { x: self.x + by, y: self.y + by, w, h }
     }
 
+    /// The same, somewhere else.
+    pub fn offset(self, x: f32, y: f32) -> Self {
+        Self { x: self.x + x, y: self.y + y, ..self }
+    }
+
+    /// A square of this side, in the middle.
+    pub fn square(self, side: f32) -> Self {
+        let (x, y) = (self.x + (self.w - side) / 2.0, self.y + (self.h - side) / 2.0);
+        Self { x, y, w: side, h: side }
+    }
+
+    pub fn contains(self, x: f32, y: f32) -> bool {
+        (self.x..self.right()).contains(&x) && (self.y..self.bottom()).contains(&y)
+    }
+
     pub fn right(self) -> f32 {
         self.x + self.w
     }
@@ -161,89 +176,23 @@ impl From<Area> for D2D_RECT_F {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum Weight {
-    Normal,
-    Bold,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Font<'a> {
-    pub family: &'a str,
-    pub size: f32,
-    pub weight: Weight,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Align {
-    Left,
-    Center,
-    Right,
-}
-
-/// A line of text, measured and ready to be drawn.
-pub struct Text {
-    layout: IDWriteTextLayout,
-    pub width: f32,
-    pub height: f32,
-}
+/// What a drawing of a symbol depends on: its kind, its side in parts of a pixel, its colors.
+type Kind = (Symbol, u32, [u8; 8]);
+/// A symbol that was drawn: where it is from the corner of its square, in pixels.
+type Stamp = Option<(i32, i32, ID2D1Bitmap)>;
 
 pub struct Canvas {
     target: ID2D1DCRenderTarget,
     brush: ID2D1SolidColorBrush,
     /// Opened for the first text. The borders of windows have none.
     writer: OnceCell<Writer>,
+    /// A logical pixel is this large, and the corner is there.
+    place: Cell<(f32, f32, f32)>,
     /// By picture and size.
     images: RefCell<HashMap<(u64, Size), ID2D1Bitmap>>,
-}
-
-/// What texts need.
-struct Writer {
-    factory: IDWriteFactory,
-    icons: PCWSTR,
-    /// By family, size in hundredths, and weight.
-    formats: RefCell<HashMap<(String, u32, Weight), IDWriteTextFormat>>,
-}
-
-impl Writer {
-    fn new() -> Result<Self> {
-        // SAFETY: no preconditions.
-        let factory: IDWriteFactory = unsafe { DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)? };
-        // Windows 11, then Windows 10. The characters are the same.
-        let fluent = w!("Segoe Fluent Icons");
-        let icons = if has_font(&factory, fluent) { fluent } else { w!("Segoe MDL2 Assets") };
-        Ok(Self { factory, icons, formats: RefCell::default() })
-    }
-
-    fn create_format(
-        &self,
-        family: impl windows::core::Param<PCWSTR>,
-        size: f32,
-        weight: DWRITE_FONT_WEIGHT,
-    ) -> Result<IDWriteTextFormat> {
-        // SAFETY: strings are null-terminated. An unknown family is replaced by the
-        // system, as missing characters are.
-        unsafe {
-            let format = self.factory.CreateTextFormat(
-                family,
-                None,
-                weight,
-                DWRITE_FONT_STYLE_NORMAL,
-                DWRITE_FONT_STRETCH_NORMAL,
-                size,
-                w!(""),
-            )?;
-            format.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
-            format.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
-            let ellipsis = self.factory.CreateEllipsisTrimmingSign(&format)?;
-            let trimming = DWRITE_TRIMMING {
-                granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER,
-                ..Default::default()
-            };
-            format.SetTrimming(&trimming, &ellipsis)?;
-            Ok(format)
-        }
-    }
+    symbols: RefCell<HashMap<Kind, Stamp>>,
+    /// By radius, softness and opacity, in hundredths.
+    shadows: RefCell<HashMap<[u32; 3], Rc<Shadow>>>,
 }
 
 impl Canvas {
@@ -264,7 +213,15 @@ impl Canvas {
             // Subpixel rendering needs an opaque background.
             target.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
             let brush = target.CreateSolidColorBrush(&D2D1_COLOR_F::default(), None)?;
-            Ok(Self { target, brush, writer: OnceCell::new(), images: RefCell::default() })
+            Ok(Self {
+                target,
+                brush,
+                writer: OnceCell::new(),
+                place: Cell::new((1.0, 0.0, 0.0)),
+                images: RefCell::default(),
+                symbols: RefCell::default(),
+                shadows: RefCell::default(),
+            })
         }
     }
 
@@ -273,6 +230,10 @@ impl Canvas {
             return Ok(writer);
         }
         let writer = Writer::new()?;
+        if let Ok(rendering) = writer.rendering() {
+            // SAFETY: no preconditions.
+            unsafe { self.target.SetTextRenderingParams(&rendering) };
+        }
         Ok(self.writer.get_or_init(|| writer))
     }
 
@@ -307,6 +268,7 @@ impl Canvas {
             bottom: part.bottom().clamp(0, h),
         };
         let dpi = 96.0 * scale as f32;
+        self.place.set((scale as f32, 0.0, 0.0));
         // SAFETY: the target draws on the bitmap selected in the DC, which outlives this
         // call and contains `bounds`.
         unsafe {
@@ -329,207 +291,19 @@ impl Canvas {
         if text.is_empty() {
             return None;
         }
-        let format = self.format(font.family, font.size, font.weight).ok()?;
-        self.layout(text, &format).ok()
+        self.writer().and_then(|writer| writer.text(text, font)).ok()
     }
 
     /// A character of the icon font of Windows.
     pub fn icon(&self, glyph: &str, size: f32) -> Option<Text> {
-        if glyph.is_empty() {
-            return None;
-        }
-        // An empty family stands for the icon font.
-        let format = self.format("", size, Weight::Normal).ok()?;
-        self.layout(glyph, &format).ok()
-    }
-
-    fn layout(&self, text: &str, format: &IDWriteTextFormat) -> Result<Text> {
-        const UNLIMITED: f32 = 100_000.0;
-        let text: Vec<u16> = text.encode_utf16().collect();
-        let mut metrics = DWRITE_TEXT_METRICS::default();
-        let factory = &self.writer()?.factory;
-        // SAFETY: `metrics` is writable.
-        let layout = unsafe {
-            let layout = factory.CreateTextLayout(&text, format, UNLIMITED, UNLIMITED)?;
-            layout.GetMetrics(&mut metrics)?;
-            layout
-        };
-        // Rounded up, or rounding errors would cut texts that fit.
-        let width = metrics.widthIncludingTrailingWhitespace.ceil() + 1.0;
-        Ok(Text { layout, width, height: metrics.height })
+        self.text(glyph, Font { family: "", size, weight: Weight::Normal })
     }
 
     /// Colors a part of a text, given in characters of its UTF-16 form.
     pub fn tint(&self, text: &Text, start: u32, length: u32, tint: Color) -> Result<()> {
-        let range = DWRITE_TEXT_RANGE { startPosition: start, length };
-        // SAFETY: Direct2D uses the brushes it finds as drawing effects. The layout
-        // keeps this one alive.
-        unsafe {
-            let brush = self.target.CreateSolidColorBrush(&color(tint.into()), None)?;
-            text.layout.SetDrawingEffect(&brush, range)
-        }
-    }
-
-    fn format(&self, family: &str, size: f32, weight: Weight) -> Result<IDWriteTextFormat> {
-        let key = (family.to_owned(), (size * 100.0).round() as u32, weight);
-        let writer = self.writer()?;
-        if let Some(format) = writer.formats.borrow().get(&key) {
-            return Ok(format.clone());
-        }
-        let weight = match weight {
-            Weight::Normal => DWRITE_FONT_WEIGHT_NORMAL,
-            Weight::Bold => DWRITE_FONT_WEIGHT_SEMI_BOLD,
-        };
-        let format = if family.is_empty() {
-            writer.create_format(writer.icons, size, weight)?
-        } else {
-            writer.create_format(&HSTRING::from(family), size, weight)?
-        };
-        writer.formats.borrow_mut().insert(key, format.clone());
-        Ok(format)
-    }
-
-    // ----- Drawing: only inside `draw` -----
-
-    pub fn fill(&self, area: Area, radius: f32, tint: impl Into<Rgba>) {
-        if area.w <= 0.0 || area.h <= 0.0 {
-            return;
-        }
-        let rounded = D2D1_ROUNDED_RECT { rect: area.into(), radiusX: radius, radiusY: radius };
-        // SAFETY: called between `BeginDraw` and `EndDraw`.
-        unsafe {
-            self.brush.SetColor(&color(tint.into()));
-            self.target.FillRoundedRectangle(&rounded, &self.brush);
-        }
-    }
-
-    /// A line of the given width, inside the area.
-    pub fn outline(&self, area: Area, radius: f32, width: f32, tint: impl Into<Rgba>) {
-        // Lines are drawn on both sides of the path.
-        let area = area.inset(width / 2.0);
-        let radius = (radius - width / 2.0).max(0.0);
-        let rounded = D2D1_ROUNDED_RECT { rect: area.into(), radiusX: radius, radiusY: radius };
-        // SAFETY: called between `BeginDraw` and `EndDraw`.
-        unsafe {
-            self.brush.SetColor(&color(tint.into()));
-            self.target.DrawRoundedRectangle(&rounded, &self.brush, width, None);
-        }
-    }
-
-    /// The same, from one color to another across the whole area. The angle is in degrees:
-    /// 0 goes to the right, 90 to the bottom.
-    pub fn outline_gradient(
-        &self,
-        area: Area,
-        radius: f32,
-        width: f32,
-        paint: Paint,
-        angle: f32,
-    ) -> Result<()> {
-        // The colors reach the ends exactly in the corners.
-        let (y, x) = angle.to_radians().sin_cos();
-        let half = (area.w * x.abs() + area.h * y.abs()) / 2.0;
-        let middle = Vector2 { x: area.x + area.w / 2.0, y: area.y + area.h / 2.0 };
-        let end =
-            |side: f32| Vector2 { x: middle.x + side * x * half, y: middle.y + side * y * half };
-        let ends =
-            D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES { startPoint: end(-1.0), endPoint: end(1.0) };
-        let stops = [(0.0, paint.from), (1.0, paint.to)]
-            .map(|(position, c)| D2D1_GRADIENT_STOP { position, color: color(c) });
-
-        let area = area.inset(width / 2.0);
-        let radius = (radius - width / 2.0).max(0.0);
-        let rounded = D2D1_ROUNDED_RECT { rect: area.into(), radiusX: radius, radiusY: radius };
-        // SAFETY: called between `BeginDraw` and `EndDraw`, with valid structures.
-        unsafe {
-            let stops = self.target.CreateGradientStopCollection(
-                &stops,
-                D2D1_GAMMA_2_2,
-                D2D1_EXTEND_MODE_CLAMP,
-            )?;
-            let brush = self.target.CreateLinearGradientBrush(&ends, None, &stops)?;
-            self.target.DrawRoundedRectangle(&rounded, &brush, width, None);
-        }
-        Ok(())
-    }
-
-    /// Draws a picture over the whole area, with rounded corners.
-    pub fn image(&self, image: &Image, area: Area, radius: f32) {
-        self.faded_image(image, area, radius, 1.0);
-    }
-
-    /// The same, from 0 for an invisible picture to 1.
-    pub fn faded_image(&self, image: &Image, area: Area, radius: f32, opacity: f32) {
-        if let Err(e) = self.try_image(image, area, radius, opacity) {
-            log::debug!("could not draw a picture: {e}");
-        }
-    }
-
-    fn try_image(&self, image: &Image, area: Area, radius: f32, opacity: f32) -> Result<()> {
-        let (mut dpi, mut unused) = (0.0, 0.0);
-        // SAFETY: both outputs are writable.
-        unsafe { self.target.GetDpi(&mut dpi, &mut unused) };
-        // On whole pixels, or it would be blurred.
-        let scale = dpi / 96.0;
-        let snap = |v: f32| (v * scale).round() / scale;
-        let area = Area { x: snap(area.x), y: snap(area.y), w: snap(area.w), h: snap(area.h) };
-        let pixels = area.to_pixels(scale);
-        if pixels.w <= 0 || pixels.h <= 0 {
-            return Ok(());
-        }
-
-        let bitmap = self.bitmap(image, Size { w: pixels.w, h: pixels.h })?;
-        let rounded = D2D1_ROUNDED_RECT { rect: area.into(), radiusX: radius, radiusY: radius };
-        // SAFETY: called between `BeginDraw` and `EndDraw`, with valid structures.
-        unsafe {
-            let size = bitmap.GetSize();
-            let place = Matrix3x2 {
-                m11: area.w / size.width,
-                m12: 0.0,
-                m21: 0.0,
-                m22: area.h / size.height,
-                m31: area.x,
-                m32: area.y,
-            };
-            let sampling = D2D1_BITMAP_BRUSH_PROPERTIES {
-                interpolationMode: D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
-                ..Default::default()
-            };
-            let look = D2D1_BRUSH_PROPERTIES { opacity, transform: place };
-            let brush = self.target.CreateBitmapBrush(&bitmap, Some(&sampling), Some(&look))?;
-            self.target.FillRoundedRectangle(&rounded, &brush);
-        }
-        Ok(())
-    }
-
-    /// The picture for this target, in the given size unless it is smaller.
-    fn bitmap(&self, image: &Image, size: Size) -> Result<ID2D1Bitmap> {
-        const MOST: usize = 200;
-        let key = (image.id(), size);
-        let mut images = self.images.borrow_mut();
-        if let Some(bitmap) = images.get(&key) {
-            return Ok(bitmap.clone());
-        }
-        let small = image.shrunk(size);
-        let Size { w, h } = small.size();
-        let properties = D2D1_BITMAP_PROPERTIES {
-            pixelFormat: D2D1_PIXEL_FORMAT {
-                format: DXGI_FORMAT_B8G8R8A8_UNORM,
-                alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
-            },
-            dpiX: 96.0,
-            dpiY: 96.0,
-        };
-        let extent = D2D_SIZE_U { width: w as u32, height: h as u32 };
-        let pixels = small.pixels().as_ptr().cast();
-        // SAFETY: `small` has exactly this size, and its pixels are copied.
-        let bitmap =
-            unsafe { self.target.CreateBitmap(extent, Some(pixels), w as u32 * 4, &properties)? };
-        if images.len() >= MOST {
-            images.clear();
-        }
-        images.insert(key, bitmap.clone());
-        Ok(bitmap)
+        // SAFETY: Direct2D uses the brushes it finds as drawing effects.
+        let brush = unsafe { self.target.CreateSolidColorBrush(&color(tint.into()), None)? };
+        text.color(start, length, &brush.cast()?)
     }
 
     /// Writes a text in the middle of the height of the area, cut if it is too long.
@@ -555,17 +329,318 @@ impl Canvas {
             );
         }
     }
+
+    /// The same for a text that was not prepared.
+    pub fn print(&self, text: &str, font: Font, area: Area, align: Align, tint: impl Into<Rgba>) {
+        if let Some(text) = self.text(text, font) {
+            self.write(&text, area, align, tint);
+        }
+    }
+
+    // ----- Shapes: only inside `draw`, like everything below -----
+
+    /// In pixels of the surface.
+    fn to_pixels(&self, area: Area) -> Area {
+        let (zoom, x, y) = self.place.get();
+        Area { x: area.x * zoom + x, y: area.y * zoom + y, w: area.w * zoom, h: area.h * zoom }
+    }
+
+    /// `to` is in pixels of the surface, and `from` in those of the picture.
+    fn copy(
+        &self,
+        bitmap: &ID2D1Bitmap,
+        from: Option<Area>,
+        to: Area,
+        opacity: f32,
+        sampling: D2D1_BITMAP_INTERPOLATION_MODE,
+    ) {
+        let (mut before, mut dpi, mut unused) = (Matrix3x2::identity(), 96.0, 0.0);
+        let (from, to) = (from.map(D2D_RECT_F::from), D2D_RECT_F::from(to));
+        let from = from.as_ref().map(std::ptr::from_ref);
+        // SAFETY: called between `BeginDraw` and `EndDraw`, with valid structures. Everything
+        // is put back afterwards.
+        unsafe {
+            self.target.GetTransform(&mut before);
+            self.target.GetDpi(&mut dpi, &mut unused);
+            // As if there was one real pixel in each logical one.
+            let part = 96.0 / dpi;
+            let place = Matrix3x2 { m11: part, m12: 0.0, m21: 0.0, m22: part, m31: 0.0, m32: 0.0 };
+            self.target.SetTransform(&place);
+            self.target.DrawBitmap(bitmap, Some(&to), opacity, sampling, from);
+            self.target.SetTransform(&before);
+        }
+    }
+
+    /// Draws a picture as it is, from a whole pixel.
+    fn put(&self, bitmap: &ID2D1Bitmap, x: i32, y: i32) {
+        // SAFETY: no preconditions.
+        let size = unsafe { bitmap.GetPixelSize() };
+        let to = Area::new(x as f32, y as f32, size.width as f32, size.height as f32);
+        self.copy(bitmap, None, to, 1.0, D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR);
+    }
+
+    pub fn fill_path(&self, path: &Path, ink: &Ink) {
+        let (zoom, x, y) = self.place.get();
+        let Some(Drawing { x, y, image }) = raster::draw(path, (zoom, zoom), (x, y), ink) else {
+            return;
+        };
+        match self.upload(&image) {
+            Ok(bitmap) => self.put(&bitmap, x, y),
+            Err(e) => log::debug!("could not draw a shape: {e}"),
+        }
+    }
+
+    pub fn fill(&self, area: Area, radius: f32, tint: impl Into<Rgba>) {
+        if area.w <= 0.0 || area.h <= 0.0 {
+            return;
+        }
+        if radius <= 0.0 {
+            // SAFETY: called between `BeginDraw` and `EndDraw`.
+            unsafe {
+                self.brush.SetColor(&color(tint.into()));
+                self.target.FillRectangle(&area.into(), &self.brush);
+            }
+            return;
+        }
+        let path = Path::rounded(area.x, area.y, area.w, area.h, radius);
+        self.fill_path(&path, &Ink::plain(tint));
+    }
+
+    /// A line of the given width, inside the area.
+    pub fn outline(&self, area: Area, radius: f32, width: f32, tint: impl Into<Rgba>) {
+        let ink = Ink { even_odd: true, ..Ink::plain(tint) };
+        self.fill_path(&frame(area, radius, width, Path::rounded), &ink);
+    }
+
+    /// The same, from one color to another across the whole area. The angle is in degrees:
+    /// 0 goes to the right, 90 to the bottom.
+    pub fn outline_gradient(
+        &self,
+        area: Area,
+        radius: f32,
+        width: f32,
+        paint: Paint,
+        angle: f32,
+    ) -> Result<()> {
+        let ink = Ink { paint, angle, even_odd: true };
+        self.fill_path(&frame(area, radius, width, Path::rounded), &ink);
+        Ok(())
+    }
+
+    /// Like [`fill`](Self::fill), with corners that turn smoothly.
+    pub fn pebble(&self, area: Area, radius: f32, tint: impl Into<Rgba>) {
+        self.shade(area, radius, &Ink::plain(tint));
+    }
+
+    /// The same, from one color to another.
+    pub fn shade(&self, area: Area, radius: f32, ink: &Ink) {
+        if area.w > 0.0 && area.h > 0.0 {
+            self.fill_path(&Path::pebble(area.x, area.y, area.w, area.h, radius), ink);
+        }
+    }
+
+    /// A line inside its edge.
+    pub fn edge(&self, area: Area, radius: f32, width: f32, tint: impl Into<Rgba>) {
+        let ink = Ink { even_odd: true, ..Ink::plain(tint) };
+        self.fill_path(&frame(area, radius, width, Path::pebble), &ink);
+    }
+
+    /// Draws a symbol in the middle of an area, as large as possible.
+    pub fn symbol(&self, symbol: Symbol, area: Area, tint: impl Into<Rgba>) {
+        self.symbol_with(symbol, area, &Ink::plain(tint));
+    }
+
+    /// The same, from one color to another.
+    pub fn symbol_with(&self, symbol: Symbol, area: Area, ink: &Ink) {
+        /// Of the known ones, before starting over.
+        const MOST: usize = 600;
+        let place = self.to_pixels(area.square(area.w.min(area.h)));
+        let Rgba { color: from, alpha: from_alpha } = ink.paint.from;
+        let Rgba { color: to, alpha: to_alpha } = ink.paint.to;
+        let colors = [from.r, from.g, from.b, from_alpha, to.r, to.g, to.b, to_alpha];
+        let key = (symbol, (place.w * 16.0).round() as u32, colors);
+        let known = self.symbols.borrow().get(&key).cloned();
+        let stamp = known.unwrap_or_else(|| {
+            let (path, even_odd) = symbol.shape();
+            let zoom = place.w / symbols::SIDE;
+            let ink = Ink { even_odd, ..*ink };
+            let drawing = raster::draw(&path, (zoom, zoom), (0.0, 0.0), &ink);
+            let stamp =
+                drawing.and_then(|Drawing { x, y, image }| Some((x, y, self.upload(&image).ok()?)));
+            let mut symbols = self.symbols.borrow_mut();
+            if symbols.len() >= MOST {
+                symbols.clear();
+            }
+            symbols.insert(key, stamp.clone());
+            stamp
+        });
+        if let Some((x, y, bitmap)) = stamp {
+            // On whole pixels, for it to always look the same.
+            self.put(&bitmap, place.x.round() as i32 + x, place.y.round() as i32 + y);
+        }
+    }
+
+    /// What `draw` draws is moved, in logical pixels.
+    pub fn moved<T>(&self, x: f32, y: f32, draw: impl FnOnce() -> T) -> T {
+        let place = self.place.get();
+        let mut before = Matrix3x2::identity();
+        // SAFETY: `before` is writable, and it is put back afterwards.
+        unsafe {
+            self.target.GetTransform(&mut before);
+            self.target.SetTransform(&(Matrix3x2::translation(x, y) * before));
+        }
+        self.place.set((place.0, place.1 + x * place.0, place.2 + y * place.0));
+        let result = draw();
+        self.place.set(place);
+        // SAFETY: no preconditions.
+        unsafe { self.target.SetTransform(&before) };
+        result
+    }
+
+    /// Nothing that `draw` draws goes out of the area.
+    pub fn clipped<T>(&self, area: Area, draw: impl FnOnce() -> T) -> T {
+        // SAFETY: called between `BeginDraw` and `EndDraw`. What is pushed is popped.
+        unsafe {
+            self.target.PushAxisAlignedClip(&area.into(), D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+        }
+        let result = draw();
+        // SAFETY: pushed just above.
+        unsafe { self.target.PopAxisAlignedClip() };
+        result
+    }
+
+    /// The shadow of a shape with round corners, in logical pixels like the rest.
+    pub fn soft_shadow(&self, area: Area, radius: f32, sigma: f32, opacity: f32) {
+        let scale = self.place.get().0;
+        let (radius, sigma) = (radius * scale, sigma * scale);
+        let key = [radius, sigma, opacity].map(|v| (v * 100.0).round() as u32);
+        let known = self.shadows.borrow().get(&key).cloned();
+        let shadow = known.unwrap_or_else(|| {
+            let new = Rc::new(Shadow::new(radius, sigma, opacity));
+            self.shadows.borrow_mut().insert(key, new.clone());
+            new
+        });
+        let Ok(bitmap) = self.bitmap(&shadow.image, shadow.image.size()) else { return };
+        // On whole pixels, for its parts to be next to each other.
+        let area = self.to_pixels(area);
+        let (x, y) = (area.x.round(), area.y.round());
+        let whole = Area::new(x, y, area.right().round() - x, area.bottom().round() - y);
+        let whole = whole.inset(-shadow.reach as f32);
+        // Small shapes only have corners, which take what there is.
+        let (corner, side) = (shadow.corner as f32, shadow.image.size().w as f32);
+        let parts = |start: f32, length: f32| {
+            let cut = corner.min((length / 2.0).floor());
+            [
+                (0.0, cut, start, cut),
+                (corner, 1.0, start + cut, length - 2.0 * cut),
+                (side - cut, cut, start + length - cut, cut),
+            ]
+        };
+        for (top, height, y, h) in parts(whole.y, whole.h) {
+            for (left, width, x, w) in parts(whole.x, whole.w) {
+                if w > 0.0 && h > 0.0 {
+                    let (from, to) = (Area::new(left, top, width, height), Area::new(x, y, w, h));
+                    let sampling = D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR;
+                    self.copy(&bitmap, Some(from), to, 1.0, sampling);
+                }
+            }
+        }
+    }
+
+    // ----- Pictures -----
+
+    /// Draws a picture over the whole area, with rounded corners.
+    pub fn image(&self, image: &Image, area: Area, radius: f32) {
+        self.faded_image(image, area, radius, 1.0);
+    }
+
+    /// The same, from 0 for an invisible picture to 1.
+    pub fn faded_image(&self, image: &Image, area: Area, radius: f32, opacity: f32) {
+        // On whole pixels, or it would be blurred.
+        let place = self.to_pixels(area);
+        let (x, y) = (place.x.round(), place.y.round());
+        let (w, h) = (place.right().round() - x, place.bottom().round() - y);
+        if w < 1.0 || h < 1.0 {
+            return;
+        }
+        let size = Size { w: w as i32, h: h as i32 };
+        let bitmap = if radius > 0.0 {
+            self.rounded(image, size, radius * self.place.get().0)
+        } else {
+            self.bitmap(image, size)
+        };
+        let sampling = D2D1_BITMAP_INTERPOLATION_MODE_LINEAR;
+        match bitmap {
+            Ok(bitmap) => self.copy(&bitmap, None, Area::new(x, y, w, h), opacity, sampling),
+            Err(e) => log::debug!("could not draw a picture: {e}"),
+        }
+    }
+
+    /// Draws a picture whose size changes all the time: quicker, and hardly less sharp.
+    pub fn moving_image(&self, image: &Image, area: Area, opacity: f32) {
+        let place = self.to_pixels(area);
+        // Those that are up to twice as large are enough for any size.
+        let mut size = image.size();
+        while size.w as f32 >= 2.0 * place.w && size.w > 2 {
+            size = Size { w: size.w / 2, h: size.h / 2 };
+        }
+        if let Ok(bitmap) = self.bitmap(image, size) {
+            self.copy(&bitmap, None, place, opacity, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
+        }
+    }
+
+    /// The picture with round corners, in this size.
+    fn rounded(&self, image: &Image, size: Size, radius: f32) -> Result<ID2D1Bitmap> {
+        let key = (image.id() ^ u64::from(radius.to_bits()).rotate_left(32), size);
+        self.known(key, || image.stretched(size).with_corners(radius))
+    }
+
+    /// The picture in this size, unless it is smaller.
+    fn bitmap(&self, image: &Image, size: Size) -> Result<ID2D1Bitmap> {
+        self.known((image.id(), size), || image.shrunk(size))
+    }
+
+    fn known(&self, key: (u64, Size), make: impl FnOnce() -> Image) -> Result<ID2D1Bitmap> {
+        const MOST: usize = 400;
+        let mut images = self.images.borrow_mut();
+        if let Some(bitmap) = images.get(&key) {
+            return Ok(bitmap.clone());
+        }
+        let bitmap = self.upload(&make())?;
+        if images.len() >= MOST {
+            images.clear();
+        }
+        images.insert(key, bitmap.clone());
+        Ok(bitmap)
+    }
+
+    fn upload(&self, image: &Image) -> Result<ID2D1Bitmap> {
+        let Size { w, h } = image.size();
+        let properties = D2D1_BITMAP_PROPERTIES {
+            pixelFormat: D2D1_PIXEL_FORMAT {
+                format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+            },
+            dpiX: 96.0,
+            dpiY: 96.0,
+        };
+        let extent = D2D_SIZE_U { width: w as u32, height: h as u32 };
+        let pixels = Some(image.pixels().as_ptr().cast());
+        // SAFETY: the picture has exactly this size, and its pixels are copied.
+        unsafe { self.target.CreateBitmap(extent, pixels, w as u32 * 4, &properties) }
+    }
 }
 
-fn has_font(write: &IDWriteFactory, name: PCWSTR) -> bool {
-    let mut fonts = None;
-    let (mut index, mut exists) = Default::default();
-    // SAFETY: the name is null-terminated, and every output is writable.
-    unsafe {
-        write.GetSystemFontCollection(&mut fonts, false).is_ok()
-            && fonts.is_some_and(|f| f.FindFamilyName(name, &mut index, &mut exists).is_ok())
-            && exists.as_bool()
-    }
+/// The part of the area that is close to its edge.
+fn frame(area: Area, radius: f32, width: f32, shape: fn(f32, f32, f32, f32, f32) -> Path) -> Path {
+    let inner = area.inset(width);
+    shape(area.x, area.y, area.w.max(0.0), area.h.max(0.0), radius).and(shape(
+        inner.x,
+        inner.y,
+        inner.w,
+        inner.h,
+        (radius - width).max(0.0),
+    ))
 }
 
 fn color(c: Rgba) -> D2D1_COLOR_F {

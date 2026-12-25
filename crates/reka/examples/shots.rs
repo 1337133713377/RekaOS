@@ -216,7 +216,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             kept: Theme::CatppuccinMocha,
             chosen,
             hovered: Some(Theme::Gruvbox),
-            tints: Some(tints),
+            around: reka_core::theme::Around { tints: Some(tints), is_light: false },
         };
         let surface = Surface::new(layout.size())?;
         canvas.draw(&surface, layout.scale, Rgba::default(), |canvas| {

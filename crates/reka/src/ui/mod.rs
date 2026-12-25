@@ -14,11 +14,13 @@ pub mod catalog;
 pub mod commands;
 pub mod decode;
 pub mod launcher;
+pub mod letters;
 pub mod media;
 pub mod menu;
 pub mod menus;
 pub mod mixer;
 pub mod overview;
+pub mod pane;
 pub mod panel;
 pub mod player;
 pub mod sheet;
@@ -41,7 +43,7 @@ use reka_core::keys::Mods;
 use reka_core::mixer::Mixer;
 use reka_core::overview::{Choice, Stage};
 use reka_core::spectrum::{Levels, BARS};
-use reka_core::tints::Tints;
+use reka_core::theme::Around;
 use reka_core::{Action, Config, MonitorInfo, Point, Rect, WindowId};
 use serde_json::{json, Value};
 use windows::core::{w, Error, Result};
@@ -115,8 +117,8 @@ struct Live<'a> {
     playing: Option<&'a Playing>,
     /// Once it is known, while its panel is open.
     mixer: Option<&'a Mixer>,
-    /// The colors of the wallpaper, once something needed them.
-    tints: Option<&'a Tints>,
+    /// What some themes depend on.
+    around: Around,
     /// How loud music is.
     levels: Levels,
     /// Time of the system clock.
@@ -130,7 +132,7 @@ trait View {
     fn panel_mut(&mut self) -> &mut Panel;
     /// What to add to the points of one of its windows, or `None` if it is not its own.
     fn offset(&self, window: HWND) -> Option<Point> {
-        (self.panel().hwnd == window).then(Point::default)
+        (self.panel().hwnd == window).then(|| self.panel().origin())
     }
     fn show(&mut self) {
         self.panel_mut().set_visible(true);
@@ -222,7 +224,7 @@ struct Shared {
     /// How loud music is, once it can be heard.
     levels: Option<Levels>,
     mixer: Option<Mixer>,
-    tints: Option<Tints>,
+    around: Around,
     /// Opens a panel, or closes it if it is already there.
     toggle: Option<(Overlay, Spot)>,
     /// A panel has, or will soon have, the keyboard.
@@ -256,7 +258,7 @@ fn shared() -> MutexGuard<'static, Shared> {
             playing: None,
             levels: None,
             mixer: None,
-            tints: None,
+            around: Around::default(),
             toggle: None,
             occupied: false,
             choice: None,
@@ -343,9 +345,9 @@ pub fn hide_taskbar(hide: bool) {
     change(|shared| &mut shared.hides_taskbar, hide);
 }
 
-/// Says what the colors of the wallpaper are.
-pub fn set_tints(tints: Tints) {
-    change(|shared| &mut shared.tints, Some(tints));
+/// Says what the wallpaper and the settings of the system are.
+pub fn set_around(around: Around) {
+    change(|shared| &mut shared.around, around);
 }
 
 /// Opens a panel, or closes it.
@@ -773,14 +775,14 @@ impl Ui {
             let levels = shared.levels;
             let (is_heard, custom) = (levels.is_some(), shared.said.clone());
             let status = Status { is_heard, custom, ..status.clone() };
-            let live = (playing.clone(), shared.mixer.clone(), shared.tints);
+            let live = (playing.clone(), shared.mixer.clone(), shared.around);
             (config, places, shared.hides_taskbar, status, levels, live, toggle, stages, steps)
         };
-        let (playing, mixer, tints) = &live;
+        let (playing, mixer, around) = &live;
         let live = Live {
             playing: playing.as_ref(),
             mixer: mixer.as_ref(),
-            tints: tints.as_ref(),
+            around: *around,
             levels: levels.unwrap_or_default(),
             now: media::now(),
         };

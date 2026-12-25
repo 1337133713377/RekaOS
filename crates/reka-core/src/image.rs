@@ -4,6 +4,8 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 
 use crate::config::Color;
 use crate::geometry::Size;
+use crate::path::Path;
+use crate::raster::{self, Drawing, Ink};
 
 /// A picture in premultiplied BGRA, lines from top to bottom.
 #[derive(Clone, PartialEq, Eq)]
@@ -42,6 +44,25 @@ impl Image {
 
     pub fn pixels(&self) -> &[u8] {
         &self.pixels
+    }
+
+    /// Nothing at all, in this size.
+    pub fn blank(size: Size) -> Self {
+        let size = Size { w: size.w.max(1), h: size.h.max(1) };
+        let pixels = vec![0; size.w as usize * size.h as usize * 4];
+        Self { size, pixels, id: 0 }
+    }
+
+    /// A part of the picture, as much as there is of it.
+    pub fn crop(&self, x: i32, y: i32, w: i32, h: i32) -> Self {
+        let (left, top) = (x.clamp(0, self.size.w - 1), y.clamp(0, self.size.h - 1));
+        let right = x.saturating_add(w).clamp(left + 1, self.size.w);
+        let bottom = y.saturating_add(h).clamp(top + 1, self.size.h);
+        let lines = self.pixels.chunks_exact(self.size.w as usize * 4);
+        let lines = lines.skip(top as usize).take((bottom - top) as usize);
+        let pixels = lines.flat_map(|line| &line[left as usize * 4..right as usize * 4]).copied();
+        let size = Size { w: right - left, h: bottom - top };
+        Self::new(size, pixels.collect()).unwrap_or_else(|| Self::blank(size))
     }
 
     /// The largest square in the middle. Videos have wide pictures.
@@ -88,6 +109,69 @@ impl Image {
             }
         }
         Self::new(to, pixels).unwrap_or_else(|| self.clone())
+    }
+
+    /// Exactly this size, larger or smaller.
+    pub fn stretched(&self, to: Size) -> Self {
+        let small = self.shrunk(to);
+        let (from, to) = (small.size, Size { w: to.w.max(1), h: to.h.max(1) });
+        if from == to {
+            return small;
+        }
+        // From the middle of a pixel to the middle of others.
+        let place = |v: i32, from: i32, to: i32| {
+            let v = (v as f32 + 0.5) * from as f32 / to as f32 - 0.5;
+            let v = v.clamp(0.0, (from - 1) as f32);
+            (v as usize, (v as usize + 1).min(from as usize - 1), v.fract())
+        };
+        let columns: Vec<_> = (0..to.w).map(|x| place(x, from.w, to.w)).collect();
+        let line = from.w as usize * 4;
+        let mut pixels = Vec::with_capacity(to.w as usize * to.h as usize * 4);
+        for y in 0..to.h {
+            let (y0, y1, fy) = place(y, from.h, to.h);
+            let (top, bottom) = (&small.pixels[y0 * line..], &small.pixels[y1 * line..]);
+            for (x0, x1, fx) in &columns {
+                for part in 0..4 {
+                    let mix = |line: &[u8]| {
+                        let read = |x: usize| f32::from(line[x * 4 + part]);
+                        read(*x0) + (read(*x1) - read(*x0)) * fx
+                    };
+                    let (a, b) = (mix(top), mix(bottom));
+                    pixels.push((a + (b - a) * fy + 0.5) as u8);
+                }
+            }
+        }
+        Self::new(to, pixels).unwrap_or(small)
+    }
+
+    /// The same with round corners.
+    pub fn with_corners(&self, radius: f32) -> Self {
+        let Size { w, h } = self.size;
+        let shape = Path::rounded(0.0, 0.0, w as f32, h as f32, radius);
+        let white = Ink::plain(Color { r: 255, g: 255, b: 255 });
+        raster::draw(&shape, (1.0, 1.0), (0.0, 0.0), &white)
+            .map_or_else(|| self.clone(), |mask| self.masked(&mask))
+    }
+
+    /// Only what a drawing covers.
+    pub fn masked(&self, mask: &Drawing) -> Self {
+        let mut pixels = self.pixels.clone();
+        let cover = mask.image.size;
+        for y in 0..self.size.h {
+            for x in 0..self.size.w {
+                let (mx, my) = (x - mask.x, y - mask.y);
+                let inside = (0..cover.w).contains(&mx) && (0..cover.h).contains(&my);
+                let at = ((my * cover.w + mx) * 4 + 3) as usize;
+                let alpha = if inside { u16::from(mask.image.pixels[at]) } else { 0 };
+                if alpha < 255 {
+                    let at = ((y * self.size.w + x) * 4) as usize;
+                    for value in &mut pixels[at..at + 4] {
+                        *value = ((u16::from(*value) * alpha + 127) / 255) as u8;
+                    }
+                }
+            }
+        }
+        Self::new(self.size, pixels).unwrap_or_else(|| self.clone())
     }
 
     /// The most present of the vivid colors. `None` for a picture without any.
@@ -171,6 +255,17 @@ mod tests {
     }
 
     #[test]
+    fn parts_of_a_picture() {
+        let whole = image(6, 4, |x, y| [x as u8, y as u8, 0, 255]);
+        assert_eq!(whole.crop(2, 1, 3, 2), image(3, 2, |x, y| [x as u8 + 2, y as u8 + 1, 0, 255]));
+        assert_eq!(whole.crop(-5, -5, 100, 100), whole);
+        assert_eq!(whole.crop(4, 3, 9, 9).size(), Size { w: 2, h: 1 });
+        // There is always something.
+        assert_eq!(whole.crop(50, 50, 0, 0).size(), Size { w: 1, h: 1 });
+        assert_eq!(Image::blank(Size { w: 2, h: 0 }).pixels(), [0; 8]);
+    }
+
+    #[test]
     fn shrinking_averages() {
         let stripes = image(4, 4, |x, _| if x % 2 == 0 { [0, 0, 0, 255] } else { [200; 4] });
         let small = stripes.shrunk(Size { w: 2, h: 2 });
@@ -179,6 +274,24 @@ mod tests {
         // Uneven sizes share the pixels in between.
         let three = image(3, 1, |x, _| [x as u8 * 30, 0, 0, 0]);
         assert_eq!(three.shrunk(Size { w: 2, h: 1 }).pixels(), [10, 0, 0, 0, 50, 0, 0, 0]);
+    }
+
+    #[test]
+    fn stretching() {
+        let two = image(2, 1, |x, _| [x as u8 * 100, 0, 0, 255]);
+        let wide = two.stretched(Size { w: 4, h: 2 });
+        assert_eq!(wide, image(4, 2, |x, _| [[0, 25, 75, 100][x as usize], 0, 0, 255]));
+        assert_eq!(two.stretched(Size { w: 1, h: 1 }).pixels(), [50, 0, 0, 255]);
+        assert_eq!(two.stretched(two.size()), two);
+    }
+
+    #[test]
+    fn round_corners() {
+        let round = image(40, 40, |_, _| [200, 100, 50, 255]).with_corners(10.0);
+        let at = |x: usize, y: usize| round.pixels()[(y * 40 + x) * 4..][..4].to_vec();
+        assert_eq!((at(0, 0), at(39, 39)), (vec![0; 4], vec![0; 4]));
+        assert_eq!((at(20, 0), at(20, 20)), (vec![200, 100, 50, 255], vec![200, 100, 50, 255]));
+        assert_eq!(image(3, 3, |_, _| [9; 4]).with_corners(0.0), image(3, 3, |_, _| [9; 4]));
     }
 
     #[test]

@@ -4,7 +4,7 @@ use std::cell::Cell;
 use std::mem::size_of;
 
 use reka_core::config::Rgba;
-use reka_core::{Rect, Size};
+use reka_core::{Point, Rect, Size};
 use windows::core::{w, Result, BOOL, PCWSTR};
 use windows::Win32::Foundation::{COLORREF, HWND, POINT, RECT, SIZE};
 use windows::Win32::Graphics::Dwm::{
@@ -17,7 +17,8 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 use super::borders;
-use super::canvas::{Canvas, Surface};
+use super::canvas::{Area, Canvas, Surface};
+use super::pane::{Behind, Pane};
 
 pub const CLASS: PCWSTR = w!("RekaBar");
 
@@ -53,6 +54,10 @@ pub struct Panel {
     rect: Option<Rect>,
     visible: bool,
     opacity: Cell<u8>,
+    /// Around the content, for its shadow.
+    margin: i32,
+    /// For what is made of glass.
+    pub behind: Behind,
 }
 
 impl Panel {
@@ -86,11 +91,61 @@ impl Panel {
             )?
         };
         let opacity = Cell::new(u8::MAX);
-        let panel = Self { hwnd, kind, surface: None, rect: None, visible: false, opacity };
+        let panel = Self {
+            hwnd,
+            kind,
+            surface: None,
+            rect: None,
+            visible: false,
+            opacity,
+            margin: 0,
+            behind: Behind::default(),
+        };
         if kind == Kind::Opaque {
             panel.set_flag(DWMWA_TRANSITIONS_FORCEDISABLED, true);
         }
         Ok(panel)
+    }
+
+    /// Where the corner of the window is, seen from the one of the content.
+    pub fn origin(&self) -> Point {
+        Point { x: -self.margin, y: -self.margin }
+    }
+
+    /// Prepares a panel that will stay in this part of the screen: it can only look at what is
+    /// behind it as long as it is not there itself.
+    pub fn expect(&mut self, area: Rect, pane: &Pane, scale: f64) {
+        self.behind.look(area, pane, scale);
+    }
+
+    /// Draws the content on a piece of glass, and puts the window there.
+    pub fn paint_glass<T>(
+        &mut self,
+        canvas: &Canvas,
+        rect: Rect,
+        scale: f64,
+        pane: &Pane,
+        draw: impl FnOnce(&Canvas) -> Result<T>,
+    ) -> Result<T> {
+        if !self.visible && !self.behind.knows(rect) {
+            self.behind.look(rect, pane, scale);
+        }
+        let mut behind = std::mem::take(&mut self.behind);
+        let seen = behind.through(rect, pane, scale);
+        let margin = pane.margin(scale);
+        self.margin = margin;
+        let whole = rect.inset(-margin);
+        let result = self.paint(canvas, whole, scale, Rgba::default(), |canvas| {
+            let small = scale as f32;
+            let corner = margin as f32 / small;
+            let (w, h) = (rect.w as f32 / small, rect.h as f32 / small);
+            canvas.moved(corner, corner, || {
+                pane.draw(canvas, Area::new(0.0, 0.0, w, h), seen, small);
+                draw(canvas)
+            })
+        });
+        self.behind = behind;
+        result
     }
 
     /// Draws the content, and puts the window there.

@@ -14,13 +14,14 @@ use std::process::{Child, Command, Output};
 use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
+use reka::appearance;
 use reka::ipc::{self, Request, Response, Topic};
 use reka::monitors;
 use reka::ui::audio::{self, Audio};
 use reka::wallpaper;
 use reka::window::{self, Class};
 use reka_core::config::DEFAULT_TOML;
-use reka_core::theme::{Palette, Theme};
+use reka_core::theme::{Around, Palette, Theme};
 use reka_core::{Point, Rect, WindowId};
 use serde_json::{json, Value};
 use windows::core::{s, w, Interface, HSTRING, PCWSTR};
@@ -131,9 +132,18 @@ fn stays(what: &str, mut condition: impl FnMut() -> bool) {
     }
 }
 
+/// The programs that were built with the tests, or copies of them in another directory.
+fn program(name: &str) -> PathBuf {
+    let built = Path::new(env!("CARGO_BIN_EXE_reka")).with_file_name(format!("{name}.exe"));
+    match (std::env::var_os("REKA_PROGRAMS"), built.file_name()) {
+        (Some(directory), Some(file)) => Path::new(&directory).join(file),
+        _ => built,
+    }
+}
+
 fn testwin() -> PathBuf {
     // The place of the test binary itself depends on the version of cargo.
-    let path = Path::new(env!("CARGO_BIN_EXE_reka")).with_file_name("examples").join("testwin.exe");
+    let path = program("reka").with_file_name("examples").join("testwin.exe");
     assert!(path.exists(), "run `cargo build -p reka --example testwin` first");
     path
 }
@@ -209,7 +219,7 @@ impl Reka {
 
     fn start_with_config(name: &str, config: &str) -> Self {
         Self::start_with(name, config, |dir| {
-            Self::command(env!("CARGO_BIN_EXE_reka"), dir).spawn().unwrap().into()
+            Self::command(program("reka"), dir).spawn().unwrap().into()
         })
     }
 
@@ -239,7 +249,7 @@ impl Reka {
         wait_until("reka to die", || self.has_exited());
     }
 
-    fn command(exe: &str, dir: &Path) -> Command {
+    fn command(exe: PathBuf, dir: &Path) -> Command {
         let mut command = Command::new(exe);
         command
             .env("LOCALAPPDATA", dir)
@@ -287,7 +297,7 @@ impl Reka {
     }
 
     fn ctl(&self, args: &[&str]) -> Output {
-        Self::command(env!("CARGO_BIN_EXE_rekactl"), &self.dir).args(args).output().unwrap()
+        Self::command(program("rekactl"), &self.dir).args(args).output().unwrap()
     }
 
     fn run(&self, action: &str) {
@@ -929,7 +939,7 @@ fn recovery_does_not_mistake_windows() {
         std::fs::write(dir.join("config.toml"), "[[rules]]\nmode = 'ignore'\ntitle = ''").unwrap();
         std::fs::create_dir_all(dir.join("reka")).unwrap();
         std::fs::write(dir.join("reka").join("session.json"), session.to_string()).unwrap();
-        Reka::command(env!("CARGO_BIN_EXE_reka"), dir).spawn().unwrap().into()
+        Reka::command(program("reka"), dir).spawn().unwrap().into()
     });
     wait_until("the first window to be put back", || window::outer_rect(a.id) == Some(elsewhere));
     assert_ne!(a.frame(), rect_a);
@@ -1149,7 +1159,7 @@ impl Reka {
         assert_ne!(config, CONFIG);
         let reka = Self::start_with(name, CONFIG, |dir| {
             std::fs::write(dir.join("config.toml"), &config).unwrap();
-            Self::command(env!("CARGO_BIN_EXE_reka"), dir).spawn().unwrap().into()
+            Self::command(program("reka"), dir).spawn().unwrap().into()
         });
         wait_until("the bar", || reka.bar().is_some_and(|bar| bar["visible"] == true));
         reka
@@ -2366,7 +2376,8 @@ fn themes() {
         let colors = [palette.base, palette.accent, palette.text].map(|c| c.to_string());
         (theme.to_string(), colors.to_vec())
     };
-    let known = |theme: Theme| expected(theme, theme.palette());
+    let around = Around { is_light: appearance::is_light(), tints: None };
+    let known = |theme: Theme| expected(theme, theme.colors(&around));
     let file = || std::fs::read_to_string(reka.dir.join("config.toml")).unwrap();
     let before = file();
     assert_eq!(worn(), known(Theme::Nord));
@@ -2799,7 +2810,7 @@ fn several_monitors() {
 
 /// Runs Reka with the rights of a program that is not run as administrator.
 fn spawn_unprivileged(dir: &Path) -> OwnedHandle {
-    let exe = HSTRING::from(env!("CARGO_BIN_EXE_reka"));
+    let exe = HSTRING::from(program("reka").as_os_str());
     // The environment can only be inherited here.
     let variables = [("LOCALAPPDATA", dir.to_owned()), ("REKA_CONFIG", dir.join("config.toml"))];
     let saved = variables.each_ref().map(|(name, _)| (*name, std::env::var_os(name)));

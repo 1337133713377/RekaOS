@@ -259,8 +259,12 @@ impl BarOptions {
         Ok(())
     }
 
-    pub(crate) fn forget_default_colors(&mut self) {
-        let default = Self::default().colors;
+    pub(crate) fn forget_default_colors(&mut self, theme: &Palette) {
+        let default = {
+            let mut options = Self::default();
+            options.apply(theme);
+            options.colors
+        };
         self.background.take_if(|c| *c == default.background);
         self.module_background.take_if(|c| *c == default.module_background);
         self.foreground.take_if(|c| *c == default.foreground);

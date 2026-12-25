@@ -19,7 +19,7 @@ use reka_core::config::{Color, HideMethod, Rgba, RuleMode};
 use reka_core::launcher::Launch;
 use reka_core::overview::Choice;
 use reka_core::ring::Ring;
-use reka_core::theme::Theme;
+use reka_core::theme::{Around, Theme};
 use reka_core::tints::Tints;
 use reka_core::wm::{Snapshot, Target, WorkspaceState, SCRATCHPAD};
 use reka_core::{
@@ -43,7 +43,9 @@ use crate::shell::Shell;
 use crate::ui::borders::{self, Border};
 use crate::ui::{Overlay, Spot};
 use crate::window::{self, Class, Margins};
-use crate::{keyboard, launch, monitors, mouse, power, ui, wallpaper, Event, WindowEvent};
+use crate::{
+    appearance, keyboard, launch, monitors, mouse, power, ui, wallpaper, Event, WindowEvent,
+};
 
 mod grab;
 
@@ -181,7 +183,7 @@ pub struct App {
     kept_theme: Theme,
     /// What the wallpaper was when its colors were asked for.
     wallpaper: Option<wallpaper::Source>,
-    tints: Option<Tints>,
+    around: Around,
     /// Toggled by the user, until the next start.
     bar_shown: bool,
     hides_taskbar: bool,
@@ -216,7 +218,7 @@ impl App {
             hides_taskbar: config.hide_taskbar,
             kept_theme: config.theme_name,
             wallpaper: None,
-            tints: None,
+            around: Around { is_light: appearance::is_light(), tints: None },
             config: Arc::new(config),
             config_path,
             loaded_stamp,
@@ -253,9 +255,9 @@ impl App {
         if app.kept_theme.is_from_wallpaper() {
             // Not to begin with other colors, unless this takes too long.
             let tints = app.look_at_wallpaper().and_then(|t| t.recv_timeout(WALLPAPER_DELAY).ok());
-            app.tints = tints;
-            app.wear(app.kept_theme);
+            app.around.tints = tints;
         }
+        app.wear(app.kept_theme);
         app.configure();
         app.adopt_open_windows();
         for command in app.config.startup.clone() {
@@ -338,8 +340,8 @@ impl App {
                 log::info!("configuration reloaded");
                 self.kept_theme = config.theme_name;
                 let old = std::mem::replace(&mut self.config, Arc::new(config));
+                self.wear(self.kept_theme);
                 if self.kept_theme.is_from_wallpaper() {
-                    self.wear(self.kept_theme);
                     self.look_at_wallpaper();
                 }
                 self.configure();
@@ -356,8 +358,18 @@ impl App {
 
     /// Shows everything with the colors of a theme.
     fn wear(&mut self, theme: Theme) {
-        Arc::make_mut(&mut self.config).wear(theme, self.tints.as_ref());
+        Arc::make_mut(&mut self.config).wear(theme, &self.around);
+        ui::set_around(self.around);
         self.dirty = true;
+    }
+
+    /// Follows the setting of Windows.
+    fn check_appearance(&mut self) {
+        let is_light = appearance::is_light();
+        if is_light != self.around.is_light {
+            self.around.is_light = is_light;
+            self.wear(self.config.theme_name);
+        }
     }
 
     fn set_theme(&mut self, theme: Theme) {
@@ -421,8 +433,8 @@ impl App {
                 }
             }
             Event::Wallpaper(tints) => {
-                self.tints = Some(tints);
-                ui::set_tints(tints);
+                self.around.tints = Some(tints);
+                ui::set_around(self.around);
                 if self.config.theme_name.is_from_wallpaper() {
                     self.wear(self.config.theme_name);
                 }
@@ -677,6 +689,7 @@ impl App {
             self.next_sweep = now + SWEEP;
             self.bar_due = true;
             self.poll_config();
+            self.check_appearance();
             if self.config.theme_name.is_from_wallpaper() {
                 self.look_at_wallpaper();
             }

@@ -4,8 +4,7 @@ use std::sync::Arc;
 
 use reka_core::bar::Command;
 use reka_core::config::{Color, Paint};
-use reka_core::theme::{Palette, Theme};
-use reka_core::tints::Tints;
+use reka_core::theme::{Around, Palette, Theme};
 use reka_core::{Action, Config, Direction, Point, Rect, Size};
 use serde_json::{json, Value};
 use windows::core::Result;
@@ -90,8 +89,7 @@ pub struct Look {
     pub kept: Theme,
     pub chosen: Theme,
     pub hovered: Option<Theme>,
-    /// Of the wallpaper, once they are known.
-    pub tints: Option<Tints>,
+    pub around: Around,
 }
 
 pub struct Themes {
@@ -119,7 +117,7 @@ impl Themes {
             config: config.clone(),
             layout,
             rect: spot.work.centered(layout.size()),
-            look: Look { kept, chosen: kept, hovered: None, tints: live.tints.copied() },
+            look: Look { kept, chosen: kept, hovered: None, around: live.around },
             drawn: None,
             wheel: 0,
         };
@@ -186,7 +184,7 @@ impl View for Themes {
     }
 
     fn refresh(&mut self, canvas: &Canvas, live: &Live) -> Result<()> {
-        self.look.tints = live.tints.copied();
+        self.look.around = live.around;
         self.draw(canvas)
     }
 
@@ -242,7 +240,7 @@ impl View for Themes {
             "rect": self.rect,
             "kept": self.look.kept.to_string(),
             "chosen": self.look.chosen.to_string(),
-            "knows_wallpaper": self.look.tints.is_some(),
+            "knows_wallpaper": self.look.around.tints.is_some(),
             "themes": themes.collect::<Vec<_>>(),
         })
     }
@@ -251,7 +249,7 @@ impl View for Themes {
 /// Draws the whole panel, with the colors of the chosen theme.
 pub fn draw(canvas: &Canvas, layout: Layout, look: &Look, config: &Config) -> Result<()> {
     let family = config.bar.font.as_str();
-    let theme = look.chosen.colors(look.tints.as_ref());
+    let theme = look.chosen.colors(&look.around);
     let (w, h) = layout.extent();
     let whole = Area::new(0.0, 0.0, w, h);
     canvas.fill(whole, RADIUS, theme.surface.alpha(0xfc));
@@ -270,7 +268,7 @@ pub fn draw(canvas: &Canvas, layout: Layout, look: &Look, config: &Config) -> Re
     for (i, name) in Theme::ALL.into_iter().enumerate() {
         let card = layout.card(i);
         let desktop = Area { h: CARD_HEIGHT, ..card };
-        draw_desktop(canvas, desktop, &name.colors(look.tints.as_ref()))?;
+        draw_desktop(canvas, desktop, &name.colors(&look.around))?;
         let is_chosen = name == look.chosen;
         if is_chosen {
             canvas.outline(desktop.inset(-4.0), 11.0, 2.0, theme.accent);

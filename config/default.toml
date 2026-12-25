@@ -6,17 +6,18 @@
 
 # Version de ce fichier, à laisser telle quelle : les raccourcis apparus après elle sont
 # ajoutés d'office si leurs touches sont libres.
-version = 3
+version = 4
 
 # Touche représentée par « Mod » dans les raccourcis : "super" (Windows) ou "alt".
 mod = "super"
 
-# Couleurs de tout ce que Reka dessine : "catppuccin-mocha", "catppuccin-macchiato",
+# Couleurs de tout ce que Reka dessine : "macos" suit le réglage clair ou sombre de Windows,
+# "macos-light" et "macos-dark" non. Ou "catppuccin-mocha", "catppuccin-macchiato",
 # "catppuccin-frappe", "catppuccin-latte" (clair), "dracula", "everforest", "gruvbox",
 # "gruvbox-light" (clair), "kanagawa", "nord", "oled", "one-dark", "rose-pine",
 # "rose-pine-dawn" (clair), "solarized", "tokyo-night", ou d'après les couleurs du fond
 # d'écran : "wallpaper", "wallpaper-light" (clair). Mod+Ctrl+T permet de les essayer.
-theme = "catppuccin-mocha"
+theme = "macos"
 
 # Commandes lancées au démarrage de Reka.
 startup = []

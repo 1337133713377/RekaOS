@@ -3,7 +3,7 @@
 use std::fmt;
 use std::str::FromStr;
 
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 
 use crate::config::Color;
 use crate::geometry::Direction;
@@ -26,10 +26,31 @@ pub struct Palette {
     pub warning: Color,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
-#[serde(rename_all = "kebab-case")]
+impl Palette {
+    pub fn is_light(&self) -> bool {
+        luminance(self.surface) > luminance(self.text)
+    }
+}
+
+/// What some themes depend on.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Around {
+    /// The colors of the wallpaper, if they are known.
+    pub tints: Option<Tints>,
+    /// Whether applications are light, according to the settings of the system.
+    pub is_light: bool,
+}
+
+/// Another name of the theme that was the default one before version 4 of the configuration.
+pub const ALIAS_OF_OLD_THEME: &str = "catppuccin";
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Theme {
+    /// Light or dark, like applications.
     #[default]
+    Macos,
+    MacosLight,
+    MacosDark,
     CatppuccinMocha,
     CatppuccinMacchiato,
     CatppuccinFrappe,
@@ -52,7 +73,10 @@ pub enum Theme {
 }
 
 impl Theme {
-    pub const ALL: [Self; 18] = [
+    pub const ALL: [Self; 21] = [
+        Self::Macos,
+        Self::MacosLight,
+        Self::MacosDark,
         Self::CatppuccinMocha,
         Self::CatppuccinMacchiato,
         Self::CatppuccinFrappe,
@@ -102,6 +126,9 @@ impl Theme {
     /// How to call it, for people.
     pub fn label(self) -> String {
         match self {
+            Self::Macos => "Automatique".into(),
+            Self::MacosLight => "Clair".into(),
+            Self::MacosDark => "Sombre".into(),
             Self::Wallpaper => "Fond d’écran".into(),
             Self::WallpaperLight => "Fond d’écran clair".into(),
             _ => {
@@ -115,18 +142,25 @@ impl Theme {
         }
     }
 
-    /// Its colors, given those of the wallpaper, if they are known.
-    pub fn colors(self, wallpaper: Option<&Tints>) -> Palette {
-        match wallpaper {
+    /// Its colors, given what is around.
+    pub fn colors(self, around: &Around) -> Palette {
+        match around.tints {
             Some(tints) if self.is_from_wallpaper() => tints.palette(self == Self::WallpaperLight),
+            _ if self == Self::Macos && around.is_light => Self::MacosLight.palette(),
             _ => self.palette(),
         }
     }
 
-    /// Themes made from the wallpaper look like others until it is known.
+    /// Those that depend on something look like others until it is known.
     pub const fn palette(self) -> Palette {
         // In the order of the fields.
         let colors = match self {
+            Self::MacosLight => {
+                [0xececec, 0xffffff, 0xd4d4d8, 0x1d1d1f, 0x6e6e73, 0x007aff, 0x5856d6, 0xd70015]
+            }
+            Self::Macos | Self::MacosDark => {
+                [0x1c1c1e, 0x2a2a2c, 0x545458, 0xf5f5f7, 0xa1a1a6, 0x0a84ff, 0xbf5af2, 0xff6961]
+            }
             Self::CatppuccinMocha | Self::Wallpaper => {
                 [0x11111b, 0x1e1e2e, 0x45475a, 0xcdd6f4, 0x9399b2, 0x89b4fa, 0xcba6f7, 0xf38ba8]
             }
@@ -207,6 +241,9 @@ impl FromStr for Theme {
     type Err = String;
 
     fn from_str(name: &str) -> Result<Self, String> {
+        if name == ALIAS_OF_OLD_THEME {
+            return Ok(Self::CatppuccinMocha);
+        }
         let found = Self::ALL.into_iter().find(|theme| theme.to_string() == name);
         found.ok_or_else(|| {
             let names = Self::ALL.map(|theme| theme.to_string()).join(", ");
@@ -312,6 +349,16 @@ pub(crate) mod tests {
             check_readable(&theme.label(), &theme.palette());
         }
         assert_eq!(Theme::RosePineDawn.label(), "Rose Pine Dawn");
+        assert!(Theme::MacosLight.palette().is_light() && !Theme::MacosDark.palette().is_light());
+    }
+
+    #[test]
+    fn some_themes_depend_on_what_is_around() {
+        let light = Around { is_light: true, tints: None };
+        assert_eq!(Theme::Macos.colors(&light), Theme::MacosLight.palette());
+        assert_eq!(Theme::Macos.colors(&Around::default()), Theme::MacosDark.palette());
+        assert_eq!(Theme::MacosDark.colors(&light), Theme::MacosDark.palette());
+        assert_eq!(Theme::Nord.colors(&light), Theme::Nord.palette());
     }
 
     #[test]
@@ -319,7 +366,7 @@ pub(crate) mod tests {
         for (i, theme) in Theme::ALL.iter().enumerate() {
             assert!(!Theme::ALL[..i].contains(theme), "{theme:?}");
             // Under the name that the configuration understands, and documented there.
-            let config = Config::parse(&format!("theme = '{theme}'")).unwrap();
+            let config = Config::parse(&format!("version = 4\ntheme = '{theme}'")).unwrap();
             assert_eq!(config.theme, theme.palette());
             assert!(DEFAULT_TOML.contains(&format!("\"{theme}\"")), "{theme}");
             assert_eq!(theme.to_string().parse(), Ok(*theme));
@@ -336,6 +383,7 @@ pub(crate) mod tests {
         assert_eq!([Left, Right, Up, Down].map(|dir| go(6, dir)), [5, 7, 1, 11]);
         // The last line is shorter.
         assert_eq!([Up, Down].map(|dir| go(3, dir)), [3, 8]);
-        assert_eq!([Down, Right].map(|dir| go(17, dir)), [17, 0]);
+        assert_eq!([Down, Right].map(|dir| go(20, dir)), [20, 0]);
+        assert_eq!(go(17, Down), 17);
     }
 }

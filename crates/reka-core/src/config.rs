@@ -11,14 +11,13 @@ use crate::anim::Curve;
 use crate::bar::BarOptions;
 use crate::keys::{is_mouse_button, Binds, KeyCombo, ModKey};
 use crate::layout::{CenterFocused, LayoutKind};
-use crate::theme::{Palette, Theme};
-use crate::tints::Tints;
+use crate::theme::{Around, Palette, Theme, ALIAS_OF_OLD_THEME};
 
 /// The commented file written on first run. Also the source of the default binds.
 pub const DEFAULT_TOML: &str = include_str!("../../../config/default.toml");
 
 /// Version of the file format, for files to say which default bindings they know of.
-const VERSION: u32 = 3;
+const VERSION: u32 = 4;
 
 /// Default bindings that appeared with each version. Older files get them too, as long
 /// as nothing in there uses the same keys or does the same thing.
@@ -52,7 +51,11 @@ const NEW_BINDS: &[(u32, &[&str])] = &[
 ];
 
 /// Digests of the previous [`DEFAULT_TOML`]s, from [`digest`].
-const OLD_DEFAULTS: [u64; 2] = [0x8002_4732_a1eb_9a09, 0xda45_0ebc_2937_6726];
+const OLD_DEFAULTS: [u64; 3] =
+    [0x8002_4732_a1eb_9a09, 0xda45_0ebc_2937_6726, 0x684c_4a72_a840_1881];
+
+/// The theme of the default files before version 4. There, it means that nobody chose one.
+const OLD_THEME: &str = "catppuccin-mocha";
 
 /// Whether the text is the default file of an older version, that the user never
 /// changed: it can be replaced with the current one without losing anything.
@@ -93,9 +96,15 @@ pub fn with_theme(text: &str, theme: Theme) -> Result<String, String> {
         }
         position += line.len();
     }
+    let version = toml::from_str::<Versioned>(body).map_or(VERSION, |file| file.version);
+    let mut name = theme.to_string();
+    if version < 4 && name == OLD_THEME {
+        // This time, somebody did.
+        name = ALIAS_OF_OLD_THEME.into();
+    }
     let new = match found {
-        Some(range) => format!("{}\"{theme}\"{}", &body[..range.start], &body[range.end..]),
-        None => format!("theme = \"{theme}\"{newline}{body}"),
+        Some(range) => format!("{}\"{name}\"{}", &body[..range.start], &body[range.end..]),
+        None => format!("theme = \"{name}\"{newline}{body}"),
     };
     // Files can be written in more ways than the ones above.
     match Config::parse(&new) {
@@ -328,6 +337,12 @@ impl From<Color> for Paint {
     }
 }
 
+impl From<Rgba> for Paint {
+    fn from(color: Rgba) -> Self {
+        Self { from: color, to: color }
+    }
+}
+
 impl<'de> Deserialize<'de> for Paint {
     fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
         struct Visitor;
@@ -417,9 +432,7 @@ impl Border {
         Ok(())
     }
 
-    fn forget_default_colors(&mut self) {
-        // As they were in the files that had them.
-        let default = Palette::default();
+    fn forget_default_colors(&mut self, default: &Palette) {
         self.active.take_if(|paint| *paint == default.accent.into());
         self.inactive.take_if(|paint| *paint == default.overlay.into());
     }
@@ -490,9 +503,9 @@ impl Config {
     }
 
     /// Changes the theme. Colors that are written in the file stay.
-    pub fn wear(&mut self, theme: Theme, wallpaper: Option<&Tints>) {
+    pub fn wear(&mut self, theme: Theme, around: &Around) {
         self.theme_name = theme;
-        self.theme = theme.colors(wallpaper);
+        self.theme = theme.colors(around);
         self.bar.apply(&self.theme);
         self.border.apply(&self.theme);
     }
@@ -535,6 +548,13 @@ impl Default for Config {
     }
 }
 
+/// The only thing to know about a file at first.
+#[derive(Deserialize)]
+struct Versioned {
+    #[serde(default = "first_version")]
+    version: u32,
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "kebab-case")]
 struct RawConfig {
@@ -543,8 +563,7 @@ struct RawConfig {
     version: u32,
     #[serde(default, rename = "mod")]
     mod_key: ModKey,
-    #[serde(default)]
-    theme: Theme,
+    theme: Option<String>,
     #[serde(default)]
     startup: Vec<String>,
     #[serde(default = "yes")]
@@ -637,11 +656,17 @@ impl RawConfig {
         self.bar.validate()?;
         self.border.validate()?;
         self.launcher.validate()?;
-        if self.version < VERSION {
+        if self.version < 3 {
             // They came with every color written down, which would hide the theme.
-            self.bar.forget_default_colors();
-            self.border.forget_default_colors();
+            let old = Theme::CatppuccinMocha.palette();
+            self.bar.forget_default_colors(&old);
+            self.border.forget_default_colors(&old);
         }
+        let theme = match self.theme.as_deref() {
+            Some(OLD_THEME) if self.version < 4 => Theme::default(),
+            Some(name) => name.parse()?,
+            None => Theme::default(),
+        };
 
         let rules = self
             .rules
@@ -651,7 +676,7 @@ impl RawConfig {
             .collect::<Result<_, _>>()?;
 
         let mut config = Config {
-            theme_name: self.theme,
+            theme_name: theme,
             theme: Palette::default(),
             layout,
             animations: self.animations,
@@ -665,7 +690,7 @@ impl RawConfig {
             tray_icon: self.tray_icon,
             hide_taskbar: self.hide_taskbar,
         };
-        config.wear(self.theme, None);
+        config.wear(theme, &Around::default());
         Ok(config)
     }
 
@@ -770,6 +795,7 @@ mod tests {
     use super::*;
     use crate::action::Action;
     use crate::geometry::Direction;
+    use crate::tints::Tints;
 
     #[test]
     fn default_file_is_valid_and_matches_code_defaults() {
@@ -823,8 +849,8 @@ mod tests {
         // The one of the default file, among its comments.
         let new = change(DEFAULT_TOML).unwrap();
         let line = |theme: &str| format!("\ntheme = \"{theme}\"\n");
-        assert_eq!(new, DEFAULT_TOML.replace(&line("catppuccin-mocha"), &line("nord")));
-        assert_eq!(with_theme(&new, Theme::CatppuccinMocha).unwrap(), DEFAULT_TOML);
+        assert_eq!(new, DEFAULT_TOML.replace(&line("macos"), &line("nord")));
+        assert_eq!(with_theme(&new, Theme::Macos).unwrap(), DEFAULT_TOML);
 
         for (before, after) in [
             ("", "theme = \"nord\"\n"),
@@ -843,6 +869,14 @@ mod tests {
         assert!(change("\"theme\" = 'oled'").is_err());
         assert!(change("theme = '''oled'''").is_err());
         assert!(change("theme = 'nothing'\n[bar]\nheight = -1").is_err());
+        // The default one of the older files is not chosen there, unless it is on purpose.
+        let old = "version = 3\ntheme = \"catppuccin-mocha\"\n";
+        assert_eq!(Config::parse(old).unwrap().theme_name, Theme::Macos);
+        let new = with_theme(old, Theme::CatppuccinMocha).unwrap();
+        assert_eq!(new, "version = 3\ntheme = \"catppuccin\"\n");
+        assert_eq!(Config::parse(&new).unwrap().theme_name, Theme::CatppuccinMocha);
+        let recent = format!("version = {VERSION}\ntheme = \"catppuccin-mocha\"\n");
+        assert_eq!(Config::parse(&recent).unwrap().theme_name, Theme::CatppuccinMocha);
         // An error of the theme itself goes away.
         assert_eq!(change("theme = 'nothing'").as_deref(), Ok("theme = \"nord\""));
     }
@@ -851,23 +885,26 @@ mod tests {
     fn themes_can_be_tried() {
         let text = "theme = 'nord'\n[bar]\naccent = '#010203'";
         let mut c = Config::parse(text).unwrap();
-        c.wear(Theme::Dracula, None);
+        c.wear(Theme::Dracula, &Around::default());
         let dracula = Theme::Dracula.palette();
         assert_eq!((c.theme_name, c.theme), (Theme::Dracula, dracula));
         assert_eq!(c.bar.colors.warning, dracula.warning);
         assert_eq!(c.bar.colors.accent, Color { r: 1, g: 2, b: 3 });
         assert_eq!(c.border.colors.active.from, dracula.accent.into());
 
-        // Without its colors, the wallpaper gives those of the default theme.
+        // Until its colors are known, the wallpaper gives others.
         let mut c = Config::parse("theme = 'wallpaper'").unwrap();
-        assert_eq!(c.theme, Palette::default());
+        assert_eq!(c.theme, Theme::CatppuccinMocha.palette());
         let tints = Tints::plain(Color { r: 200, g: 40, b: 40 });
-        c.wear(Theme::Wallpaper, Some(&tints));
+        let around = Around { tints: Some(tints), is_light: true };
+        c.wear(Theme::Wallpaper, &around);
         assert_eq!(c.theme, tints.palette(false));
-        c.wear(Theme::WallpaperLight, Some(&tints));
+        c.wear(Theme::WallpaperLight, &around);
         assert_eq!(c.theme, tints.palette(true));
-        c.wear(Theme::Nord, Some(&tints));
+        c.wear(Theme::Nord, &around);
         assert_eq!(c.theme, Theme::Nord.palette());
+        c.wear(Theme::Macos, &around);
+        assert_eq!(c.theme, Theme::MacosLight.palette());
     }
 
     #[test]
@@ -882,7 +919,7 @@ mod tests {
         // Translucent parts stay so.
         assert_eq!(c.bar.colors.background, Rgba { color: nord.base, alpha: 0 });
 
-        // Older files have the default colors written down, but not on purpose.
+        // The first files had the default colors written down, but not on purpose.
         let old = "theme = 'nord'\n[border]\nactive = '#89b4fa'\ninactive = '#010203'";
         let c = Config::parse(old).unwrap();
         assert_eq!(c.border.colors.active, active);
@@ -906,6 +943,7 @@ mod tests {
     #[test]
     fn untouched_old_files_are_recognized() {
         assert!(!is_old_default(DEFAULT_TOML));
+        assert!(is_old_default(include_str!("../../reka/tests/data/config-v0.3.0.toml")));
         assert_eq!(digest("a\r\nb"), digest("a\nb"));
         assert_ne!(digest("ab"), digest("ba"));
     }
